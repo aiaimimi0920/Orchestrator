@@ -1,0 +1,25 @@
+[package]
+name = "orch-cf-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+orch-engine.workspace = true
+orch-mcp.workspace = true
+orch-protocol.workspace = true
+orch-router.workspace = true
+orch-vault.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+worker = "0.7"
+
+[build-dependencies]
+syn = { version = "2", features = ["full"] }
+

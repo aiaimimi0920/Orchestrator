@@ -1,0 +1,8 @@
+{
+  "name": "orchestrator-sba",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "wrangler": "4.168.0"
+  }
+}

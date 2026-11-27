@@ -1,0 +1,23 @@
+/target
+/target-*
+/target_*
+/.wrangler
+# Local credentials and Worker development secrets must not enter the public repository.
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+/.tmp
+/.tmp-*
+/tmp
+*.tmp
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+node_modules/
+/dist
+!/apps/web/dist/
+!/apps/web/dist/**
+apps/orch-cf-worker/build/
+/build

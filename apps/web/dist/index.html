@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orchestrator 分布式调度中枢</title>
+  <style>
+    :root {
+      --bg: #EBF1F8;
+      --surface: #FFFFFF;
+      --surface-muted: #F5F8FC;
+      --border: #D5E0ED;
+      --text: #1B2738;
+      --muted: #5A6B82;
+      --primary: #1D5BD6;
+      --primary-fg: #FFFFFF;
+      --success: #15803D;
+      --warning: #B45309;
+      --danger: #B91C1C;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { font-size: 18px; margin: 0; font-weight: 700; }
+    .badge {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .auth-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    input, select, textarea, button {
+      font: inherit;
+      font-size: 13px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+    }
+    button {
+      cursor: pointer;
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+      font-weight: 500;
+    }
+    button.secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    button.warn {
+      background: var(--warning);
+      border-color: var(--warning);
+      color: #FFFFFF;
+    }
+    button.danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #FFFFFF;
+    }
+    button.sm { padding: 3px 8px; font-size: 12px; }
+    main {
+      max-width: 1280px;
+      margin: 20px auto;
+      padding: 0 20px;
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .col-4 { grid-column: span 4; }
+    .col-12 { grid-column: span 12; }
+    @media (max-width: 960px) {
+      .col-4 { grid-column: span 12; }
+    }
+    h2 { font-size: 15px; margin: 0 0 12px 0; display: flex; justify-content: space-between; align-items: center; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .list-item {
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .status-online { color: var(--success); font-weight: 600; }
+    .status-cooldown { color: var(--warning); font-weight: 600; }
+    .status-offline { color: var(--muted); }
+    pre {
+      background: #F4F7FB;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-size: 12px;
+      max-height: 260px;
+      overflow: auto;
+      margin: 8px 0 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .form-grid { display: grid; gap: 8px; }
+    .split-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .checkbox-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+    .token-banner {
+      background: var(--surface-muted);
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Orchestrator 控制面</h1>
+      <span class="badge" id="edition-badge">Pure Task Router · MCP Ready</span>
+    </div>
+    <div class="auth-bar">
+      <label class="muted" for="token">Admin Token:</label>
+      <input id="token" type="password" placeholder="输入 ORCH_ADMIN_TOKEN" style="width: 210px;" onchange="persistToken()" />
+      <label class="checkbox-row">
+        <input type="checkbox" id="auto-refresh" checked onchange="toggleAutoRefresh()" /> 自动刷新
+      </label>
+      <button onclick="refreshAll()">立即刷新</button>
+      <button class="secondary" onclick="createPairCode()">生成设备配对码</button>
+      <button class="secondary" onclick="mintMcpShareToken()">签发外部 AI 受限 MCP Token</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card col-4">
+      <h2><span>已认证设备池 (Nodes)</span><span class="muted" id="node-count">0 台</span></h2>
+      <div id="pair-output" class="token-banner"></div>
+      <div id="nodes-list"><div class="muted">等待加载设备列表…</div></div>
+    </section>
+
+    <section class="card col-4">
+      <h2><span>可复用账号池 &amp; 冷却轮换</span><span class="muted" id="acc-count">0 个</span></h2>
+      <div id="accounts-list"><div class="muted">暂无托管账号</div></div>
+      <hr style="border:0;border-top:1px solid var(--border);margin:12px 0;" />
+      <div class="form-grid">
+        <input id="acc-id" placeholder="账号 ID (如 google-main / cf-r2)" />
+        <select id="acc-provider">
+          <option value="google_drive">Google Drive (云端硬盘)</option>
+          <option value="google">Google 账号配额</option>
+          <option value="cloudflare">Cloudflare (Workers / R2)</option>
+          <option value="generic_o_auth">通用 OAuth 凭据</option>
+        </select>
+        <input id="acc-secret" type="password" placeholder="根密钥 / OAuth JSON (信封加密存储)" />
+        <button class="secondary" onclick="addAccount()">加密存入控制面</button>
+      </div>
+    </section>
+
+    <section class="card col-4">
+      <h2><span>任务派发 &amp; DAG 编排</span><span class="muted">软亲和 + 定向选机</span></h2>
+      <div class="form-grid">
+        <input id="task-title" placeholder="任务标题" value="检查工作区编译环境" />
+        <input id="task-proj" placeholder="关联项目名 (如 Otter / Loom，留空无状态)" />
+        <div class="split-2">
+          <select id="task-affinity">
+            <option value="prefer_local">本机优先 (软亲和)</option>
+            <option value="pin_local_only">严格锁定主工作机</option>
+            <option value="any_capable">全局空闲负载均衡</option>
+          </select>
+          <select id="task-pinned-node">
+            <option value="">自动选择最佳设备</option>
+          </select>
+        </div>
+        <select id="task-kind">
+          <option value="build_test">编译 / 测试命令 (BuildTest)</option>
+          <option value="agent_codex">AI Agent · Codex</option>
+          <option value="agent_claude">AI Agent · Claude Code</option>
+          <option value="agent_gemini">AI Agent · Gemini CLI</option>
+          <option value="app_loom">本地应用 · Loom</option>
+          <option value="app_beaver">本地应用 · Beaver</option>
+        </select>
+        <input id="task-cmd" placeholder="命令或 Agent 提示词" value="rustc --version" />
+        <label class="checkbox-row">
+          <input type="checkbox" id="task-approval" /> 启用人工审批门禁 (AwaitingApproval)
+        </label>
+        <div class="row">
+          <button onclick="submitTask()" style="flex:1">单步路由下发</button>
+          <button class="secondary" onclick="submitSampleDag()">提交两步 DAG 流水线</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card col-12">
+      <h2><span>任务路由队列、审批门禁与实时事件流</span><span class="muted">对外 MCP 端点: <code>POST /mcp</code></span></h2>
+      <div id="tasks-list"><div class="muted">暂无任务记录</div></div>
+      <pre id="events-log">点击任意任务查看路由评分明细与实时终端日志…</pre>
+    </section>
+  </main>
+
+  <script>
+    let selectedTaskId = null;
+    let lastEventSeq = 0;
+    let eventSelection = 0;
+    let refreshTimer = null;
+    let lastIssuedSecret = '';
+
+    function escHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function initAuthToken() {
+      const saved = sessionStorage.getItem('orch_admin_token');
+      const input = document.getElementById('token');
+      if (saved) {
+        input.value = saved;
+      } else if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {
+        input.value = 'orch_dev_admin_token_change_me';
+      }
+    }
+
+    function persistToken() {
+      const v = document.getElementById('token').value.trim();
+      if (v) sessionStorage.setItem('orch_admin_token', v);
+    }
+
+    function headers() {
+      const tok = document.getElementById('token').value.trim();
+      if (tok) sessionStorage.setItem('orch_admin_token', tok);
+      return {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + tok
+      };
+    }
+
+    function showBanner(label, secretText) {
+      lastIssuedSecret = secretText;
+      const el = document.getElementById('pair-output');
+      el.style.display = 'block';
+      el.innerHTML = `
+        <div class="row">
+          <span class="muted">${escHtml(label)}:</span>
+          <button class="secondary sm" onclick="copyLastSecret()">复制</button>
+        </div>
+        <code style="font-size:12px;word-break:break-all;">${escHtml(secretText)}</code>
+      `;
+    }
+
+    async function copyLastSecret() {
+      if (lastIssuedSecret && navigator.clipboard) {
+        await navigator.clipboard.writeText(lastIssuedSecret);
+      }
+    }
+
+    async function refreshAll() {
+      try {
+        const hResp = await fetch('/v1/health');
+        if (hResp.ok) {
+          const h = await hResp.json();
+          document.getElementById('edition-badge').textContent =
+            `模式: ${h.edition} · 在线 ${h.nodes_online}/${h.nodes_total} · MCP /mcp`;
+        }
+
+        const nResp = await fetch('/v1/nodes', { headers: headers() });
+        if (!nResp.ok) {
+          if (nResp.status === 401) {
+            document.getElementById('nodes-list').innerHTML =
+              '<div class="muted">请在右上角输入有效的 Admin Token 后刷新</div>';
+          }
+          return;
+        }
+        const nodes = await nResp.json();
+        document.getElementById('node-count').textContent = `${nodes.length} 台`;
+
+        // Sync pinned-node selector while preserving current selection
+        const pinSel = document.getElementById('task-pinned-node');
+        const prevPinned = pinSel.value;
+        pinSel.innerHTML = '<option value="">自动选择最佳设备</option>' +
+          nodes.map(n => `<option value="${escHtml(n.node_id)}">${escHtml(n.display_name)} (${escHtml(n.os)})</option>`).join('');
+        pinSel.value = prevPinned;
+
+        document.getElementById('nodes-list').innerHTML = nodes.length ? nodes.map(n => `
+          <div class="list-item">
+            <div class="row">
+              <strong>${escHtml(n.display_name)}</strong>
+              <div class="row">
+                <span class="${n.online ? 'status-online' : 'status-offline'}">${n.online ? '● 在线' : '○ 离线'}</span>
+                <button class="secondary sm" data-nid="${escHtml(n.node_id)}" onclick="removeNode(this.dataset.nid)">移除</button>
+              </div>
+            </div>
+            <div class="muted">系统: ${escHtml(n.os)} · 并发: ${n.metrics.active_tasks}/${n.metrics.max_concurrency} · IP: ${escHtml((n.lan?.local_ips || []).join(', '))}</div>
+            <div class="muted">标签: ${escHtml((n.tags || []).join(', ') || '无')} · 主工作树: ${escHtml((n.workspaces || []).map(w => w.project_id).join(', ') || '无')}</div>
+          </div>
+        `).join('') : '<div class="muted">尚未配对任何电脑</div>';
+
+        const now = Date.now();
+        const accs = await (await fetch('/v1/accounts', { headers: headers() })).json();
+        document.getElementById('acc-count').textContent = `${accs.length} 个`;
+        document.getElementById('accounts-list').innerHTML = accs.length ? accs.map(a => {
+          const inCd = a.cooldown_until_ms && a.cooldown_until_ms > now;
+          const badge = !a.healthy ? '<span class="status-offline">不可用</span>'
+            : inCd ? '<span class="status-cooldown">⏳ 冷却限流中</span>'
+            : '<span class="status-online">● 健康</span>';
+          return `
+            <div class="list-item">
+              <div class="row"><strong>${escHtml(a.label)} (${escHtml(a.account_id)})</strong>${badge}</div>
+              <div class="row muted">
+                <span>${escHtml(a.provider)} · 租约 ${a.quota_used}/${a.quota_limit || '∞'}</span>
+                <div class="row">
+                  <button class="secondary sm" data-aid="${escHtml(a.account_id)}" onclick="cooldownAccount(this.dataset.aid)">429冷却</button>
+                  <button class="secondary sm" data-aid="${escHtml(a.account_id)}" onclick="removeAccount(this.dataset.aid)">删除</button>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('') : '<div class="muted">暂无托管账号</div>';
+
+        const tasks = await (await fetch('/v1/tasks', { headers: headers() })).json();
+        document.getElementById('tasks-list').innerHTML = tasks.length ? tasks.map(t => {
+          const actions = [];
+          if (t.state === 'awaiting_approval') {
+            actions.push(`<button class="sm" data-tid="${escHtml(t.task_id)}" onclick="event.stopPropagation();approveTask(this.dataset.tid, true)">批准执行</button>`);
+            actions.push(`<button class="danger sm" data-tid="${escHtml(t.task_id)}" onclick="event.stopPropagation();approveTask(this.dataset.tid, false)">拒绝</button>`);
+          } else if (['queued', 'dispatched', 'running', 'blocked_by_dependencies'].includes(t.state)) {
+            actions.push(`<button class="warn sm" data-tid="${escHtml(t.task_id)}" onclick="event.stopPropagation();cancelTask(this.dataset.tid)">取消并终止</button>`);
+          }
+          return `
+            <div class="list-item" style="cursor:pointer" data-tid="${escHtml(t.task_id)}" onclick="loadEvents(this.dataset.tid)">
+              <div class="row">
+                <div>
+                  <strong>${escHtml(t.req.title)}</strong>
+                  ${t.workflow_id ? `<span class="badge">${escHtml(t.workflow_id)}</span>` : ''}
+                  ${t.retry_count > 0 ? `<span class="muted">(重试 #${t.retry_count})</span>` : ''}
+                </div>
+                <div class="row">
+                  <span>[${escHtml(t.state)}] → <code>${escHtml(t.assigned_node_id || '待调度')}</code></span>
+                  ${actions.join(' ')}
+                </div>
+              </div>
+              <div class="muted">同步: ${escHtml(t.sync_plan ? t.sync_plan.strategy : '待定')} · ${escHtml(t.score_breakdown || t.summary || '')}</div>
+            </div>
+          `;
+        }).join('') : '<div class="muted">暂无任务</div>';
+
+        if (selectedTaskId) loadEvents(selectedTaskId);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function createPairCode() {
+      const resp = await fetch('/v1/pairing/codes', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({ label: 'worker-pc', ttl_secs: 3600 })
+      });
+      if (!resp.ok) return;
+      const res = await resp.json();
+      showBanner('一次性设备配对码', res.pairing_code);
+    }
+
+    async function mintMcpShareToken() {
+      const resp = await fetch('/v1/mcp/tokens', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({
+          label: 'external-ai-client',
+          scopes: ['nodes_read', 'tasks_read', 'tasks_write', 'accounts_read', 'accounts_lease'],
+          ttl_secs: 86400
+        })
+      });
+      if (!resp.ok) return;
+      const res = await resp.json();
+      showBanner('受限外部 AI MCP Token', res.mcp_token);
+    }
+
+    async function removeNode(nodeId) {
+      await fetch(`/v1/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE', headers: headers() });
+      refreshAll();
+    }
+
+    async function addAccount() {
+      const id = document.getElementById('acc-id').value.trim();
+      const provider = document.getElementById('acc-provider').value;
+      const secret = document.getElementById('acc-secret').value.trim();
+      if (!id || !secret) return;
+      await fetch('/v1/accounts', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({
+          account_id: id, label: id, provider,
+          scopes: ['*'], secret_payload: secret, quota_limit: 1000, quota_window_secs: 86400, priority: 10
+        })
+      });
+      document.getElementById('acc-secret').value = '';
+      refreshAll();
+    }
+
+    async function cooldownAccount(accountId) {
+      await fetch('/v1/accounts/cooldown', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({ account_id: accountId, cooldown_secs: 120, mark_unhealthy: false })
+      });
+      refreshAll();
+    }
+
+    async function removeAccount(accountId) {
+      await fetch(`/v1/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE', headers: headers() });
+      refreshAll();
+    }
+
+    function buildPayloadFromForm() {
+      const kind = document.getElementById('task-kind').value;
+      const cmd = document.getElementById('task-cmd').value.trim();
+      if (kind === 'build_test') {
+        const parts = cmd.split(/\s+/);
+        return { kind: 'build_test', command: parts[0] || 'echo', args: parts.slice(1), env: {} };
+      }
+      if (kind.startsWith('agent_')) {
+        const map = { agent_codex: 'codex', agent_claude: 'claude_code', agent_gemini: 'gemini_cli' };
+        return { kind: 'agent_dispatch', agent: map[kind], prompt: cmd, extra_args: [], inject_mcp_url: null };
+      }
+      const app = kind === 'app_loom' ? 'loom' : 'beaver';
+      return { kind: 'app_action', app_id: app, action: cmd || 'status', params: {} };
+    }
+
+    async function submitTask() {
+      const title = document.getElementById('task-title').value.trim();
+      const proj = document.getElementById('task-proj').value.trim();
+      const affinity = document.getElementById('task-affinity').value;
+      const pinned = document.getElementById('task-pinned-node').value || null;
+      const requires_approval = document.getElementById('task-approval').checked;
+      const resp = await fetch('/v1/tasks', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({
+          title, project_id: proj || null, pinned_node_id: pinned, affinity,
+          required_tags: [], payload: buildPayloadFromForm(),
+          resource_leases: [], depends_on: [], requires_approval, max_retries: 1, timeout_secs: 600
+        })
+      });
+      if (resp.ok) {
+        const res = await resp.json();
+        if (res.task_id) selectEventTask(res.task_id);
+      }
+      await refreshAll();
+    }
+
+    async function submitSampleDag() {
+      const proj = document.getElementById('task-proj').value.trim() || null;
+      await fetch('/v1/workflows', {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({
+          workflow_name: '编译自检与验证流水线',
+          steps: [
+            {
+              step_key: 'step1_rustc',
+              after_steps: [],
+              task: {
+                title: 'DAG [1/2] 检查 Rust 工具链',
+                project_id: proj,
+                affinity: 'prefer_local',
+                payload: { kind: 'build_test', command: 'rustc', args: ['--version'], env: {} },
+                max_retries: 1
+              }
+            },
+            {
+              step_key: 'step2_cargo',
+              after_steps: ['step1_rustc'],
+              task: {
+                title: 'DAG [2/2] 检查 Cargo 版本 (含人工审批门禁)',
+                project_id: proj,
+                affinity: 'prefer_local',
+                requires_approval: true,
+                payload: { kind: 'build_test', command: 'cargo', args: ['--version'], env: {} },
+                max_retries: 1
+              }
+            }
+          ]
+        })
+      });
+      await refreshAll();
+    }
+
+    async function approveTask(taskId, approved) {
+      await fetch(`/v1/tasks/${encodeURIComponent(taskId)}/approve`, {
+        method: 'POST', headers: headers(),
+        body: JSON.stringify({ approved, reason: approved ? 'Web 控制台已确认' : '人工拒绝' })
+      });
+      await refreshAll();
+    }
+
+    async function cancelTask(taskId) {
+      await fetch(`/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST', headers: headers() });
+      await refreshAll();
+    }
+
+    function selectEventTask(taskId) {
+      if (selectedTaskId !== taskId) {
+        selectedTaskId = taskId;
+        lastEventSeq = 0;
+        eventSelection++;
+        document.getElementById('events-log').textContent = '暂无日志输出';
+      }
+    }
+
+    async function loadEvents(taskId) {
+      selectEventTask(taskId);
+      const selection = eventSelection;
+      const resp = await fetch(`/v1/tasks/${encodeURIComponent(taskId)}/events?after_seq=${lastEventSeq}`, { headers: headers() });
+      if (!resp.ok) return;
+      const rows = await resp.json();
+      if (eventSelection !== selection) return;
+      const evs = rows.filter(ev => ev.seq > lastEventSeq);
+      const box = document.getElementById('events-log');
+      if (evs.length) {
+        if (box.textContent === '暂无日志输出' || box.textContent.startsWith('点击任意任务')) {
+          box.textContent = '';
+        }
+        const chunk = evs.map(e => `[#${e.seq} ${e.stream}] ${e.message}`).join('\n');
+        box.textContent = box.textContent ? (box.textContent + '\n' + chunk) : chunk;
+        lastEventSeq = evs[evs.length - 1].seq;
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    function toggleAutoRefresh() {
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+      }
+      if (document.getElementById('auto-refresh').checked) {
+        refreshTimer = setInterval(refreshAll, 3000);
+      }
+    }
+
+    initAuthToken();
+    refreshAll();
+    toggleAutoRefresh();
+  </script>
+</body>
+</html>

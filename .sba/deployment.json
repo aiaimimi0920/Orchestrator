@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 2,
+  "target": "cloudflare-workers",
+  "accountPath": ["accountId"],
+  "accountMode": "single",
+  "accounts": [
+    {
+      "key": "runtime",
+      "label": "Cloudflare 运行账号",
+      "path": ["accountId"],
+      "secret": "ORCH_CLOUDFLARE_API_TOKEN"
+    }
+  ],
+  "applicationSecrets": [
+    "ORCH_ADMIN_TOKEN",
+    "ORCH_MASTER_SECRET"
+  ],
+  "defaults": {
+    "hubDefaultId": "default"
+  },
+  "fields": [
+    {
+      "path": ["workerName"],
+      "label": "Orchestrator 控制面 Worker",
+      "type": "text",
+      "required": true,
+      "template": "orch-{instance}-hub"
+    },
+    {
+      "path": ["workersSubdomain"],
+      "label": "Workers 账号子域",
+      "type": "text",
+      "required": true,
+      "template": "{subdomain:runtime}"
+    },
+    {
+      "path": ["workerOrigin"],
+      "label": "控制面与 MCP 访问入口",
+      "type": "text",
+      "required": true,
+      "template": "https://orch-{instance}-hub.{subdomain:runtime}.workers.dev"
+    },
+    {
+      "path": ["hubDefaultId"],
+      "label": "默认协调命名空间标识",
+      "type": "text",
+      "required": true,
+      "template": "{instance}"
+    }
+  ],
+  "resources": [
+    {
+      "key": "snapshots",
+      "label": "跨网工作区快照与临时中转桶",
+      "kind": "r2",
+      "idPath": ["snapshotsBucket"],
+      "namePath": null,
+      "account": "runtime",
+      "nativeAccount": "runtime",
+      "nameTemplate": "orch-{instance}-snapshots"
+    }
+  ],
+  "targets": [
+    {
+      "kind": "worker",
+      "path": ["workerName"],
+      "account": "runtime"
+    },
+    {
+      "kind": "domain",
+      "path": ["workerOrigin"],
+      "account": "runtime"
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 3,
+  "id": "orchestrator-hub",
+  "name": "Orchestrator 分布式资源与多 Agent 编排中枢",
+  "version": "0.1.0",
+  "entrypoint": "springbok.mjs",
+  "runtime": {
+    "runner": "ubuntu-24.04",
+    "powershell": "7.6.9",
+    "python": "3.12",
+    "node": "22"
+  },
+  "actions": {
+    "deploy": {
+      "timeoutSeconds": 1800
+    },
+    "update": {
+      "timeoutSeconds": 1800
+    },
+    "verify": {
+      "timeoutSeconds": 300
+    },
+    "preview": {
+      "timeoutSeconds": 1800
+    },
+    "destroy-preview": {
+      "timeoutSeconds": 900
+    },
+    "repair": {
+      "timeoutSeconds": 1800
+    }
+  },
+  "secrets": [
+    "ORCH_CLOUDFLARE_API_TOKEN",
+    "ORCH_ADMIN_TOKEN",
+    "ORCH_MASTER_SECRET"
+  ],
+  "repairs": [
+    {
+      "id": "reconcile-secret-or-postcheck",
+      "name": "恢复密钥绑定或发布后业务自检中断的实例",
+      "fromErrorCodes": [
+        "ORCH_SECRET_BIND_FAILED",
+        "ORCH_POSTCHECK_FAILED"
+      ],
+      "fromActions": [
+        "deploy",
+        "update",
+        "repair"
+      ],
+      "secretNames": [
+        "ORCH_CLOUDFLARE_API_TOKEN",
+        "ORCH_ADMIN_TOKEN",
+        "ORCH_MASTER_SECRET"
+      ]
+    }
+  ]
+}

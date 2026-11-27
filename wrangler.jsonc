@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "orchestrator-hub",
+  "main": "apps/orch-cf-worker/build/worker/shim.mjs",
+  "compatibility_date": "2025-04-01",
+  "vars": {
+    "ORCH_DEFAULT_HUB_ID": "default"
+  },
+  "build": {
+    "command": "cargo install --locked --version 0.7.5 --bin worker-build worker-build && worker-build --release --no-opt -- --locked",
+    "cwd": "apps/orch-cf-worker"
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1.0
+    }
+  },
+  "assets": {
+    "directory": "./apps/web/dist",
+    "binding": "ASSETS"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HUB_COORDINATOR",
+        "class_name": "HubCoordinatorDo"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["HubCoordinatorDo"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "SNAPSHOT_BUCKET",
+      "bucket_name": "orchestrator-snapshots"
+    }
+  ]
+}
