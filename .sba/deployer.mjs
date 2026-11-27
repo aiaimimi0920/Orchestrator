@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildWorker, prepareWrangler, toolEnvironment, workerConfig } from './worker-package.mjs';
-import { stagingPlan } from './staging-lifecycle.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { effectivePrefix, stagingPlan } from './staging-lifecycle.mjs';
+import { recoveryId, matchesFirstPublish, sameEmptyBucket } from './first-publish-recovery.mjs';
 
 const CF_API_BASE = 'https://api.cloudflare.com/client/v4';
 const TASK_ID_RE = /^dc-[a-f0-9]{32}$/;
@@ -135,6 +137,7 @@ function safeFetch(url, options = {}, timeoutMs = 30_000) {
  */
 export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
   return {
+    sameEmptyBucket: (request, token) => sameEmptyBucket(request, token, transport),
     async initialWorkerExists({ accountId, workerName, cfToken }) {
       const resp = await transport(`${CF_API_BASE}/accounts/${accountId}/workers/scripts`, {
         headers: { Authorization: `Bearer ${cfToken}` },
@@ -162,18 +165,23 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
       const read = async () => {
         const resp = await transport(url, { headers });
         const value = resp.ok ? await resp.json() : null;
-        return value?.success === true ? value.result?.rules : null;
+        if (value?.success !== true || !Array.isArray(value.result?.rules)) {
+          throw new SbaExecutionAbort('failed', 'ORCH_R2_LIFECYCLE_UNVERIFIED', 'read-r2-lifecycle', resp.status);
+        }
+        return value.result.rules;
       };
       const plan = stagingPlan(await read());
       if (plan === 'ready') return;
       if (plan === 'conflict') throw new SbaExecutionAbort('failed', 'ORCH_R2_LIFECYCLE_UNVERIFIED', 'verify-r2-lifecycle');
       try {
-        const resp = await transport(url, { method: 'PUT', headers, body: JSON.stringify({ rules: plan }) });
+        // GET may omit the default prefix. Send the documented explicit spelling
+        // on PUT and compare equivalently on readback; retain every other field.
+        const comparable = r => ({ ...r, conditions: { prefix: effectivePrefix(r) } });
+        const resp = await transport(url, { method: 'PUT', headers, body: JSON.stringify({ rules: plan.map(comparable) }) });
         if (!resp.ok || (await resp.json()).success !== true) throw new Error();
         const actual = await read();
-        if (stagingPlan(actual) !== 'ready' || !plan.every(r => actual.some(a =>
-          a.id === r.id && a.enabled === r.enabled && a.conditions.prefix === r.conditions.prefix &&
-          a.abortMultipartUploadsTransition?.condition?.maxAge === r.abortMultipartUploadsTransition?.condition?.maxAge))) throw new Error();
+        if (stagingPlan(actual) !== 'ready' || actual.length !== plan.length || !plan.every(r =>
+          actual.some(a => isDeepStrictEqual(comparable(r), comparable(a))))) throw new Error();
       } catch {
         throw new SbaExecutionAbort('unknown', 'ORCH_R2_LIFECYCLE_UNCERTAIN', 'set-r2-lifecycle');
       }
@@ -328,7 +336,9 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
       preview: 'ORCH_PREVIEW_MIGRATION_UNSUPPORTED',
       repair: 'ORCH_REPAIR_BASELINE_UNAVAILABLE',
     };
-    if (Object.hasOwn(unavailable, request.action)) {
+    const recovery = request.action === 'repair' && request.context?.repairId === recoveryId &&
+      matchesFirstPublish(request);
+    if (!recovery && Object.hasOwn(unavailable, request.action)) {
       throw new SbaExecutionAbort('failed', unavailable[request.action], 'check-recovery-capability');
     }
 
@@ -348,8 +358,15 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
 
     const { cfToken, adminToken, masterSecret } = requireWriteSecrets(env);
 
-    if (request.action === 'deploy') {
+    if (request.action === 'deploy' || recovery) {
       t0 = Date.now();
+      const requireBaseline = async (published = false) => {
+        if (!recovery) return;
+        let verified = false;
+        try { verified = await driver.sameEmptyBucket(request, cfToken); } catch { /* fail closed */ }
+        if (!verified) throw new SbaExecutionAbort(published ? 'unknown' : 'failed',
+          'ORCH_REPAIR_BASELINE_UNAVAILABLE', 'verify-original-empty-bucket');
+      };
       const verifyNewTarget = async () => {
         if (await driver.initialWorkerExists({ accountId: cfg.accountId, workerName: cfg.workerName, cfToken })) {
           throw new SbaExecutionAbort('failed', 'ORCH_DEPLOY_TARGET_EXISTS', 'verify-new-target');
@@ -357,6 +374,7 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
       };
       await driver.verifyAccountSubdomain({ ...cfg, cfToken });
       await verifyNewTarget();
+      await requireBaseline();
       recordCheck('preflight-verified', true, t0);
 
       t0 = Date.now();
@@ -365,6 +383,7 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
         cfToken,
         beforePublish: async () => {
           await verifyNewTarget();
+          await requireBaseline();
           await driver.ensureStagingLifecycle({ ...cfg, cfToken });
         },
         secretsMap: {
@@ -379,9 +398,16 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
         await driver.verifyPublicAndMcpGate({ originUrl: cfg.workerOrigin, adminToken });
       } catch (err) {
         recordCheck('service-ready', false, t0);
-        throw new SbaExecutionAbort('deployed-unverified', 'ORCH_POSTCHECK_FAILED', err.failedStep ?? 'verify-service', err.providerStatus);
+        throw new SbaExecutionAbort(recovery ? 'unknown' : 'deployed-unverified', 'ORCH_POSTCHECK_FAILED', err.failedStep ?? 'verify-service', err.providerStatus);
       }
       recordCheck('service-ready', true, t0);
+      if (recovery) {
+        t0 = Date.now();
+        await requireBaseline(true);
+        recordCheck('unchanged-resources-verified', true, t0);
+        recordCheck('data-preserved', true, t0);
+        recordCheck('repair-completed', true, startedAt);
+      }
 
       return {
         ...baseResult(),

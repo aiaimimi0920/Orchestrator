@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "orchestrator-hub",
   "name": "Orchestrator 分布式资源与多 Agent 编排中枢",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "entrypoint": "springbok.mjs",
   "runtime": {
     "runner": "ubuntu-24.04",
@@ -36,6 +36,13 @@
     "ORCH_MASTER_SECRET"
   ],
   "repairs": [
+    {
+      "id": "complete-unpublished-hub",
+      "name": "核对原首发回执及空桶身份后完成首次发布",
+      "fromErrorCodes": ["ORCH_R2_LIFECYCLE_UNVERIFIED"],
+      "fromActions": ["deploy"],
+      "secretNames": ["ORCH_CLOUDFLARE_API_TOKEN", "ORCH_ADMIN_TOKEN", "ORCH_MASTER_SECRET"]
+    },
     {
       "id": "reconcile-secret-or-postcheck",
       "name": "恢复密钥绑定或发布后业务自检中断的实例",

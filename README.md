@@ -62,7 +62,7 @@ Orchestrator/
 
 仓库已包含符合 **SpringBok manifest v3 + deployment v2** 规范的 `.sba/` 接入目录（应用 ID：`orchestrator-hub`，运行时：`ubuntu-24.04` / Node 22）：
 
-- **可执行动作**：`deploy`（首次部署）、`verify`、`destroy-preview`。`update`、`preview`、`repair` 仍有协议入口，但会在调用远端前返回 `failed`。原因分别是缺少可恢复备份、隔离目标上的迁移验证、与父操作绑定的数据基线。历史 R2 摘要不能作为恢复输入。不要用首次部署替代升级。
+- **可执行动作**：`deploy`（首次部署）、`verify`、`destroy-preview`。`complete-unpublished-hub` 是受限的 `repair`：仅接受已核验的首发失败回执，核对原桶创建时间、空对象清单和 Worker 不存在后，才允许向同一目标首次发布。它不能覆盖现有 Worker，也不是通用重试。其余 `repair`、`update`、`preview` 仍会拒绝执行；不要用首次部署替代升级。
 - **声明资源与写入目标**：
   - 单 Cloudflare 运行账号（秘密名：`ORCH_CLOUDFLARE_API_TOKEN`）
   - 平台预创建实例专用 R2 桶：`orch-{instance}-snapshots`（工作区中转，不是业务数据库备份）。首次发布前，SBA 在新桶上初始化并读回 **`orch-staging/` 前缀、1 天后过期**的规则，保留默认分段上传清理；遇到不兼容的自定义规则则停止，不覆盖它们。外部 R2 桶仍需由桶的所有者配置。`snapshots/` 下的离线快照不应被此规则删除。
@@ -78,7 +78,7 @@ Orchestrator/
 node ..\SpringBok\pages\check-example.mjs C:\Users\Public\Project\Orchestrator
 
 # 2. 使用模拟驱动检查 6 个动作的结果合同与输出
-node --test .sba\tests\sba.test.mjs
+node --test .sba\tests\sba.test.mjs .sba\tests\first-publish.test.mjs
 
 # 3. Windows：本地首发包冒烟。需已安装 wasm32-unknown-unknown；只用回环 workerd 和临时数据。
 # 在项目根执行；首次安装固定版本工具或缓存依赖时需要联网。

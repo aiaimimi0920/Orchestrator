@@ -102,7 +102,7 @@ test('supported actions succeed; actions without recovery evidence stop before a
   const { state, ops } = createMockOps();
   const cfgProd = buildGeneratedConfig('prod');
 
-  // 1. deploy (v0.1.0)
+  // 1. deploy (current application version)
   const deployReq = validateRequest(
     {
       schemaVersion: 3,
@@ -111,7 +111,7 @@ test('supported actions succeed; actions without recovery evidence stop before a
       repository: 'aiaimimi0920/Orchestrator',
       sourceSha: SHA_V1,
       applicationId: manifestRaw.id,
-      applicationVersion: '0.1.0',
+      applicationVersion: manifestRaw.version,
       environment: 'prod',
       configuration: cfgProd,
       previous: null,
@@ -141,10 +141,10 @@ test('supported actions succeed; actions without recovery evidence stop before a
       repository: 'aiaimimi0920/Orchestrator',
       sourceSha: SHA_V1,
       applicationId: manifestRaw.id,
-      applicationVersion: '0.1.0',
+      applicationVersion: manifestRaw.version,
       environment: 'prod',
       configuration: cfgProd,
-      previous: { sourceSha: SHA_V1, applicationVersion: '0.1.0' },
+      previous: { sourceSha: SHA_V1, applicationVersion: manifestRaw.version },
     },
     manifestRaw
   );
@@ -357,7 +357,7 @@ test('springbok.mjs CLI writes atomic ResultPath and never leaks secrets on pref
       repository: 'aiaimimi0920/Orchestrator',
       sourceSha: SHA_V1,
       applicationId: manifestRaw.id,
-      applicationVersion: '0.1.0',
+      applicationVersion: manifestRaw.version,
       environment: 'prod',
       configuration: buildGeneratedConfig('prod'),
       previous: null,
