@@ -15,8 +15,17 @@ async page => {
   const gate=home.tasks.find(t=>t.id===recordGate.task_id), bad=home.tasks.find(t=>t.state==='failed');
   check(gate&&bad,'fresh fixtures required');
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.locator('#login-card:visible').waitFor();
+  check(await page.locator('#workspace-rail').isHidden() && await page.locator('#workspace-bar').isHidden(),
+    'workspace chrome leaked before admin login');
+  await page.goto('http://127.0.0.1:4893/#settings');
+  await page.locator('#login-card:visible').waitFor();
+  check(await page.locator('#page-settings').isHidden() && await page.locator('#workspace-rail').isHidden(),
+    'settings leaked before admin login');
+  await page.goto('http://127.0.0.1:4893/');
   await page.locator('#token:visible').fill('orch_dev_admin_token_change_me');
   await page.getByRole('button',{name:'连接并查看任务'}).click();
+  await page.locator('#workspace-rail:visible').waitFor();
   await nav('inbox'); await click('refresh'); await page.locator(`a[href="#task/${gate.id}"]`).click(); await waitText('detail-title',gate.title);
   await click('reject');check(await page.getByRole('dialog').isVisible(),'missing destructive confirmation');
   await page.keyboard.press('Escape');check((await api(`tasks/${gate.id}`)).state==='awaiting_approval','Escape mutated approval');
@@ -129,6 +138,7 @@ async page => {
   check((await page.locator('#mcp-expiry').innerText()).includes('tasks_read')&&!(await page.locator('#mcp-expiry').innerText()).includes('tasks_write'),'read-only scope default');
   await nav('inbox');check(!await page.locator('#mcp-secret').textContent(),'token leaked across sections');
   await nav('settings');await click('disconnect');await page.locator('#login-form:visible').waitFor();
+  check(await page.locator('#workspace-rail').isHidden() && await page.locator('#workspace-bar').isHidden(),'workspace chrome leaked after logout');
   await page.reload();await page.locator('#login-form:visible').waitFor();
   await page.locator('#token').fill('invalid');await page.getByRole('button',{name:'连接并查看任务'}).click();await waitText('sync-error','认证失败');
   await page.locator('#token').fill('orch_dev_admin_token_change_me');await page.getByRole('button',{name:'连接并查看任务'}).click();

@@ -124,7 +124,8 @@ function routeInfo() {
 }
 function renderRoute(focus = false) {
   const {root,param} = routeInfo();
-  const page = root === 'settings' ? root : !connected() ? 'login' : root === 'task' ? 'inbox' : root;
+  const authed = connected();
+  const page = !authed ? 'login' : root === 'task' ? 'inbox' : root;
   if(page!=='inbox') state.initialInbox=null;
   const tab = ['nodes','accounts','mcp'].includes(param) ? param : 'nodes';
   state.refreshAbort?.abort(); state.refreshAbort=null;
@@ -135,28 +136,36 @@ function renderRoute(focus = false) {
   const id = page === 'inbox' && root === 'task' ? param : null;
   if (id !== state.opened || page !== 'inbox') clearDetail();
   state.opened=id;
+  document.documentElement.dataset.authState = authed ? 'ready' : 'gate';
+  show('workspace-rail', authed);
+  show('workspace-bar', authed);
   all('[data-page]').forEach(el => { el.hidden = el.dataset.page !== page; });
   all('[data-nav]').forEach(el => el.setAttribute('aria-current',el.dataset.nav === (page==='login'?'inbox':page) ? 'page':'false'));
   all('[data-resource-tab]').forEach(el => el.setAttribute('aria-current',el.dataset.resourceTab === tab?'page':'false'));
   all('[data-resource]').filter(el=>el.tagName==='SECTION').forEach(el=>{ el.hidden=el.dataset.resource!==tab; });
   $('workbench').classList.toggle('opened',!!id);
   $('page-inbox').classList.toggle('drilldown',!!id);
-  document.querySelector('[data-action="refresh"]').hidden=!connected() || page==='settings';
+  document.querySelector('[data-action="refresh"]').hidden=!authed || page==='settings';
   const current=state.account?.label || (state.token?'单机管理员':'未登录');
-  text('connection-state',current); $('session-dot').classList.toggle('success',connected());
+  text('connection-state',current); $('session-dot').classList.toggle('success',authed);
   text('session-label',state.account?`NAccount · ${current}`:current);
-  document.querySelector('[data-action="disconnect"]').hidden=!connected();
-  show('login-form',state.mode==='local-admin'); show('naccount-form',state.mode==='naccount');
-  show('auth-wait',!['local-admin','naccount'].includes(state.mode));
+  document.querySelector('[data-action="disconnect"]').hidden=!authed;
+  const localLogin = !authed && state.mode === 'local-admin';
+  const naccountLogin = !authed && state.mode === 'naccount';
+  show('login-card', localLogin); show('login-form', localLogin);
+  show('naccount-landing', naccountLogin); show('naccount-form', naccountLogin);
+  show('auth-wait', !authed && !localLogin && !naccountLogin);
   const base=location.origin+(state.account?`/w/${state.account.workspace}`:'');
   text('pair-command',`orch-node --hub ${base} --pair-code <配对码> --projects-root <项目目录>`);
   text('mcp-url',`${base}/mcp`);
   text('sync-time',''); show('pager',false);
   if (focus) {
-    const heading=id && matchMedia('(max-width:54rem)').matches ? document.querySelector('.back-list') : document.querySelector(`#page-${page} h1`);
+    const heading = page === 'login'
+      ? document.querySelector(naccountLogin ? '#naccount-form h1' : localLogin ? '#login-card h1' : '#auth-wait')
+      : id && matchMedia('(max-width:54rem)').matches ? document.querySelector('.back-list') : document.querySelector(`#page-${page} h1`);
     heading?.focus({preventScroll:true});
   }
-  if (connected()) void refreshAll();
+  if (authed) void refreshAll();
 }
 async function refreshAll({ poll = false } = {}) {
   const active = document.activeElement;

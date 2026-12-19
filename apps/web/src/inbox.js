@@ -1,6 +1,7 @@
 const labels = {awaiting_input:'待回复',awaiting_approval:'待审批',failed:'失败',blocked_by_dependencies:'等待依赖',queued:'排队中',
   dispatched:'已下发',running:'运行中',succeeded:'成功',cancelled:'已取消'};
-const views={attention:'待处理',input:'等待回复的任务',approval:'待审批',failed:'待核查的失败任务',active:'进行中',all:'全部任务'};
+const views={attention:'待处理',input:'待回复',approval:'待审批',failed:'待核查失败',active:'进行中',all:'全部任务'};
+const listLabel = f => (f === 'attention' || f === 'all') ? '' : views[f];
 const activeStates=['blocked_by_dependencies','queued','dispatched','running'];
 const tone = s => ({failed:'danger',awaiting_input:'signal',awaiting_approval:'signal',succeeded:'success',cancelled:'muted'}[s] || 'info');
 const endpoint = id => `/v1/tasks/${encodeURIComponent(id)}`;
@@ -15,7 +16,7 @@ function clearDetail() {
 }
 function drawRows() {
   const rows = state.rows;
-  text('list-title',views[state.filter]);
+  text('list-title',listLabel(state.filter));
   all('[data-action="filter"]').forEach(el=>{
     const pressed=String(el.dataset.value===state.filter);
     if (el.getAttribute('aria-pressed')!==pressed) el.setAttribute('aria-pressed',pressed);
@@ -24,14 +25,14 @@ function drawRows() {
   html('tasks-list',rows.length ? rows.map(t=>`<a class="task-row" href="${esc(taskLink(t.id))}" ${detailId===t.id?'aria-current="true"':''}>
     <span class="spread"><span class="pill ${tone(t.state)}">${esc(labels[t.state]||t.state)}${t.reviewed?' · 已核查':''}</span><small>${esc(dateTime(t.updated))}</small></span>
     <strong>${esc(t.title)}</strong><span class="row-meta">${esc(t.project||'无关联项目')} · ${esc(t.node||'未分配设备')}${t.parent_id?' · 子任务':''}${t.question?' · 提问：'+esc(t.question):''}</span></a>`).join('') :
-    `<div class="empty"><strong>${none}</strong><p>${state.query?'可以更换关键词，或切到全部任务。':'可切换到全部任务查看历史记录，或创建一条新任务。'}</p></div>`);
+    `<div class="empty"><strong>${none}</strong></div>`);
 }
 function switchFilter(filter, keepQuery=true) {
   if (!(filter in views)) return;
   state.filter=filter; state.offset=0;
   if (!keepQuery) { state.query=''; $('task-search').value=''; }
   state.rows=[]; clearDetail(); html('tasks-list','<div class="empty">正在读取队列…</div>');
-  text('list-title',views[filter]); show('pager',false);
+  text('list-title',listLabel(filter)); show('pager',false);
   if (location.hash.startsWith('#task/')) location.hash='inbox'; else renderRoute();
 }
 async function refreshInbox(current) {
@@ -95,13 +96,10 @@ function drawDetail(t, children=[]) {
   html('detail-relations',rels.join(''));
   show('detail-relations',rels.length>0);
   text('detail-command',execution(req.payload));
-  const hints={awaiting_input:'AI 正在等待你的答复；在下方回复后将在原设备继续执行。',
-    awaiting_approval:'等待你的决定。批准只放行调度，不代表设备已经开始执行。',failed:'执行失败；请检查退出码和下方日志。',
-    queued:'等待匹配的在线设备和可用执行槽位。',blocked_by_dependencies:'等待上游步骤成功。'};
   const pendingQ=t.session?.pending_question, release=t.session?.resident_release;
   const releaseNote=release==='host_exited'?'设备已确认原驻留宿主退出。':
-    release?'已请求关闭，尚未确认宿主退出。若设备已重启或长时间无回执，请核对原终端。':'';
-  text('detail-result',[t.state==='awaiting_approval'?hints[t.state]:(pendingQ?`提问：${pendingQ}`:(t.summary||hints[t.state]||'')),
+    release?'已请求关闭，尚未确认宿主退出。':'';
+  text('detail-result',[pendingQ?`提问：${pendingQ}`:(t.summary||''),
     t.exit_code!=null?`退出码 ${t.exit_code}`:'',t.retry_count?`已自动重试 ${t.retry_count} 次`:'',releaseNote].filter(Boolean).join(' · '));
   show('detail-result',!!$('detail-result').textContent);
   const resident=req.payload.session_mode==='herdr_interactive';

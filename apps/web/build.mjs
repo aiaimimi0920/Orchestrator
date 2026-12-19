@@ -47,7 +47,7 @@ ${src('layout.css')}`;
 const hash=value=>`'sha256-${createHash('sha256').update(value).digest('base64')}'`;
 const policy=`default-src 'none'; base-uri 'none'; script-src ${hash(theme)} ${hash(app)}; style-src ${hash(styles)}; img-src data:; manifest-src data:; connect-src 'self'`;
 const html = `<!doctype html>
-<html lang="zh-CN" class="neuro-root" data-neuro-mode="dark">
+<html lang="zh-CN" class="neuro-root" data-neuro-mode="dark" data-auth-state="gate">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}">

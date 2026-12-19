@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="zh-CN" class="neuro-root" data-neuro-mode="dark">
+<html lang="zh-CN" class="neuro-root" data-neuro-mode="dark" data-auth-state="gate">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; script-src 'sha256-eBFm+joF8ZtrFJbopHfRYz7W7PflKSi5eA9h4bTh7aU=' 'sha256-fSnb1McmUziQ5S1RjwtVM7C1PpU+5/lx6ZVThMcsx/w='; style-src 'sha256-KJlqzEAAzUexyjb/ZlCvfmMyt0iryyMfzg08vgn+ZFs='; img-src data:; manifest-src data:; connect-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; script-src 'sha256-eBFm+joF8ZtrFJbopHfRYz7W7PflKSi5eA9h4bTh7aU=' 'sha256-RRsEmY6jiUEc/XGc8XsWh8baKsvMhKhUAfyTmkhDaa0='; style-src 'sha256-BfZK9FCabw8opV+NyfUOiy672f3fwP3A2LCQskAY8dU='; img-src data:; manifest-src data:; connect-src 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#06080d">
@@ -335,40 +335,76 @@ textarea.n-input { min-height: 90px; resize: vertical; }
   .neuro-root :where(button, a, input, select, textarea, summary, [tabindex]):focus-visible { outline-color: Highlight; }
 }
 
-/* Layout for the operator workbench. Use the pinned Neuro control and color tokens. */
+/* Layout for the operator workbench & NeuroMail-style auth gate. */
 html.neuro-root { min-height:100%; font-size:100%; scrollbar-gutter:stable; }
-body { margin:0; font-size:.875rem; }
-.shell { display:grid; grid-template-columns:13rem minmax(0,1fr); min-height:100vh; }
-.rail { background:var(--n-rail); border-right:1px solid var(--n-line); display:flex; flex-direction:column; gap:14px; padding:24px 14px; align-self:start; position:sticky; top:0; min-height:100vh; }
-.brand { display:flex; align-items:center; gap:10px; font:700 1.15rem/1.25 var(--n-font-sans); margin:0 6px 28px; }
-.brand-mark { border-radius:7px; width:31px; height:31px; display:grid; place-items:center; font:24px/1 var(--n-mono); background:var(--n-yellow); color:var(--n-on-primary); }
-.eyebrow { font:600 .67rem/1.4 var(--n-mono); letter-spacing:.13em; color:var(--n-muted); }
-.rail>.eyebrow { padding-left:9px; }
-.rail nav { display:grid; gap:5px; }
-.rail nav a { justify-content:flex-start; min-height:42px; }
-.rail-foot { display:flex; align-items:center; gap:9px; margin-top:auto; border-top:1px solid var(--n-line); padding:15px 8px 0; color:var(--n-muted); }
+body { margin:0; font-size:.875rem; background:var(--n-bg); color:var(--n-text); }
+.shell { display:grid; grid-template-columns:13.25rem minmax(0,1fr); min-height:100dvh; }
+.neuro-root[data-auth-state="gate"] .shell, .shell:has(#workspace-rail[hidden]) { display:flex; flex-direction:column; min-height:100dvh; background:var(--n-bg); }
+.neuro-root[data-auth-state="gate"] main, .shell:has(#workspace-rail[hidden]) main { flex:1; display:flex; flex-direction:column; max-width:none; padding:0 clamp(20px,7vw,112px); }
+.neuro-root[data-auth-state="gate"] main > :is(#notice,#sync-error), .shell:has(#workspace-rail[hidden]) main > :is(#notice,#sync-error) { width:min(100%,1120px); margin:16px auto 0; }
+#page-login:not([hidden]) { flex:1; display:flex; flex-direction:column; width:100%; }
+.auth-wait { margin:auto; color:var(--n-muted); font-size:.9375rem; text-align:center; padding:32px 16px; max-width:34rem; }
+.nm-home { width:min(100%,1120px); margin-inline:auto; flex:1; display:flex; flex-direction:column; }
+.nm-home header, .nm-home header > span, .nm-home footer { display:flex; align-items:center; gap:12px; }
+.nm-home header { justify-content:space-between; padding-block:28px; }
+.nm-home header > span { font-size:1.2rem; font-weight:650; letter-spacing:-.03em; color:var(--n-text); }
+.brand-icon { display:inline-flex; flex-shrink:0; }
+.brand-icon svg { width:30px; height:30px; }
+.nm-home a, .nm-home footer, .nm-home small { color:var(--n-muted); font-size:.875rem; line-height:1.6; }
+.nm-home a { text-decoration:none; }
+.nm-home a:hover, .nm-home a:focus-visible { color:var(--n-signal); text-decoration:underline; }
+.nm-home footer { flex-wrap:wrap; gap:12px 24px; padding-block:24px; border-top:1px solid var(--n-line); }
+.nm-home footer span { margin-right:auto; }
+.nm-intro { display:grid; grid-template-columns:1fr 1fr; gap:clamp(32px,7vw,96px); align-items:center; flex:1; padding-block:44px 72px; }
+.nm-intro .auth { padding:0; text-align:left; margin:0; }
+.nm-intro .auth h1 { margin:0; font-size:clamp(2.35rem,4.5vw,4.1rem); line-height:1.2; letter-spacing:-.05em; font-weight:700; }
+.nm-intro .auth p { max-width:24em; font-size:1.05rem; color:var(--n-muted); line-height:1.8; margin:22px 0 26px; }
+.nm-intro .auth button { min-height:44px; padding-inline:24px; }
+.nm-inbox { min-width:0; background:var(--n-panel); border:1px solid var(--n-line); border-radius:12px; padding:4px 24px; }
+.nm-inbox > div { display:flex; align-items:flex-start; gap:14px; padding:18px 0; }
+.nm-inbox > div:first-child { align-items:center; justify-content:space-between; padding-block:14px; }
+.nm-inbox > div + div { border-top:1px solid var(--n-line); }
+.nm-inbox i { position:relative; border-radius:50%; display:grid; place-items:center; flex:0 0 36px; height:36px; font-style:normal; font-weight:600; font-size:.875rem; color:var(--n-success); background:color-mix(in srgb,currentColor 13%,transparent); }
+.nm-inbox i.unread::after { content:''; position:absolute; width:7px; height:7px; border-radius:50%; top:0; right:0; background:var(--n-signal); box-shadow:0 0 0 2px var(--n-panel); }
+.nm-inbox > div:nth-child(3) i { color:var(--n-signal); }
+.nm-inbox > div:nth-child(4) i { color:var(--n-info); }
+.nm-inbox span { flex:1; min-width:0; display:grid; font-size:.9rem; gap:4px; }
+.nm-inbox span > * { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.nm-inbox small { margin:0; font-size:.8rem; }
+.nm-inbox span strong { font-weight:500; }
+.nm-inbox time { color:var(--n-muted); font:.76rem/1.6 var(--n-mono); white-space:nowrap; }
+.local-login { width:min(100%,24rem); margin:auto; padding:26px; }
+.local-login .brand { margin:0 0 4px; }
+.local-login h1 { font-size:1.3rem; margin:0 0 4px; }
+.local-login button[type="submit"] { width:100%; min-height:40px; }
+
+.rail { background:var(--n-rail); border-right:1px solid var(--n-line); display:flex; flex-direction:column; gap:12px; padding:18px 12px; align-self:start; position:sticky; top:0; min-height:100dvh; }
+.brand { display:flex; align-items:center; gap:10px; font:650 1.05rem/1.25 var(--n-font-sans); margin:0 4px 12px; }
+.rail nav { display:grid; gap:4px; }
+.rail nav a { justify-content:flex-start; min-height:36px; }
+.rail-foot { display:flex; align-items:center; gap:8px; margin-top:auto; border-top:1px solid var(--n-line); padding:12px 6px 0; color:var(--n-muted); font-size:.8125rem; }
 .dot { display:inline-block; width:8px; height:8px; flex:none; background:var(--n-muted); border-radius:50%; }
 .dot.signal {background:var(--n-signal)} .dot.danger {background:var(--n-danger)} .dot.info {background:var(--n-info)} .dot.success {background:var(--n-success)}
-main { padding:0 clamp(16px,3.5vw,54px) 52px; min-width:0; width:100%; max-width:105rem; margin-inline:auto; }
+main { padding:0 clamp(16px,2.8vw,36px) 36px; min-width:0; width:100%; max-width:96rem; margin-inline:auto; box-sizing:border-box; }
 main:focus {outline:none}
-.utility { min-height:54px; border-bottom:1px solid var(--n-line); gap:8px; color:var(--n-muted); font: .76rem var(--n-mono); }
+.utility { min-height:44px; border-bottom:1px solid var(--n-line); gap:8px; color:var(--n-muted); font:.75rem var(--n-mono); }
 .spread,.section-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 14px; }
-.section-head { padding:clamp(20px,3vw,40px) 0 22px; }
-.section-head h1 { font-size:clamp(1.65rem,2.6vw,2.35rem); line-height:1.2; letter-spacing:-.04em; margin:6px 0 9px; }
-.metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:18px; }
-.metric.n-button { background:var(--n-panel); padding:14px 16px; border-radius:8px; }
+.section-head { padding:18px 0 14px; }
+.section-head h1 { font-size:1.35rem; font-weight:650; line-height:1.25; letter-spacing:-.02em; margin:0; }
+.metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin-bottom:14px; }
+.metric.n-button { background:var(--n-panel); padding:11px 14px; border-radius:8px; }
 .metric[aria-pressed="true"] { border-color:var(--n-signal-line); }
 .metric .n-button-label,.metric-body { width:100%; }
 .metric-body,.metric-caption { display:flex; align-items:center; gap:8px; }
 .metric-body {justify-content:space-between}
-.metric b { font:600 1.65rem/1 var(--n-mono); }
-.metric-caption { color:var(--n-muted); font-size:.82rem; }
+.metric b { font:600 1.4rem/1 var(--n-mono); }
+.metric-caption { color:var(--n-muted); font-size:.8125rem; }
 .workbench { display:grid; grid-template-columns:minmax(15rem,.82fr) minmax(0,1.2fr); gap:14px; align-items:start; }
 .queue-pane {padding:0; overflow:hidden;}
-.pane-head,.inspector { padding:18px; }
-.pane-head h2 {font-size:1.15rem; margin-top:3px}
-.queue-tools { display:grid; gap:10px; padding:0 18px 14px; }
-.task-row { display:grid; gap:6px; padding:13px 16px; border-top:1px solid var(--n-line); border-inline-start:3px solid transparent; }
+.inspector { padding:18px; }
+.queue-tools { display:grid; gap:10px; padding:14px 16px; }
+.queue-label { color:var(--n-muted); font-size:.78rem; }
+.task-row { display:grid; gap:5px; padding:12px 16px; border-top:1px solid var(--n-line); border-inline-start:3px solid transparent; }
 .neuro-root .task-row { color:var(--n-text); text-decoration:none; }
 .task-row:hover { background:var(--n-hover); }
 .task-row[aria-current] { border-inline-start-color:var(--n-signal); background:var(--n-signal-soft); }
@@ -377,52 +413,63 @@ main:focus {outline:none}
 .task-row small,.row-meta,.resource-row p,#pager,.empty p {color:var(--n-muted); font-size:.77rem;}
 .pill { display:inline-block; font:600 .74rem/1.5 var(--n-font-sans); padding:1px 7px; border-radius:4px; color:var(--n-muted); background:var(--n-control); border:1px solid var(--n-line); }
 .pill.signal {color:var(--n-signal)} .pill.danger {color:var(--n-danger)} .pill.info {color:var(--n-info)} .pill.success {color:var(--n-success)}
-#pager {padding:12px; border-top:1px solid var(--n-line)}
-.placeholder,.empty {display:grid; align-content:center; gap:6px; padding:22px 18px;}
-.placeholder { min-height:12rem; justify-items:center; text-align:center; }
-.placeholder .n-icon { color:var(--n-muted); width:24px; height:24px; margin-bottom:4px; }
-.back-list {display:none} #detail-title {font-size:1.35rem; margin-top:6px}
-#detail-body { margin-top:14px; }
+#pager {padding:10px 14px; border-top:1px solid var(--n-line)}
+.placeholder,.empty {display:grid; align-content:center; gap:4px; padding:18px 16px;}
+.placeholder { min-height:9rem; justify-items:center; text-align:center; }
+.back-list {display:none}
+.detail-head { display:flex; align-items:center; flex-wrap:wrap; gap:8px 10px; }
+#detail-title {font-size:1.2rem; margin:0}
+#detail-body { margin-top:4px; }
 dl {display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;margin:0;font-size:.81rem}
 dt {color:var(--n-muted)} dd {margin:0;overflow-wrap:anywhere}
-pre,.secret code { white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; font:.8rem/1.55 var(--n-mono); background:var(--n-surface); border:1px solid var(--n-line); border-radius:5px; padding:10px 12px; margin:6px 0 0; max-height:17rem; overflow:auto; }
-.callout,.secret,#notice,#sync-error {border-left:3px solid var(--n-info); border-radius:4px; padding:10px 13px; background:var(--n-control); overflow-wrap:anywhere;}
+pre,.secret code,#mcp-url { white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; font:.8rem/1.55 var(--n-mono); background:var(--n-surface); border:1px solid var(--n-line); border-radius:5px; padding:8px 11px; margin:4px 0 0; max-height:17rem; overflow:auto; }
+#mcp-url { margin:0; padding:4px 9px; font-size:.77rem; }
+.callout,.secret,#notice,#sync-error {border-left:3px solid var(--n-info); border-radius:4px; padding:9px 12px; background:var(--n-control); overflow-wrap:anywhere;}
 .reply-box { border:1px solid var(--n-signal-line,var(--n-line)); border-radius:6px; padding:12px; background:var(--n-surface); }
 #detail-relations a { color:var(--n-info); }
 #notice,#sync-error { margin-top:12px; }
 #notice[data-tone="error"],#sync-error {border-color:var(--n-danger)}
-.resource-nav,.sub-section {margin-block:0 15px}
+.resource-nav,.sub-section {margin-block:0 12px}
 .form-panel,[data-page="resources"]>.n-panel {max-width:48rem;}
-.sub-section {margin-top:14px}
-details>summary {font-weight:650; padding:8px 0}
-details[open]>summary {margin-bottom:5px}
+.sub-section {margin-top:12px}
+details>summary {font-weight:600; padding:6px 0; cursor:pointer}
+details[open]>summary {margin-bottom:4px}
 .resource-row {border-bottom:1px solid var(--n-line);padding:10px 0}
 .resource-row p {margin:4px 0}
 fieldset {border:1px solid var(--n-line);border-radius:5px;display:grid;gap:8px;min-width:0}
-dialog {width:min(27rem,90vw); padding:22px; color:var(--n-text); background:var(--n-panel);border:1px solid var(--n-line);border-radius:8px;}
+dialog {width:min(26rem,90vw); padding:20px; color:var(--n-text); background:var(--n-panel);border:1px solid var(--n-line);border-radius:8px;}
 dialog::backdrop {background:var(--n-overlay)}
-dialog p {overflow-wrap:anywhere}
+dialog h2 {margin:0; font-size:1.15rem}
+dialog p {overflow-wrap:anywhere; margin:0}
 .skip {position:absolute; left:12px; top:-60px; z-index:3; background:var(--n-panel); padding:8px;} .skip:focus {top:6px}
 @media (max-width:68rem) { .shell {grid-template-columns:10.5rem minmax(0,1fr)} .rail{padding-inline:8px} main{padding-inline:16px} }
 @media (max-width:54rem) {
-  .shell{display:block} .rail{min-height:0;position:static;padding:max(10px,env(safe-area-inset-top)) 12px 6px;border-right:0;border-bottom:1px solid var(--n-line);gap:8px}
-  main{padding-bottom:max(52px,calc(24px + env(safe-area-inset-bottom)))}
-  .brand {margin:0 0 0 4px;font-size:1rem} .brand-mark{width:24px;height:24px;font-size:18px}
-  .rail>.eyebrow,.rail-foot{display:none} .rail nav{display:flex;gap:3px;flex-wrap:wrap}
-  .rail nav a{min-height:32px;padding:4px 8px} .rail nav .n-icon{display:none}
-  .utility{min-height:44px} .workbench{grid-template-columns:minmax(0,1fr)}
-  .workbench:not(.opened) .inspector,.workbench.opened .queue-pane {display:none} .workbench.opened .back-list {display:inline-flex}
-  .drilldown>.section-head,.drilldown>.metrics{display:none} .drilldown .inspector{margin-top:12px}
-  .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px} .metric.n-button{padding:10px} .metric b{font-size:1.25rem}
+  .shell{display:block} .rail{min-height:0;position:static;padding:max(8px,env(safe-area-inset-top)) 12px 6px;border-right:0;border-bottom:1px solid var(--n-line);gap:6px}
+  main{padding-bottom:max(40px,calc(20px + env(safe-area-inset-bottom)))}
+  .brand {margin:0 0 0 2px;font-size:.98rem} .brand-icon svg{width:24px;height:24px}
+  .rail-foot{display:none} .rail nav{display:flex;gap:3px;flex-wrap:wrap}
+  .rail nav a{min-height:30px;padding:4px 8px} .rail nav .n-icon{display:none}
+  .utility{min-height:40px} .workbench{grid-template-columns:minmax(0,1fr)}
+  .workbench:not(.opened) .inspector,.workbench.opened .queue-pane {display:none} .workbench.opened .back-list {display:inline-flex; margin-bottom:10px}
+  .drilldown>.section-head,.drilldown>.metrics{display:none} .drilldown .inspector{margin-top:10px}
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px} .metric.n-button{padding:9px 10px} .metric b{font-size:1.2rem}
+  .nm-intro { grid-template-columns:minmax(0,1fr); gap:36px; padding-block:28px 44px; }
+  .nm-home header { padding-block:18px; }
+  .nm-home footer span { display:none; }
+  .nm-intro .auth button { width:100%; }
+  .nm-inbox { padding-inline:16px; }
+  .nm-inbox > div { padding-block:14px; gap:10px; }
+  .nm-inbox i { flex-basis:30px; height:30px; font-size:.8rem; }
 }
 @media(max-width:30rem) {
-  main{padding-inline:12px} .section-head{padding:16px 0 13px} .metric-body{align-items:flex-start;flex-direction:column}
+  .neuro-root[data-auth-state="gate"] main, .shell:has(#workspace-rail[hidden]) main { padding-inline:14px; }
+  main{padding-inline:12px} .section-head{padding:14px 0 10px} .metric-body{align-items:flex-start;flex-direction:column}
   .rail nav a{font-size:.77rem;padding-inline:5px} .inspector{padding:13px} .n-panel.form-panel{padding:14px}
 }
 </style>
 </head>
 <body>
-<div class="shell"><a class="skip" href="#main-content">跳到内容</a><aside class="rail"><div class="brand"><span class="brand-mark" aria-hidden="true">◧</span><b>Orchestrator</b></div><div class="eyebrow" aria-hidden="true">WORKSPACE</div><nav aria-label="主导航"><a href="#inbox" data-nav="inbox" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3h9M5 8h9M5 13h9M2 3h.1M2 8h.1M2 13h.1"></path></svg>任务收件箱</span></a><a href="#compose" data-nav="compose" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2v12M2 8h12"></path></svg>新建任务</span></a><a href="#resources" data-nav="resources" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 2h4v4H2zM10 2h4v4h-4zM2 10h4v4H2zM10 10h4v4h-4z"></path></svg>资源与接入</span></a><a href="#settings" data-nav="settings" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8h.1M8 8h.1M13 8h.1"></path></svg>设置</span></a></nav><div class="rail-foot"><i class="dot" id="session-dot"></i><span id="connection-state">未连接</span></div></aside><main id="main-content" tabindex="-1"><div class="utility spread"><span id="hub-label">Orchestrator 控制面</span><div class="n-row"><span id="sync-time"></span><button data-action="refresh" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">刷新</span></button></div></div><div id="notice" role="status" hidden=""></div><div id="sync-error" role="alert" hidden=""></div><section id="page-login" data-page="login" hidden=""><header class="section-head"><div><div class="eyebrow" aria-hidden="true">WORKSPACE</div><h1 tabindex="-1">进入工作区</h1><p class="n-muted">在这里查看任务，处理待审批和失败。</p></div></header><section class="n-panel form-panel"><p id="auth-wait" role="status">正在确认登录方式…</p><form id="naccount-form" class="n-stack" hidden="" action="/auth/login" method="post"><h2>个人工作区</h2><p class="n-muted">使用 NAccount 登录。任务、执行设备和托管凭据只属于你的账号。</p><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">使用 NAccount 登录</span></button></div></form><form id="login-form" class="n-stack" hidden=""><div class="n-field"><label for="token">Admin Token</label><input id="token" type="password" required="" autoComplete="off" class="n-input"/></div><p class="n-muted">仅在当前浏览器标签页保存。外部 AI 的 MCP Token 不能用于登录管理台。</p><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">连接并查看任务</span></button></div></form></section></section><section id="page-inbox" data-page="inbox" hidden=""><header class="section-head"><div><div class="eyebrow" aria-hidden="true">OPERATIONS  /  01</div><h1 tabindex="-1">任务收件箱</h1><p class="n-muted">先处理需要你决定的任务，再查看执行进展。</p></div><a href="#compose" class="n-button n-button-link n-button--secondary n-button-wrap"><span class="n-button-label">＋ 新建任务</span></a></header><div class="metrics"><button data-action="filter" data-value="input" aria-label="筛选待回复" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot signal"></i>待回复</span><b id="count-input">—</b></span></span></button><button data-action="filter" data-value="approval" aria-label="筛选待审批" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot signal"></i>待审批</span><b id="count-approval">—</b></span></span></button><button data-action="filter" data-value="failed" aria-label="筛选待核查失败" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot danger"></i>待核查失败</span><b id="count-failed">—</b></span></span></button><button data-action="filter" data-value="active" aria-label="筛选进行中" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot info"></i>进行中</span><b id="count-active">—</b></span></span></button></div><div class="workbench" id="workbench"><section class="n-panel queue-pane"><div class="pane-head"><div class="eyebrow" aria-hidden="true">QUEUE</div><h2 id="list-title">待处理</h2></div><div class="queue-tools"><div class="n-row"><button data-action="filter" data-value="attention" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">待处理</span></button><button data-action="filter" data-value="all" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">全部任务</span></button></div><input id="task-search" type="search" maxLength="160" placeholder="搜索标题、项目或任务 ID" aria-label="搜索当前队列" class="n-input"/></div><div id="tasks-list" aria-label="任务列表"></div><footer id="pager" class="spread" hidden=""><button data-action="prev" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">上一页</span></button><span id="page-number"></span><button data-action="next" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">下一页</span></button></footer></section><section aria-label="任务详情" id="inspector" class="n-panel inspector"><div class="spread"><div class="eyebrow" aria-hidden="true">INSPECTOR  /  任务详情</div><a href="#inbox" class="n-button n-button-link n-button--secondary n-compact n-button-wrap back-list"><span class="n-button-label">返回列表</span></a></div><div id="detail-empty" class="placeholder"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3h9M5 8h9M5 13h9M2 3h.1M2 8h.1M2 13h.1"></path></svg><h2>任务详情</h2><p class="n-muted">选择一条任务，查看执行内容、处理操作和日志。</p></div><div id="detail-body" hidden=""><div class="n-stack"><div><span id="detail-status" class="pill"></span><h2 id="detail-title" tabindex="-1"></h2></div><div id="detail-facts"></div><div id="detail-relations" class="callout" hidden=""></div><div><h3>执行内容</h3><pre id="detail-command" class="spec"></pre></div><div id="detail-result" class="callout"></div><form id="reply-form" class="reply-box n-stack" hidden=""><p id="reply-warning" class="callout" role="status" hidden=""></p><div class="n-field"><label for="reply-input"><span id="reply-label">回复并继续</span></label><textarea id="reply-input" rows="2" maxLength="16000" aria-describedby="reply-warning" placeholder="输入回复或追问指令…" class="n-input"></textarea></div><div class="n-row"><button id="reply-submit" type="submit" class="n-button n-button--primary"><span class="n-button-label">发送并继续</span></button><button id="reply-reuse" hidden="" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">已核对，沿用草稿</span></button></div></form><div class="n-row"><button data-action="approve" type="button" class="n-button n-button--primary n-button-wrap"><span class="n-button-label">批准调度</span></button><button data-action="reject" type="button" class="n-button n-button--danger n-button-wrap"><span class="n-button-label">拒绝任务</span></button><button data-action="terminal" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">抓取实时画面</span></button><button data-action="interrupt" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">打断本轮</span></button><button data-action="release" type="button" class="n-button n-button--danger n-button-wrap"><span class="n-button-label">关闭驻留终端</span></button><button data-action="review" type="button" class="n-button n-button--positive n-button-wrap"><span class="n-button-label">标记已核查</span></button><button data-action="reopen" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">重新列入待处理</span></button><button data-action="clone" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">复制为新任务</span></button><button data-action="cancel" type="button" class="n-button n-button--danger n-button-wrap"><span class="n-button-label">取消任务</span></button><button data-action="next-task" type="button" class="n-button n-button--quiet n-button-wrap"><span class="n-button-label">下一条待处理</span></button></div><div id="terminal-wrap" hidden=""><div class="spread"><h3>终端画面快照（按需拉取）</h3><small id="terminal-time" class="n-muted"></small></div><pre id="terminal-screen" tabindex="0" aria-label="终端画面快照"></pre></div><details id="detail-routing"><summary>路由、依赖与权限</summary><div id="detail-meta"></div></details><div><div class="spread"><h3>执行日志</h3><small id="log-status" class="n-muted"></small></div><pre id="events-log" tabindex="0" aria-label="执行日志">暂无日志输出</pre></div></div></div></section></div></section><section id="page-compose" data-page="compose" hidden=""><header class="section-head"><div><div class="eyebrow" aria-hidden="true">DISPATCH  /  02</div><h1 tabindex="-1">新建任务</h1><p class="n-muted">描述要做的事，由控制面选择设备。提交后直接跟踪这条任务。</p></div></header><section class="n-panel form-panel"><form id="task-form" class="n-stack"><div id="pending-submission" class="callout" hidden=""><p id="pending-description" role="status"></p><div class="n-row"><button data-action="lookup-submission" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">核对原提交</span></button><button data-action="forget-submission" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">停止跟踪</span></button></div></div><div id="clone-note" class="callout" hidden=""></div><div id="clone-parent" hidden=""><label class="n-check"><input id="keep-parent" type="checkbox"/><span>关联原父任务（父任务取消时会一并取消此副本）</span></label></div><div id="clone-deps" hidden=""><label class="n-check"><input id="keep-deps" type="checkbox"/><span>等待原上游任务成功（上游已失败时副本会被跳过）</span></label></div><div id="clone-retries" hidden=""><label class="n-check"><input id="keep-retries" type="checkbox"/><span>沿用原重试设置（请先核对是否已执行过）</span></label></div><div class="n-field"><label for="task-title">任务标题</label><input id="task-title" placeholder="例如：检查构建环境" required="" class="n-input"/></div><div class="n-field"><label for="task-kind">执行方式</label><select id="task-kind" class="n-input n-select"><option value="build_test">运行命令</option><option value="agent_codex">Codex</option><option value="agent_claude">Claude Code</option><option value="agent_gemini">Gemini CLI</option><option value="app_loom">Loom 应用操作</option><option value="app_beaver">Beaver 应用操作</option></select></div><div id="command-fields" class="n-stack"><div class="n-field"><label for="task-cmd">可执行程序</label><input id="task-cmd" placeholder="例如：cargo" class="n-input"/></div><div class="n-field"><label for="task-args">参数（每行一个）</label><textarea id="task-args" rows="3" placeholder="参数中的空格原样保留，无需引号。" class="n-input"></textarea></div></div><div id="agent-fields" class="n-stack" hidden=""><div class="n-field"><label for="task-role-template">角色预设</label><select id="task-role-template" class="n-input n-select"><option value="">自由任务（默认）</option><option value="reviewer">Reviewer · 只读代码审查</option><option value="investigator">Investigator · 根因证据排查</option><option value="implementer">Implementer · 精简实现与派单</option><option value="verifier">Verifier · 独立构建测试验收</option></select></div><div class="n-field"><label for="task-prompt">任务提示词</label><textarea id="task-prompt" rows="5" class="n-input"></textarea></div><div class="n-field"><label for="task-session-mode">会话模式</label><select id="task-session-mode" class="n-input n-select"><option value="headless_resume">无头多轮续接（默认，空闲零占用）</option><option value="herdr_interactive">Herdr 驻留终端（试验 · Codex 只读）</option></select></div><p id="resident-note" class="callout" hidden="">须填写已启用的项目 ID。仅支持 Codex 只读审查和排查，逐任务审批，不自动重试。终端失联时请先核对原任务。</p></div><div id="app-fields" hidden=""><div class="n-field"><label for="task-action">应用操作</label><input id="task-action" placeholder="例如：status" class="n-input"/></div></div><label class="n-check"><input id="task-approval" type="checkbox"/><span>执行前需要人工审批</span></label><details><summary>目标项目与调度选项</summary><div class="n-stack"><div class="n-field"><label for="task-proj">项目 ID</label><input id="task-proj" placeholder="留空使用临时工作区" class="n-input"/></div><div class="n-field"><label for="task-affinity">调度策略</label><select id="task-affinity" class="n-input n-select"><option value="prefer_local">主工作机优先</option><option value="pin_local_only">只在指定设备或主工作机运行</option><option value="any_capable">任意匹配设备</option></select></div><div class="n-field"><label for="task-pinned-node">指定设备</label><select id="task-pinned-node" class="n-input n-select"><option value="">自动选择</option></select></div></div></details><p id="dispatch-note" class="n-muted"></p><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">创建并跟踪任务</span></button><a href="#inbox" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label">返回收件箱</span></a></div></form></section><div class="form-panel sub-section"><details><summary>使用两步工具链检查模板</summary><div class="n-stack"><p class="n-muted">独立工作流：先运行 rustc --version，成功后审批 cargo --version。仅使用上方的项目 ID，不提交上方单步任务。</p><button data-action="dag" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">创建两步检查工作流</span></button></div></details></div></section><section id="page-resources" data-page="resources" hidden=""><header class="section-head"><div><div class="eyebrow" aria-hidden="true">INFRASTRUCTURE  /  03</div><h1 tabindex="-1">资源与接入</h1><p class="n-muted">执行任务用设备，托管凭据用账号池；外部 AI 通过单独的 MCP 令牌接入。</p></div></header><nav class="resource-nav n-row" aria-label="资源分类"><a href="#resources/nodes" data-resource-tab="nodes" class="n-button n-button-link n-button--secondary n-button-wrap"><span class="n-button-label">执行设备</span></a><a href="#resources/accounts" data-resource-tab="accounts" class="n-button n-button-link n-button--secondary n-button-wrap"><span class="n-button-label">账号池</span></a><a href="#resources/mcp" data-resource-tab="mcp" class="n-button n-button-link n-button--secondary n-button-wrap"><span class="n-button-label">外部 AI</span></a></nav><section data-resource="nodes" class="n-panel"><div class="n-stack"><div id="looms-section" hidden=""><h2>我的 Loom</h2><p class="n-muted">账号绑定的 Loom 登记记录；不代表在线，也不会获得任务执行权限。</p><div id="looms-list"></div></div><h2>执行设备</h2><div id="nodes-list"></div><details><summary>接入一台电脑</summary><div class="n-stack"><p class="n-muted">生成有效期 1 小时的一次性配对码，再在目标电脑运行下面的命令。配对后还需节点建立连接，才会显示在线。相同节点 ID 重新配对会替换旧凭据并影响在途任务。</p><pre id="pair-command"></pre><p class="n-muted">跨电脑接入请使用目标电脑可访问的 HTTPS 地址；用 --projects-root 限定共享的项目目录。</p><button data-action="pair" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">生成配对码</span></button><div id="pair-output" class="secret n-stack" hidden=""><strong id="pair-expiry"></strong><code id="pair-secret"></code><div class="n-row"><button data-action="copy-secret" data-value="pair" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">复制</span></button><button data-action="hide-secret" data-value="pair" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">清除显示</span></button></div></div></div></details></div></section><section data-resource="accounts" hidden="" class="n-panel"><div class="n-stack"><h2>托管账号</h2><div id="accounts-list"></div><details><summary>添加或替换账号</summary><div class="n-stack"><form id="account-form" class="n-stack"><div class="n-field"><label for="acc-id">账号 ID</label><input id="acc-id" required="" class="n-input"/></div><div class="n-field"><label for="acc-provider">提供方</label><select id="acc-provider" class="n-input n-select"><option value="google_drive">Google Drive</option><option value="google">Google</option><option value="cloudflare">Cloudflare</option><option value="generic_o_auth">通用 OAuth</option></select></div><div class="n-field"><label for="acc-secret">根密钥 / OAuth JSON</label><input id="acc-secret" required="" type="password" autoComplete="off" class="n-input"/></div><p class="n-muted">新账号允许所有租约范围，每日配额 1000。同 ID 仅替换同一提供方的凭据，保留范围、配额和冷却。托管成功不代表已通过供应商验证。</p><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">保存托管账号</span></button></div></form></div></details></div></section><section data-resource="mcp" hidden="" class="n-panel"><div class="n-stack"><h2>外部 AI 授权</h2><p class="n-muted">客户端向此地址发送 POST 请求，使用 Authorization: Bearer &lt;签发的令牌&gt;。不要分享管理员令牌。</p><code id="mcp-url"></code><h3>有效授权</h3><div id="mcp-clients"></div><h3>授权新客户端</h3><p class="n-muted">令牌仅在签发时显示。升级前的旧版令牌已失效，请为仍需接入的客户端重新授权。</p><form id="mcp-form" class="n-stack"><div class="n-field"><label for="mcp-label">客户端名称</label><input id="mcp-label" required="" maxLength="128" placeholder="例如：开发助手" class="n-input"/></div><div class="n-field"><label for="mcp-ttl">有效期</label><select id="mcp-ttl" class="n-input n-select"><option value="3600">1 小时</option><option value="86400">24 小时</option></select></div><fieldset><legend>允许的操作</legend><label class="n-check"><input type="checkbox" name="scope" checked="" value="tasks_read"/><span>查看任务和执行日志</span></label><label class="n-check"><input type="checkbox" name="scope" value="nodes_read"/><span>读取设备及工作区信息</span></label><label class="n-check"><input type="checkbox" name="scope" value="accounts_read"/><span>读取账号池信息</span></label><label class="n-check"><input type="checkbox" name="scope" value="tasks_write"/><span>派发、创建工作流及取消任务</span></label><label class="n-check"><input type="checkbox" name="scope" value="tasks_approve"/><span>批准或拒绝任务</span></label><label class="n-check"><input type="checkbox" name="scope" value="accounts_lease"/><span>获取租约凭据、设置冷却或标记账号异常</span></label></fieldset><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">签发受限令牌</span></button></div></form><div id="mcp-output" class="secret n-stack" hidden=""><strong id="mcp-expiry"></strong><code id="mcp-secret"></code><div class="n-row"><button data-action="copy-secret" data-value="mcp" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">复制</span></button><button data-action="hide-secret" data-value="mcp" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">清除显示</span></button></div></div></div></section></section><section id="page-settings" data-page="settings" hidden=""><header class="section-head"><div><div class="eyebrow" aria-hidden="true">PREFERENCES</div><h1 tabindex="-1">控制台设置</h1><p class="n-muted">外观只影响当前浏览器；断开不会停止正在执行的任务。</p></div></header><section class="n-panel form-panel"><div class="n-stack"><div class="n-field"><label for="theme-mode">外观</label><select id="theme-mode" class="n-input n-select"><option value="dark">深色</option><option value="light">浅色</option></select></div><label class="n-switch"><input id="auto-refresh" type="checkbox" role="switch" checked=""/><span>自动更新当前视图</span></label><div class="spread"><span id="session-label"></span><button data-action="disconnect" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">退出当前工作区</span></button></div></div></section></section></main><dialog id="decision" aria-labelledby="decision-title"><form id="decision-form" class="n-stack"><div class="eyebrow" aria-hidden="true">CONFIRM ACTION</div><h2 id="decision-title"></h2><p id="decision-prompt"></p><div id="reason-wrap"><div class="n-field"><label for="decision-reason">拒绝原因（可选）</label><input id="decision-reason" maxLength="500" class="n-input"/></div></div><div class="n-row"><button data-action="dismiss" autofocus="" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">返回</span></button><button id="decision-apply" type="submit" class="n-button n-button--danger"><span class="n-button-label">确认</span></button></div></form></dialog><template id="action-remove-node"><button data-action="remove-node" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">移除设备</span></button></template><template id="action-remove-account"><button data-action="remove-account" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">移除账号</span></button></template><template id="action-cooldown"><button data-action="cooldown" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">冷却 2 分钟</span></button></template><template id="action-revoke-client"><button data-action="revoke-client" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">撤销授权</span></button></template><template id="action-catalog-allow"><button data-action="catalog-allow" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">允许本代发布只读目录</span></button></template><template id="action-catalog-withdraw"><button data-action="catalog-withdraw" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">停用并移除快照</span></button></template></div>
+<div class="shell" id="workspace-shell"><a class="skip" href="#main-content">跳到内容</a><aside class="rail" id="workspace-rail" hidden=""><div class="brand"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><rect width="36" height="36" rx="9" fill="#10261a"></rect><rect x="8" y="8" width="7" height="20" rx="2" fill="#22c55e"></rect><rect x="18" y="8" width="10" height="8" rx="2" fill="#d9ff38"></rect><rect x="18" y="20" width="10" height="8" rx="2" fill="#22c55e"></rect></svg></span><b>Orchestrator</b></div><nav aria-label="主导航"><a href="#inbox" data-nav="inbox" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3h9M5 8h9M5 13h9M2 3h.1M2 8h.1M2 13h.1"></path></svg>任务收件箱</span></a><a href="#compose" data-nav="compose" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2v12M2 8h12"></path></svg>新建任务</span></a><a href="#resources" data-nav="resources" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 2h4v4H2zM10 2h4v4h-4zM2 10h4v4H2zM10 10h4v4h-4z"></path></svg>资源与接入</span></a><a href="#settings" data-nav="settings" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label"><svg class="n-icon " viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8h.1M8 8h.1M13 8h.1"></path></svg>设置</span></a></nav><div class="rail-foot"><i class="dot" id="session-dot"></i><span id="connection-state">未登录</span></div></aside><main id="main-content" tabindex="-1"><div class="utility spread" id="workspace-bar" hidden=""><span id="hub-label">Orchestrator 控制面</span><div class="n-row"><span id="sync-time"></span><button data-action="refresh" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">刷新</span></button></div></div><div id="notice" role="status" hidden=""></div><div id="sync-error" role="alert" hidden=""></div><section id="page-login" data-page="login"><p id="auth-wait" class="auth-wait" role="status">加载中…</p><div id="naccount-landing" class="nm-home" hidden=""><header><span><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><rect width="36" height="36" rx="9" fill="#10261a"></rect><rect x="8" y="8" width="7" height="20" rx="2" fill="#22c55e"></rect><rect x="18" y="8" width="10" height="8" rx="2" fill="#d9ff38"></rect><rect x="18" y="20" width="10" height="8" rx="2" fill="#22c55e"></rect></svg></span>Orchestrator</span><a href="https://account.aiaimimi.com/" rel="noopener noreferrer">账号中心 →</a></header><div class="nm-intro"><form id="naccount-form" class="auth naccount-signin" action="/auth/login" method="post"><h1 tabindex="-1">多端节点，<br/>统一编排。</h1><p>连接工作机与 AI 代理，集中调度、审批与续接。</p><button type="submit" class="n-button n-button--primary n-button-wrap"><span class="n-button-label">使用 NAccount 登录</span></button></form><div class="nm-inbox" aria-label="任务收件箱示例"><div><strong>任务收件箱</strong><small>示例</small></div><div><i class="unread">审</i><span><b>生产边缘发布</b><strong>等待审批 · 核验构建产物与路由配置</strong><small>构建已完成，批准后下发执行节点。</small></span><time>10:24</time></div><div><i>续</i><span><b>Codex 回归排查</b><strong>等待回复 · 定位超时重试边界</strong><small>已定位根因，是否继续提交修复补丁？</small></span><time>09:16</time></div><div><i>完</i><span><b>全量门禁验证</b><strong>已完成 · main-workstation</strong><small>230 项单元与集成测试全部通过。</small></span><time>昨天</time></div></div></div><footer><span>Orchestrator</span><a href="https://account.aiaimimi.com/" rel="noopener noreferrer">账号安全</a></footer></div><section id="login-card" hidden="" class="n-panel local-login"><form id="login-form" class="n-stack"><div class="brand"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><rect width="36" height="36" rx="9" fill="#10261a"></rect><rect x="8" y="8" width="7" height="20" rx="2" fill="#22c55e"></rect><rect x="18" y="8" width="10" height="8" rx="2" fill="#d9ff38"></rect><rect x="18" y="20" width="10" height="8" rx="2" fill="#22c55e"></rect></svg></span><b>Orchestrator</b></div><h1 tabindex="-1">连接控制面</h1><div class="n-field"><label for="token">Admin Token</label><input id="token" type="password" required="" autoComplete="off" class="n-input"/></div><button type="submit" class="n-button n-button--primary"><span class="n-button-label">连接并查看任务</span></button></form></section></section><section id="page-inbox" data-page="inbox" hidden=""><header class="section-head"><h1 tabindex="-1">任务收件箱</h1><a href="#compose" class="n-button n-button-link n-button--primary n-compact n-button-wrap"><span class="n-button-label">＋ 新建任务</span></a></header><div class="metrics"><button data-action="filter" data-value="input" aria-label="筛选待回复" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot signal"></i>待回复</span><b id="count-input">—</b></span></span></button><button data-action="filter" data-value="approval" aria-label="筛选待审批" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot signal"></i>待审批</span><b id="count-approval">—</b></span></span></button><button data-action="filter" data-value="failed" aria-label="筛选待核查失败" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot danger"></i>待核查失败</span><b id="count-failed">—</b></span></span></button><button data-action="filter" data-value="active" aria-label="筛选进行中" type="button" class="n-button n-button--secondary n-button-wrap metric"><span class="n-button-label"><span class="metric-body"><span class="metric-caption"><i class="dot info"></i>进行中</span><b id="count-active">—</b></span></span></button></div><div class="workbench" id="workbench"><section class="n-panel queue-pane"><div class="queue-tools"><div class="spread"><div class="n-row"><button data-action="filter" data-value="attention" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">待处理</span></button><button data-action="filter" data-value="all" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">全部任务</span></button></div><span id="list-title" class="queue-label"></span></div><input id="task-search" type="search" maxLength="160" placeholder="搜索标题、项目或任务 ID" aria-label="搜索当前队列" class="n-input"/></div><div id="tasks-list" aria-label="任务列表"></div><footer id="pager" class="spread" hidden=""><button data-action="prev" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">上一页</span></button><span id="page-number"></span><button data-action="next" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">下一页</span></button></footer></section><section aria-label="任务详情" id="inspector" class="n-panel inspector"><a href="#inbox" class="n-button n-button-link n-button--secondary n-compact n-button-wrap back-list"><span class="n-button-label">返回列表</span></a><div id="detail-empty" class="placeholder"><p class="n-muted">选择任务查看详情</p></div><div id="detail-body" hidden=""><div class="n-stack"><div class="detail-head"><span id="detail-status" class="pill"></span><h2 id="detail-title" tabindex="-1"></h2></div><div id="detail-facts"></div><div id="detail-relations" class="callout" hidden=""></div><div><h3>执行内容</h3><pre id="detail-command" class="spec"></pre></div><div id="detail-result" class="callout" hidden=""></div><form id="reply-form" class="reply-box n-stack" hidden=""><p id="reply-warning" class="callout" role="status" hidden=""></p><div class="n-field"><label for="reply-input"><span id="reply-label">回复并继续</span></label><textarea id="reply-input" rows="2" maxLength="16000" aria-describedby="reply-warning" placeholder="输入回复或补充指令…" class="n-input"></textarea></div><div class="n-row"><button id="reply-submit" type="submit" class="n-button n-button--primary"><span class="n-button-label">发送并继续</span></button><button id="reply-reuse" hidden="" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">已核对，沿用草稿</span></button></div></form><div class="n-row"><button data-action="approve" type="button" class="n-button n-button--primary n-button-wrap"><span class="n-button-label">批准调度</span></button><button data-action="reject" type="button" class="n-button n-button--danger n-button-wrap"><span class="n-button-label">拒绝任务</span></button><button data-action="terminal" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">抓取实时画面</span></button><button data-action="interrupt" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">打断本轮</span></button><button data-action="release" type="button" class="n-button n-button--danger n-button-wrap"><span class="n-button-label">关闭驻留终端</span></button><button data-action="review" type="button" class="n-button n-button--positive n-button-wrap"><span class="n-button-label">标记已核查</span></button><button data-action="reopen" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">重新列入待处理</span></button><button data-action="clone" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">复制为新任务</span></button><button data-action="cancel" type="button" class="n-button n-button--danger n-button-wrap"><span class="n-button-label">取消任务</span></button><button data-action="next-task" type="button" class="n-button n-button--quiet n-button-wrap"><span class="n-button-label">下一条待处理</span></button></div><div id="terminal-wrap" hidden=""><div class="spread"><h3>终端快照</h3><small id="terminal-time" class="n-muted"></small></div><pre id="terminal-screen" tabindex="0" aria-label="终端画面快照"></pre></div><details id="detail-routing"><summary>路由与元数据</summary><div id="detail-meta"></div></details><div><div class="spread"><h3>执行日志</h3><small id="log-status" class="n-muted"></small></div><pre id="events-log" tabindex="0" aria-label="执行日志">暂无日志输出</pre></div></div></div></section></div></section><section id="page-compose" data-page="compose" hidden=""><header class="section-head"><h1 tabindex="-1">新建任务</h1></header><section class="n-panel form-panel"><form id="task-form" class="n-stack"><div id="pending-submission" class="callout" hidden=""><p id="pending-description" role="status"></p><div class="n-row"><button data-action="lookup-submission" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">核对原提交</span></button><button data-action="forget-submission" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">停止跟踪</span></button></div></div><div id="clone-note" class="callout" hidden=""></div><div id="clone-parent" hidden=""><label class="n-check"><input id="keep-parent" type="checkbox"/><span>关联原父任务</span></label></div><div id="clone-deps" hidden=""><label class="n-check"><input id="keep-deps" type="checkbox"/><span>继承上游依赖</span></label></div><div id="clone-retries" hidden=""><label class="n-check"><input id="keep-retries" type="checkbox"/><span>沿用重试配置</span></label></div><div class="n-field"><label for="task-title">任务标题</label><input id="task-title" placeholder="例如：检查构建环境" required="" class="n-input"/></div><div class="n-field"><label for="task-kind">执行方式</label><select id="task-kind" class="n-input n-select"><option value="build_test">运行命令</option><option value="agent_codex">Codex</option><option value="agent_claude">Claude Code</option><option value="agent_gemini">Gemini CLI</option><option value="app_loom">Loom 应用操作</option><option value="app_beaver">Beaver 应用操作</option></select></div><div id="command-fields" class="n-stack"><div class="n-field"><label for="task-cmd">可执行程序</label><input id="task-cmd" placeholder="例如：cargo" class="n-input"/></div><div class="n-field"><label for="task-args">参数（每行一个）</label><textarea id="task-args" rows="3" placeholder="每行一项，原样传递" class="n-input"></textarea></div></div><div id="agent-fields" class="n-stack" hidden=""><div class="n-field"><label for="task-role-template">角色预设</label><select id="task-role-template" class="n-input n-select"><option value="">自由任务（默认）</option><option value="reviewer">Reviewer · 只读审查</option><option value="investigator">Investigator · 根因排查</option><option value="implementer">Implementer · 精简实现</option><option value="verifier">Verifier · 独立验收</option></select></div><div class="n-field"><label for="task-prompt">任务提示词</label><textarea id="task-prompt" rows="5" class="n-input"></textarea></div><div class="n-field"><label for="task-session-mode">会话模式</label><select id="task-session-mode" class="n-input n-select"><option value="headless_resume">无头多轮续接</option><option value="herdr_interactive">Herdr 驻留终端（Codex 只读）</option></select></div><p id="resident-note" class="callout" hidden="">需填写已启用驻留终端的项目 ID（仅支持 Codex 只读审查与排查，逐任务审批）。</p></div><div id="app-fields" hidden=""><div class="n-field"><label for="task-action">应用操作</label><input id="task-action" placeholder="例如：status" class="n-input"/></div></div><label class="n-check"><input id="task-approval" type="checkbox"/><span>执行前需人工审批</span></label><details><summary>目标项目与调度选项</summary><div class="n-stack"><div class="n-field"><label for="task-proj">项目 ID</label><input id="task-proj" placeholder="留空使用临时工作区" class="n-input"/></div><div class="n-field"><label for="task-affinity">调度策略</label><select id="task-affinity" class="n-input n-select"><option value="prefer_local">主工作机优先</option><option value="pin_local_only">仅指定设备或主工作机</option><option value="any_capable">任意匹配设备</option></select></div><div class="n-field"><label for="task-pinned-node">指定设备</label><select id="task-pinned-node" class="n-input n-select"><option value="">自动选择</option></select></div></div></details><p id="dispatch-note" class="n-muted" hidden=""></p><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">创建并跟踪任务</span></button><a href="#inbox" class="n-button n-button-link n-button--quiet n-button-wrap"><span class="n-button-label">返回收件箱</span></a></div></form></section><div class="form-panel sub-section"><details><summary>使用两步工具链检查模板</summary><div class="n-stack"><button data-action="dag" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">创建两步检查工作流</span></button></div></details></div></section><section id="page-resources" data-page="resources" hidden=""><header class="section-head"><h1 tabindex="-1">资源与接入</h1></header><nav class="resource-nav n-row" aria-label="资源分类"><a href="#resources/nodes" data-resource-tab="nodes" class="n-button n-button-link n-button--secondary n-button-wrap"><span class="n-button-label">执行设备</span></a><a href="#resources/accounts" data-resource-tab="accounts" class="n-button n-button-link n-button--secondary n-button-wrap"><span class="n-button-label">账号池</span></a><a href="#resources/mcp" data-resource-tab="mcp" class="n-button n-button-link n-button--secondary n-button-wrap"><span class="n-button-label">外部 AI</span></a></nav><section data-resource="nodes" class="n-panel"><div class="n-stack"><div id="looms-section" hidden=""><h2>我的 Loom</h2><div id="looms-list"></div></div><h2>执行设备</h2><div id="nodes-list"></div><details><summary>接入设备</summary><div class="n-stack"><pre id="pair-command"></pre><div class="n-row"><button data-action="pair" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">生成配对码</span></button></div><div id="pair-output" class="secret n-stack" hidden=""><strong id="pair-expiry"></strong><code id="pair-secret"></code><div class="n-row"><button data-action="copy-secret" data-value="pair" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">复制</span></button><button data-action="hide-secret" data-value="pair" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">清除显示</span></button></div></div></div></details></div></section><section data-resource="accounts" hidden="" class="n-panel"><div class="n-stack"><h2>托管账号</h2><div id="accounts-list"></div><details><summary>添加或替换账号</summary><div class="n-stack"><form id="account-form" class="n-stack"><div class="n-field"><label for="acc-id">账号 ID</label><input id="acc-id" required="" class="n-input"/></div><div class="n-field"><label for="acc-provider">提供方</label><select id="acc-provider" class="n-input n-select"><option value="google_drive">Google Drive</option><option value="google">Google</option><option value="cloudflare">Cloudflare</option><option value="generic_o_auth">通用 OAuth</option></select></div><div class="n-field"><label for="acc-secret">根密钥 / OAuth JSON</label><input id="acc-secret" required="" type="password" autoComplete="off" class="n-input"/></div><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">保存托管账号</span></button></div></form></div></details></div></section><section data-resource="mcp" hidden="" class="n-panel"><div class="n-stack"><div class="spread"><h2>外部 AI 授权</h2><code id="mcp-url"></code></div><div id="mcp-clients"></div><h3>签发令牌</h3><form id="mcp-form" class="n-stack"><div class="n-field"><label for="mcp-label">客户端名称</label><input id="mcp-label" required="" maxLength="128" placeholder="例如：开发助手" class="n-input"/></div><div class="n-field"><label for="mcp-ttl">有效期</label><select id="mcp-ttl" class="n-input n-select"><option value="3600">1 小时</option><option value="86400">24 小时</option></select></div><fieldset><legend>允许的操作</legend><label class="n-check"><input type="checkbox" name="scope" checked="" value="tasks_read"/><span>查看任务与日志</span></label><label class="n-check"><input type="checkbox" name="scope" value="nodes_read"/><span>读取设备与工作区</span></label><label class="n-check"><input type="checkbox" name="scope" value="accounts_read"/><span>读取账号池</span></label><label class="n-check"><input type="checkbox" name="scope" value="tasks_write"/><span>派发与取消任务</span></label><label class="n-check"><input type="checkbox" name="scope" value="tasks_approve"/><span>批准或拒绝任务</span></label><label class="n-check"><input type="checkbox" name="scope" value="accounts_lease"/><span>租用托管账号凭据</span></label></fieldset><div class="n-row"><button type="submit" class="n-button n-button--primary"><span class="n-button-label">签发受限令牌</span></button></div></form><div id="mcp-output" class="secret n-stack" hidden=""><strong id="mcp-expiry"></strong><code id="mcp-secret"></code><div class="n-row"><button data-action="copy-secret" data-value="mcp" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">复制</span></button><button data-action="hide-secret" data-value="mcp" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">清除显示</span></button></div></div></div></section></section><section id="page-settings" data-page="settings" hidden=""><header class="section-head"><h1 tabindex="-1">设置</h1></header><section class="n-panel form-panel"><div class="n-stack"><div class="n-field"><label for="theme-mode">外观</label><select id="theme-mode" class="n-input n-select"><option value="dark">深色</option><option value="light">浅色</option></select></div><label class="n-switch"><input id="auto-refresh" type="checkbox" role="switch" checked=""/><span>自动更新当前视图</span></label><div class="spread"><span id="session-label"></span><button data-action="disconnect" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">退出当前工作区</span></button></div></div></section></section></main><dialog id="decision" aria-labelledby="decision-title"><form id="decision-form" class="n-stack"><h2 id="decision-title"></h2><p id="decision-prompt"></p><div id="reason-wrap"><div class="n-field"><label for="decision-reason">拒绝原因（可选）</label><input id="decision-reason" maxLength="500" class="n-input"/></div></div><div class="n-row"><button data-action="dismiss" autofocus="" type="button" class="n-button n-button--secondary n-button-wrap"><span class="n-button-label">返回</span></button><button id="decision-apply" type="submit" class="n-button n-button--danger"><span class="n-button-label">确认</span></button></div></form></dialog><template id="action-remove-node"><button data-action="remove-node" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">移除设备</span></button></template><template id="action-remove-account"><button data-action="remove-account" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">移除账号</span></button></template><template id="action-cooldown"><button data-action="cooldown" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">冷却 2 分钟</span></button></template><template id="action-revoke-client"><button data-action="revoke-client" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">撤销授权</span></button></template><template id="action-catalog-allow"><button data-action="catalog-allow" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">允许本代发布只读目录</span></button></template><template id="action-catalog-withdraw"><button data-action="catalog-withdraw" type="button" class="n-button n-button--secondary n-compact n-button-wrap"><span class="n-button-label">停用并移除快照</span></button></template></div>
 <script id="console-app">
 const $ = id => document.getElementById(id);
 const all = selector => Array.from(document.querySelectorAll(selector));
@@ -550,7 +597,8 @@ function routeInfo() {
 }
 function renderRoute(focus = false) {
   const {root,param} = routeInfo();
-  const page = root === 'settings' ? root : !connected() ? 'login' : root === 'task' ? 'inbox' : root;
+  const authed = connected();
+  const page = !authed ? 'login' : root === 'task' ? 'inbox' : root;
   if(page!=='inbox') state.initialInbox=null;
   const tab = ['nodes','accounts','mcp'].includes(param) ? param : 'nodes';
   state.refreshAbort?.abort(); state.refreshAbort=null;
@@ -561,28 +609,36 @@ function renderRoute(focus = false) {
   const id = page === 'inbox' && root === 'task' ? param : null;
   if (id !== state.opened || page !== 'inbox') clearDetail();
   state.opened=id;
+  document.documentElement.dataset.authState = authed ? 'ready' : 'gate';
+  show('workspace-rail', authed);
+  show('workspace-bar', authed);
   all('[data-page]').forEach(el => { el.hidden = el.dataset.page !== page; });
   all('[data-nav]').forEach(el => el.setAttribute('aria-current',el.dataset.nav === (page==='login'?'inbox':page) ? 'page':'false'));
   all('[data-resource-tab]').forEach(el => el.setAttribute('aria-current',el.dataset.resourceTab === tab?'page':'false'));
   all('[data-resource]').filter(el=>el.tagName==='SECTION').forEach(el=>{ el.hidden=el.dataset.resource!==tab; });
   $('workbench').classList.toggle('opened',!!id);
   $('page-inbox').classList.toggle('drilldown',!!id);
-  document.querySelector('[data-action="refresh"]').hidden=!connected() || page==='settings';
+  document.querySelector('[data-action="refresh"]').hidden=!authed || page==='settings';
   const current=state.account?.label || (state.token?'单机管理员':'未登录');
-  text('connection-state',current); $('session-dot').classList.toggle('success',connected());
+  text('connection-state',current); $('session-dot').classList.toggle('success',authed);
   text('session-label',state.account?`NAccount · ${current}`:current);
-  document.querySelector('[data-action="disconnect"]').hidden=!connected();
-  show('login-form',state.mode==='local-admin'); show('naccount-form',state.mode==='naccount');
-  show('auth-wait',!['local-admin','naccount'].includes(state.mode));
+  document.querySelector('[data-action="disconnect"]').hidden=!authed;
+  const localLogin = !authed && state.mode === 'local-admin';
+  const naccountLogin = !authed && state.mode === 'naccount';
+  show('login-card', localLogin); show('login-form', localLogin);
+  show('naccount-landing', naccountLogin); show('naccount-form', naccountLogin);
+  show('auth-wait', !authed && !localLogin && !naccountLogin);
   const base=location.origin+(state.account?`/w/${state.account.workspace}`:'');
   text('pair-command',`orch-node --hub ${base} --pair-code <配对码> --projects-root <项目目录>`);
   text('mcp-url',`${base}/mcp`);
   text('sync-time',''); show('pager',false);
   if (focus) {
-    const heading=id && matchMedia('(max-width:54rem)').matches ? document.querySelector('.back-list') : document.querySelector(`#page-${page} h1`);
+    const heading = page === 'login'
+      ? document.querySelector(naccountLogin ? '#naccount-form h1' : localLogin ? '#login-card h1' : '#auth-wait')
+      : id && matchMedia('(max-width:54rem)').matches ? document.querySelector('.back-list') : document.querySelector(`#page-${page} h1`);
     heading?.focus({preventScroll:true});
   }
-  if (connected()) void refreshAll();
+  if (authed) void refreshAll();
 }
 async function refreshAll({ poll = false } = {}) {
   const active = document.activeElement;
@@ -719,9 +775,9 @@ function drawReply(t) {
     (canReply?'请核对后选择沿用，或清空重写。':'当前不可回复，可复制草稿留存。'));
   if (!canReply && !stale) return;
   const waiting=t.state==='awaiting_input';
-  text('reply-label',stale?'原草稿':waiting?'AI 正在等待你的回复':'继续追问 / 补充指令');
-  text('reply-submit',waiting?'发送回复并继续':'继续追问');
-  $('reply-input').placeholder=resident?'仅向核验通过的原驻留终端续发，不会另开会话…':waiting?'直接回答上方问题，原设备将自动续跑…':'复用原设备、工作区与会话继续追问…';
+  text('reply-label',stale?'原草稿':waiting?'回复提问':'继续追问');
+  text('reply-submit',waiting?'发送并继续':'继续追问');
+  $('reply-input').placeholder=resident?'向原驻留终端续发…':waiting?'输入回复…':'输入追问或补充指令…';
 }
 $('reply-input').addEventListener('input',()=>{
   const t=state.detail;
@@ -739,7 +795,8 @@ $('reply-reuse').addEventListener('click',()=>{
 
 const labels = {awaiting_input:'待回复',awaiting_approval:'待审批',failed:'失败',blocked_by_dependencies:'等待依赖',queued:'排队中',
   dispatched:'已下发',running:'运行中',succeeded:'成功',cancelled:'已取消'};
-const views={attention:'待处理',input:'等待回复的任务',approval:'待审批',failed:'待核查的失败任务',active:'进行中',all:'全部任务'};
+const views={attention:'待处理',input:'待回复',approval:'待审批',failed:'待核查失败',active:'进行中',all:'全部任务'};
+const listLabel = f => (f === 'attention' || f === 'all') ? '' : views[f];
 const activeStates=['blocked_by_dependencies','queued','dispatched','running'];
 const tone = s => ({failed:'danger',awaiting_input:'signal',awaiting_approval:'signal',succeeded:'success',cancelled:'muted'}[s] || 'info');
 const endpoint = id => `/v1/tasks/${encodeURIComponent(id)}`;
@@ -754,7 +811,7 @@ function clearDetail() {
 }
 function drawRows() {
   const rows = state.rows;
-  text('list-title',views[state.filter]);
+  text('list-title',listLabel(state.filter));
   all('[data-action="filter"]').forEach(el=>{
     const pressed=String(el.dataset.value===state.filter);
     if (el.getAttribute('aria-pressed')!==pressed) el.setAttribute('aria-pressed',pressed);
@@ -763,14 +820,14 @@ function drawRows() {
   html('tasks-list',rows.length ? rows.map(t=>`<a class="task-row" href="${esc(taskLink(t.id))}" ${detailId===t.id?'aria-current="true"':''}>
     <span class="spread"><span class="pill ${tone(t.state)}">${esc(labels[t.state]||t.state)}${t.reviewed?' · 已核查':''}</span><small>${esc(dateTime(t.updated))}</small></span>
     <strong>${esc(t.title)}</strong><span class="row-meta">${esc(t.project||'无关联项目')} · ${esc(t.node||'未分配设备')}${t.parent_id?' · 子任务':''}${t.question?' · 提问：'+esc(t.question):''}</span></a>`).join('') :
-    `<div class="empty"><strong>${none}</strong><p>${state.query?'可以更换关键词，或切到全部任务。':'可切换到全部任务查看历史记录，或创建一条新任务。'}</p></div>`);
+    `<div class="empty"><strong>${none}</strong></div>`);
 }
 function switchFilter(filter, keepQuery=true) {
   if (!(filter in views)) return;
   state.filter=filter; state.offset=0;
   if (!keepQuery) { state.query=''; $('task-search').value=''; }
   state.rows=[]; clearDetail(); html('tasks-list','<div class="empty">正在读取队列…</div>');
-  text('list-title',views[filter]); show('pager',false);
+  text('list-title',listLabel(filter)); show('pager',false);
   if (location.hash.startsWith('#task/')) location.hash='inbox'; else renderRoute();
 }
 async function refreshInbox(current) {
@@ -834,13 +891,10 @@ function drawDetail(t, children=[]) {
   html('detail-relations',rels.join(''));
   show('detail-relations',rels.length>0);
   text('detail-command',execution(req.payload));
-  const hints={awaiting_input:'AI 正在等待你的答复；在下方回复后将在原设备继续执行。',
-    awaiting_approval:'等待你的决定。批准只放行调度，不代表设备已经开始执行。',failed:'执行失败；请检查退出码和下方日志。',
-    queued:'等待匹配的在线设备和可用执行槽位。',blocked_by_dependencies:'等待上游步骤成功。'};
   const pendingQ=t.session?.pending_question, release=t.session?.resident_release;
   const releaseNote=release==='host_exited'?'设备已确认原驻留宿主退出。':
-    release?'已请求关闭，尚未确认宿主退出。若设备已重启或长时间无回执，请核对原终端。':'';
-  text('detail-result',[t.state==='awaiting_approval'?hints[t.state]:(pendingQ?`提问：${pendingQ}`:(t.summary||hints[t.state]||'')),
+    release?'已请求关闭，尚未确认宿主退出。':'';
+  text('detail-result',[pendingQ?`提问：${pendingQ}`:(t.summary||''),
     t.exit_code!=null?`退出码 ${t.exit_code}`:'',t.retry_count?`已自动重试 ${t.retry_count} 次`:'',releaseNote].filter(Boolean).join(' · '));
   show('detail-result',!!$('detail-result').textContent);
   const resident=req.payload.session_mode==='herdr_interactive';
@@ -1076,11 +1130,11 @@ function fillClone(t) {
   $('task-prompt').value=p.prompt||''; $('task-role-template').value=p.role_template||'';
   $('task-session-mode').value=p.session_mode||'headless_resume';
   $('task-action').value=p.action||''; changeKind();
-  const notes=[`草稿来自 ${t.task_id}。提交会新建任务，不会重启原工作流。保留审批和租约要求，不继承已签发的凭据。`];
-  if (r.parent_task_id) notes.push(`原父任务：${r.parent_task_id}。`);
-  if (r.depends_on?.length) notes.push(`原上游：${r.depends_on.join('、')}。`);
-  if (r.max_retries>0) notes.push(`原任务最多重试 ${Math.min(r.max_retries,5)} 次，${r.retry_on_disconnect===false?'断联后人工核对':'断联也会重试'}。`);
-  text('clone-note',notes.join(' '));
+  const notes=[`副本源：${t.task_id}`];
+  if (r.parent_task_id) notes.push(`原父任务：${r.parent_task_id}`);
+  if (r.depends_on?.length) notes.push(`原上游：${r.depends_on.join('、')}`);
+  if (r.max_retries>0) notes.push(`原重试上限：${Math.min(r.max_retries,5)} 次`);
+  text('clone-note',notes.join(' · '));
   for(const [key,visible,keep] of [['parent',!!r.parent_task_id,false],['deps',!!r.depends_on?.length,true],['retries',r.max_retries>0,true]]) {
     show('clone-'+key,visible); $('keep-'+key).checked=visible&&keep;
   }
@@ -1144,7 +1198,7 @@ function trackSubmission(pending) {
   } catch { durable=false; }
   show('pending-submission',!!pending);
   const subject=pending?.kind==='workflow'?'工作流':'任务';
-  text('pending-description',pending?`上次${subject}提交尚未确认。核对只查询，不会执行任务。${restored?'刷新后仅保留编号。':'内容不变时再次创建会沿用原编号。'}${durable?'':'此浏览器无法保存编号，请勿刷新页面。'}`:'');
+  text('pending-description',pending?`上次${subject}提交尚未确认。${restored?'刷新后仅保留编号。':'内容不变时再次创建将沿用原编号。'}${durable?'':'当前浏览器无法持久保存编号，请勿刷新。'}`:'');
   if(restored) message('notice',`上次${subject}提交尚未确认，请到「新建任务」核对原提交。`,'error');
 }
 async function forgetSubmission() {
@@ -1288,7 +1342,7 @@ async function refreshLooms(current) {
       <div class="spread"><strong>${esc(loom.label||loom.loomId)}</strong><span class="pill muted">仅登记</span></div>
       <p>${esc(loom.loomId)}</p><p>登记时间：${esc(dateTime(loom.lastEnrolledAt))} · ${uplink} · ${exec}</p>${catalogAccessControls(entry.catalog)}${renderLoomCatalog(loom,entry.catalog,entry.error)}</article>`;
     }).join(''):
-      '<div class="empty"><strong>还没有登记的 Loom</strong><p>请在 Loom 中使用 NAccount 绑定身份并发起登记。</p></div>');
+      '<div class="empty"><strong>还没有登记的 Loom</strong></div>');
   } catch(e) {
     if(current()) html('looms-list','<p role="alert">Loom 列表读取失败，未能确认当前登记记录。请刷新重试。</p>');
     throw e;
@@ -1322,12 +1376,14 @@ async function refreshResources(current) {
         `<option value="${esc(n.node_id)}">${esc(n.display_name)} · ${n.online?'在线':'离线'}${Number.isFinite(n.metrics?.free_disk_gib)&&n.metrics.free_disk_gib<1?' · 磁盘不足':''}</option>`).join('')+
         (value && !nodes.some(n=>n.node_id===value)?`<option value="${esc(value)}">${esc(value)} · 未登记</option>`:'');
       html('task-pinned-node',options); select.value=value;
-      text('dispatch-note',nodes.some(n=>n.online)?'创建后可查看实际路由与执行状态。':'当前没有在线设备。待审批任务可以先登记；立即调度可能因没有匹配设备而失败。');
+      const hasOnline=nodes.some(n=>n.online);
+      text('dispatch-note',hasOnline?'':'当前无在线设备，立即调度可能失败。');
+      show('dispatch-note',!hasOnline);
     } else html('nodes-list',nodes.length?nodes.map(n=>`<article class="resource-row"><div class="spread"><strong>${esc(n.display_name)}</strong><span><span class="pill ${n.online?'success':'muted'}">${n.online?'在线':'离线'}</span>${nodeDiskBadge(n.metrics)}</span></div>
       <p>${esc(n.node_id)} · ${esc(n.os)} · 执行槽位 ${esc(n.metrics?.active_tasks??0)} / ${esc(n.metrics?.max_concurrency??0)}${esc(nodeTelemetry(n.metrics))}</p>
       <details data-key="${esc(n.node_id)}"><summary>工作区与设备管理</summary><p>项目：${esc((n.workspaces||[]).map(w=>w.project_id).join('、')||'无')} · 标签：${esc((n.tags||[]).join('、')||'无')}</p>
       <p>本地 IP：${esc(n.lan?.local_ips?.join('、')||'—')}</p>${Number.isFinite(n.metrics?.free_disk_gib)&&n.metrics.free_disk_gib<5?'<p class="n-muted">磁盘余量偏低；可在设备停机后执行 orch-node --inspect-scratch 与 --quarantine-scratch 安全归档暂存目录。</p>':''}${rowButton('remove-node',n.node_id)}</details></article>`).join('') :
-      '<div class="empty"><strong>还没有登记的设备</strong><p>展开下方「接入一台电脑」，开始配对。</p></div>');
+      '<div class="empty"><strong>还没有登记的设备</strong></div>');
     if(loomError) throw loomError;
   } else if(tab==='mcp') {
     try {
@@ -1351,7 +1407,7 @@ async function refreshResources(current) {
       <span class="pill">${!a.healthy?'标记为异常':a.cooldown_until_ms>Date.now()?'冷却至 '+esc(dateTime(a.cooldown_until_ms)):'已托管'}</span></div>
       <p>${esc(a.account_id)} · ${esc(a.provider)} · 凭据版本 ${esc(a.credential_revision?.slice(0,8)||'未知')} · 租约配额 ${esc(a.quota_used)} / ${esc(a.quota_limit||'∞')}</p>
       <div class="n-row">${rowButton('cooldown',a.account_id)}${rowButton('remove-account',a.account_id)}</div></article>`).join(''):
-      '<div class="empty"><strong>暂无托管账号</strong><p>只在任务或 AI 客户端需要租约时添加。</p></div>');
+      '<div class="empty"><strong>暂无托管账号</strong></div>');
   }
 }
 const clientScopes=new Set(['nodes_read','tasks_read','tasks_write','tasks_approve','accounts_read','accounts_lease','admin']);
@@ -1486,7 +1542,7 @@ async function syncIdentity(startup=false) {
     if(startup && info.session) identityBus?.postMessage('changed');
     if(startup && new URLSearchParams(location.search).has('login')) {
       history.replaceState(null,'','/#inbox');
-      message('sync-error','未完成 NAccount 登录。请重新登录；如果仍失败，请核对客户端与回调配置。');
+      message('sync-error','未完成 NAccount 登录，请重试。');
     }
   } catch(e) {
     if(seq!==identitySeq) return;
@@ -1510,7 +1566,7 @@ async function signOut() {
   if(!current()) return;
   ++identitySeq; resetSession(); history.replaceState(null,'','/#inbox'); renderRoute();
   identityBus?.postMessage('changed');
-  message('notice','已退出此工作区。NAccount 在其他应用的登录不受影响。');
+  message('notice','已退出当前工作区。');
 }
 identityBus?.addEventListener('message',()=>{if(state.mode!=='local-admin') void syncIdentity();});
 document.addEventListener('visibilitychange',()=>{

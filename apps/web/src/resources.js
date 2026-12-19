@@ -65,7 +65,7 @@ async function refreshLooms(current) {
       <div class="spread"><strong>${esc(loom.label||loom.loomId)}</strong><span class="pill muted">仅登记</span></div>
       <p>${esc(loom.loomId)}</p><p>登记时间：${esc(dateTime(loom.lastEnrolledAt))} · ${uplink} · ${exec}</p>${catalogAccessControls(entry.catalog)}${renderLoomCatalog(loom,entry.catalog,entry.error)}</article>`;
     }).join(''):
-      '<div class="empty"><strong>还没有登记的 Loom</strong><p>请在 Loom 中使用 NAccount 绑定身份并发起登记。</p></div>');
+      '<div class="empty"><strong>还没有登记的 Loom</strong></div>');
   } catch(e) {
     if(current()) html('looms-list','<p role="alert">Loom 列表读取失败，未能确认当前登记记录。请刷新重试。</p>');
     throw e;
@@ -99,12 +99,14 @@ async function refreshResources(current) {
         `<option value="${esc(n.node_id)}">${esc(n.display_name)} · ${n.online?'在线':'离线'}${Number.isFinite(n.metrics?.free_disk_gib)&&n.metrics.free_disk_gib<1?' · 磁盘不足':''}</option>`).join('')+
         (value && !nodes.some(n=>n.node_id===value)?`<option value="${esc(value)}">${esc(value)} · 未登记</option>`:'');
       html('task-pinned-node',options); select.value=value;
-      text('dispatch-note',nodes.some(n=>n.online)?'创建后可查看实际路由与执行状态。':'当前没有在线设备。待审批任务可以先登记；立即调度可能因没有匹配设备而失败。');
+      const hasOnline=nodes.some(n=>n.online);
+      text('dispatch-note',hasOnline?'':'当前无在线设备，立即调度可能失败。');
+      show('dispatch-note',!hasOnline);
     } else html('nodes-list',nodes.length?nodes.map(n=>`<article class="resource-row"><div class="spread"><strong>${esc(n.display_name)}</strong><span><span class="pill ${n.online?'success':'muted'}">${n.online?'在线':'离线'}</span>${nodeDiskBadge(n.metrics)}</span></div>
       <p>${esc(n.node_id)} · ${esc(n.os)} · 执行槽位 ${esc(n.metrics?.active_tasks??0)} / ${esc(n.metrics?.max_concurrency??0)}${esc(nodeTelemetry(n.metrics))}</p>
       <details data-key="${esc(n.node_id)}"><summary>工作区与设备管理</summary><p>项目：${esc((n.workspaces||[]).map(w=>w.project_id).join('、')||'无')} · 标签：${esc((n.tags||[]).join('、')||'无')}</p>
       <p>本地 IP：${esc(n.lan?.local_ips?.join('、')||'—')}</p>${Number.isFinite(n.metrics?.free_disk_gib)&&n.metrics.free_disk_gib<5?'<p class="n-muted">磁盘余量偏低；可在设备停机后执行 orch-node --inspect-scratch 与 --quarantine-scratch 安全归档暂存目录。</p>':''}${rowButton('remove-node',n.node_id)}</details></article>`).join('') :
-      '<div class="empty"><strong>还没有登记的设备</strong><p>展开下方「接入一台电脑」，开始配对。</p></div>');
+      '<div class="empty"><strong>还没有登记的设备</strong></div>');
     if(loomError) throw loomError;
   } else if(tab==='mcp') {
     try {
@@ -128,7 +130,7 @@ async function refreshResources(current) {
       <span class="pill">${!a.healthy?'标记为异常':a.cooldown_until_ms>Date.now()?'冷却至 '+esc(dateTime(a.cooldown_until_ms)):'已托管'}</span></div>
       <p>${esc(a.account_id)} · ${esc(a.provider)} · 凭据版本 ${esc(a.credential_revision?.slice(0,8)||'未知')} · 租约配额 ${esc(a.quota_used)} / ${esc(a.quota_limit||'∞')}</p>
       <div class="n-row">${rowButton('cooldown',a.account_id)}${rowButton('remove-account',a.account_id)}</div></article>`).join(''):
-      '<div class="empty"><strong>暂无托管账号</strong><p>只在任务或 AI 客户端需要租约时添加。</p></div>');
+      '<div class="empty"><strong>暂无托管账号</strong></div>');
   }
 }
 const clientScopes=new Set(['nodes_read','tasks_read','tasks_write','tasks_approve','accounts_read','accounts_lease','admin']);

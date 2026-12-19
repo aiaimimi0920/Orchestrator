@@ -5,12 +5,22 @@ async page=>{
   const check=(test,msg)=>{if(!test)throw Error(msg);};
   const errors=[]; page.on('pageerror',e=>errors.push(e.message));
   const button=name=>page.getByRole('button',{name});
+  async function assertGateOnly() {
+    await page.locator('#naccount-landing:visible').waitFor();
+    check(await page.locator('#workspace-rail').isHidden() && await page.locator('#workspace-bar').isHidden(),
+      'workspace chrome leaked before login');
+    check(await page.locator('#page-settings').isHidden() && await page.locator('#page-inbox').isHidden(),
+      'workspace panel leaked before login');
+  }
   async function login(sub) {
+    await assertGateOnly();
     await button('使用 NAccount 登录').click();
     const u=new URL(page.url());
     check(u.hostname==='127.0.0.1' && u.pathname==='/login','preview fixture required');
     await page.getByRole('link',{name:`演示账号 ${sub}`}).click();
     await page.locator('#page-inbox:visible').waitFor();
+    check(await page.locator('#workspace-rail').isVisible() && await page.locator('#workspace-bar').isVisible(),
+      'workspace chrome missing after login');
     await page.locator('#tasks-list').getByText(`${sub} 的待审批示例`).waitFor();
     check(!(await page.locator('#tasks-list').innerText()).includes(`${sub==='A'?'B':'A'} 的待审批示例`),'wrong owner');
     check(!/[?](code|state)=/.test(page.url()),'callback parameters leaked');
@@ -18,8 +28,11 @@ async page=>{
   async function logout() {
     await page.locator('a[data-nav="settings"]').click();
     await button('退出当前工作区').click();
-    await page.locator('#naccount-form:visible').waitFor();
+    await assertGateOnly();
   }
+  await page.goto(origin+'/#settings');
+  await assertGateOnly();
+  await page.goto(origin);
   await login('A');
   const tab=await page.context().newPage();
   try {

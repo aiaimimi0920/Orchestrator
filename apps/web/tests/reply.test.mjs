@@ -11,6 +11,11 @@ test('dist/index.html embeds mobile PWA manifest, current src bundle, and matchi
   assert.match(html, /rel="manifest" href="data:application\/manifest\+json,/);
   assert.match(html, /apple-mobile-web-app-capable/);
   assert.match(html, /Orchestrator 控制面/);
+  assert.match(html, /data-auth-state="gate"/);
+  assert.match(html, /id="naccount-landing" class="nm-home" hidden/);
+  assert.match(html, /id="workspace-rail" hidden/);
+  assert.match(html, /id="workspace-bar" hidden/);
+  assert.doesNotMatch(html, /OPERATIONS\s*\/\s*01|DISPATCH\s*\/\s*02|INFRASTRUCTURE\s*\/\s*03|CONFIRM ACTION|WORKSPACE/);
   const theme = read('../src/theme.js');
   const app = '\n' + ['console.js','turn.js','inbox.js','events.js','operations.js','resources.js','identity.js','bindings.js']
     .map(name => read(`../src/${name}`)).join('\n') + '\n';

@@ -27,7 +27,7 @@ async function syncIdentity(startup=false) {
     if(startup && info.session) identityBus?.postMessage('changed');
     if(startup && new URLSearchParams(location.search).has('login')) {
       history.replaceState(null,'','/#inbox');
-      message('sync-error','未完成 NAccount 登录。请重新登录；如果仍失败，请核对客户端与回调配置。');
+      message('sync-error','未完成 NAccount 登录，请重试。');
     }
   } catch(e) {
     if(seq!==identitySeq) return;
@@ -51,7 +51,7 @@ async function signOut() {
   if(!current()) return;
   ++identitySeq; resetSession(); history.replaceState(null,'','/#inbox'); renderRoute();
   identityBus?.postMessage('changed');
-  message('notice','已退出此工作区。NAccount 在其他应用的登录不受影响。');
+  message('notice','已退出当前工作区。');
 }
 identityBus?.addEventListener('message',()=>{if(state.mode!=='local-admin') void syncIdentity();});
 document.addEventListener('visibilitychange',()=>{

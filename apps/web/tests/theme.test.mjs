@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { boot } from './page.mjs';
 
 test('first visit is dark, theme switches in place and survives a reload without storing credentials', () => {
@@ -33,4 +34,42 @@ test('invalid or blocked preferences use dark; the picker still works without st
     element('theme-mode').listeners.get('change')();
     assert.equal(document.documentElement.dataset.neuroMode, 'light');
   }
+});
+
+test('renderRoute enforces login gate across every workspace hash including #settings until authenticated', () => {
+  const { page, document, element } = boot();
+  const pages = ['login', 'inbox', 'compose', 'resources', 'settings'].map(id => {
+    const el = element(`page-${id}`);
+    el.dataset = { page: id };
+    return el;
+  });
+  for (const id of ['workbench', 'page-inbox', 'session-dot']) element(id).classList = { toggle() {} };
+  document.querySelectorAll = selector => selector === '[data-page]' ? pages : [];
+  document.querySelector = () => ({ hidden: false, focus() {} });
+  Object.assign(page.location, { origin: 'https://orch.yamiyu.com', hash: '#settings' });
+  const vmState = vm.runInContext('state', page);
+  vmState.mode = 'naccount';
+
+  for (const hash of ['#settings', '#resources/mcp', '#compose', '#inbox', '#task/t1']) {
+    page.location.hash = hash;
+    page.renderRoute();
+    assert.equal(document.documentElement.dataset.authState, 'gate');
+    assert.equal(element('workspace-rail').hidden, true);
+    assert.equal(element('workspace-bar').hidden, true);
+    assert.equal(element('naccount-landing').hidden, false);
+    assert.equal(element('page-login').hidden, false);
+    assert.equal(element('page-settings').hidden, true);
+    assert.equal(element('page-inbox').hidden, true);
+  }
+
+  page.refreshAll = async () => {};
+  vmState.account = { workspace: 'a'.repeat(64), guard: 'g'.repeat(43), label: 'alice@example.com' };
+  page.location.hash = '#settings';
+  page.renderRoute();
+  assert.equal(document.documentElement.dataset.authState, 'ready');
+  assert.equal(element('workspace-rail').hidden, false);
+  assert.equal(element('workspace-bar').hidden, false);
+  assert.equal(element('naccount-landing').hidden, true);
+  assert.equal(element('page-login').hidden, true);
+  assert.equal(element('page-settings').hidden, false);
 });

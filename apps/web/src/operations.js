@@ -42,11 +42,11 @@ function fillClone(t) {
   $('task-prompt').value=p.prompt||''; $('task-role-template').value=p.role_template||'';
   $('task-session-mode').value=p.session_mode||'headless_resume';
   $('task-action').value=p.action||''; changeKind();
-  const notes=[`草稿来自 ${t.task_id}。提交会新建任务，不会重启原工作流。保留审批和租约要求，不继承已签发的凭据。`];
-  if (r.parent_task_id) notes.push(`原父任务：${r.parent_task_id}。`);
-  if (r.depends_on?.length) notes.push(`原上游：${r.depends_on.join('、')}。`);
-  if (r.max_retries>0) notes.push(`原任务最多重试 ${Math.min(r.max_retries,5)} 次，${r.retry_on_disconnect===false?'断联后人工核对':'断联也会重试'}。`);
-  text('clone-note',notes.join(' '));
+  const notes=[`副本源：${t.task_id}`];
+  if (r.parent_task_id) notes.push(`原父任务：${r.parent_task_id}`);
+  if (r.depends_on?.length) notes.push(`原上游：${r.depends_on.join('、')}`);
+  if (r.max_retries>0) notes.push(`原重试上限：${Math.min(r.max_retries,5)} 次`);
+  text('clone-note',notes.join(' · '));
   for(const [key,visible,keep] of [['parent',!!r.parent_task_id,false],['deps',!!r.depends_on?.length,true],['retries',r.max_retries>0,true]]) {
     show('clone-'+key,visible); $('keep-'+key).checked=visible&&keep;
   }
@@ -110,7 +110,7 @@ function trackSubmission(pending) {
   } catch { durable=false; }
   show('pending-submission',!!pending);
   const subject=pending?.kind==='workflow'?'工作流':'任务';
-  text('pending-description',pending?`上次${subject}提交尚未确认。核对只查询，不会执行任务。${restored?'刷新后仅保留编号。':'内容不变时再次创建会沿用原编号。'}${durable?'':'此浏览器无法保存编号，请勿刷新页面。'}`:'');
+  text('pending-description',pending?`上次${subject}提交尚未确认。${restored?'刷新后仅保留编号。':'内容不变时再次创建将沿用原编号。'}${durable?'':'当前浏览器无法持久保存编号，请勿刷新。'}`:'');
   if(restored) message('notice',`上次${subject}提交尚未确认，请到「新建任务」核对原提交。`,'error');
 }
 async function forgetSubmission() {

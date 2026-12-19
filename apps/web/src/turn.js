@@ -78,9 +78,9 @@ function drawReply(t) {
     (canReply?'请核对后选择沿用，或清空重写。':'当前不可回复，可复制草稿留存。'));
   if (!canReply && !stale) return;
   const waiting=t.state==='awaiting_input';
-  text('reply-label',stale?'原草稿':waiting?'AI 正在等待你的回复':'继续追问 / 补充指令');
-  text('reply-submit',waiting?'发送回复并继续':'继续追问');
-  $('reply-input').placeholder=resident?'仅向核验通过的原驻留终端续发，不会另开会话…':waiting?'直接回答上方问题，原设备将自动续跑…':'复用原设备、工作区与会话继续追问…';
+  text('reply-label',stale?'原草稿':waiting?'回复提问':'继续追问');
+  text('reply-submit',waiting?'发送并继续':'继续追问');
+  $('reply-input').placeholder=resident?'向原驻留终端续发…':waiting?'输入回复…':'输入追问或补充指令…';
 }
 $('reply-input').addEventListener('input',()=>{
   const t=state.detail;
