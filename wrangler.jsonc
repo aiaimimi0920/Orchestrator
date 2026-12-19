@@ -5,7 +5,7 @@
   "compatibility_date": "2025-04-01",
   "vars": {
     "ORCH_APP_ORIGIN": "https://orch.yamiyu.com",
-    "NACCOUNT_CLIENT_ID": ""
+    "NACCOUNT_CLIENT_ID": "orchestrator-hub-spa"
   },
   "build": {
     "command": "cargo install --locked --version 0.7.5 --bin worker-build worker-build && worker-build --release --no-opt -- --locked",

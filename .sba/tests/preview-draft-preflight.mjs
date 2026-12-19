@@ -36,22 +36,22 @@ export function candidateReport() {
   // Scope is deliberately narrower than the platform template engine. Unknown
   // declarations need review, not a guessed "isolated" result.
   const template=key=>declaration.fields.find(f=>f.path.length===1 && f.path[0]===key)?.template;
-  if(template('naccountClientId')!==null ||
+  if(template('hubDefaultId')!=='{instance}' ||
      template('workerOrigin')!=='https://orch-{instance}-hub.{subdomain:runtime}.workers.dev' ||
      JSON.stringify(declaration.applicationSecrets)!=='["ORCH_ADMIN_TOKEN","ORCH_MASTER_SECRET"]')
     throw Error('review-required: preview declaration changed');
-  function draft(instance,naccountClientId,secretAlias) {
+  function draft(instance,secretAlias) {
     const workerOrigin=template('workerOrigin').replace('{instance}',instance).replace('{subdomain:runtime}','fixture');
     const {vars}=workerConfig(root,{workerName:`orch-${instance}-hub`,snapshotsBucket:`orch-${instance}-snapshots`,
-      workerOrigin,naccountClientId});
+      workerOrigin});
     return {workerOrigin,origin:vars.ORCH_APP_ORIGIN,client:vars.NACCOUNT_CLIENT_ID,secretAlias};
   }
-  const source=draft('source','synthetic-source','fixture-ref-a');
-  const preview=draft('preview',source.client,source.secretAlias);
+  const source=draft('source','fixture-ref-a');
+  const preview=draft('preview',source.secretAlias);
   source.callback=source.origin+'/auth/callback';
   preview.callback=preview.workerOrigin+'/auth/callback'; // proposed preview registration only
   return {scope:'synthetic-static-only',platform:'ce5a46fb',
-    inherited:['naccountClientId (template=null)','applicationSecrets.ORCH_MASTER_SECRET (same reference)'],
+    inherited:['NACCOUNT_CLIENT_ID (wrangler.jsonc)','applicationSecrets.ORCH_MASTER_SECRET (same reference)'],
     generated:['workerOrigin (instance template)'],
     issues:inspectPair(source,preview)};
 }

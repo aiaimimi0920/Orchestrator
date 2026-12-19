@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -47,14 +48,15 @@ function aliasOriginFor(cfg) {
   return `https://${cfg.workerName}.${cfg.workersSubdomain}.workers.dev`;
 }
 
-function validatePublicConfiguration(cfg, browserOrigin) {
+function validatePublicConfiguration(cfg, browserOrigin, defaultClientId) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
     throw new SbaExecutionAbort('failed', 'ORCH_CONFIG_INVALID', 'validate-config');
   }
   if (!ACCT_ID_RE.test(cfg.accountId ?? '')) {
     throw new SbaExecutionAbort('failed', 'ORCH_ACCOUNT_ID_INVALID', 'validate-config');
   }
-  if (!/^[A-Za-z0-9_-]{1,160}$/.test(cfg.naccountClientId ?? '')) {
+  const effectiveClientId = cfg.naccountClientId ?? defaultClientId;
+  if (!/^[A-Za-z0-9_-]{1,160}$/.test(effectiveClientId ?? '')) {
     throw new SbaExecutionAbort('failed', 'ORCH_NACCOUNT_CLIENT_MISSING', 'validate-config');
   }
   if (!IDENT_RE.test(cfg.workerName ?? '')) {
@@ -71,7 +73,7 @@ function validatePublicConfiguration(cfg, browserOrigin) {
   }
 }
 
-function validateIncomingRequest(request, manifest, browserOrigin) {
+function validateIncomingRequest(request, manifest, browserOrigin, defaultClientId) {
   if (!request || typeof request !== 'object') {
     throw new SbaExecutionAbort('failed', 'ORCH_REQUEST_INVALID', 'validate-request');
   }
@@ -107,8 +109,8 @@ function validateIncomingRequest(request, manifest, browserOrigin) {
       }
     }
   }
-  validatePublicConfiguration(request.configuration, browserOrigin);
-  if (request.action === 'deploy' &&
+  validatePublicConfiguration(request.configuration, browserOrigin, defaultClientId);
+  if (['deploy', 'update'].includes(request.action) &&
       (request.configuration.snapshotsBucket !== `orch-${request.environment}-snapshots` ||
        request.configuration.workerName !== `orch-${request.environment}-hub`)) {
     throw new SbaExecutionAbort('failed', 'ORCH_TARGET_NOT_INSTANCE_OWNED', 'validate-config');
@@ -181,6 +183,123 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch, retr
       const body = await readJsonOrNull(resp);
       if (body?.success !== true || body.result?.subdomain !== workersSubdomain) {
         throw new SbaExecutionAbort('failed', 'ORCH_SUBDOMAIN_UNVERIFIED', 'verify-account-origin', resp.status);
+      }
+    },
+    async snapshotUpdateState({ accountId, workerName, snapshotsBucket, cfToken }) {
+      const headers = { Authorization: `Bearer ${cfToken}` };
+      const settingsResp = await transport(`${CF_API_BASE}/accounts/${accountId}/workers/scripts/${workerName}/settings`, { headers });
+      const settingsBody = await readJsonOrNull(settingsResp);
+      const bindings = settingsBody?.result?.bindings;
+      if (settingsBody?.success !== true || !Array.isArray(bindings)) {
+        throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_TARGET_UNVERIFIED', 'verify-existing-target', settingsResp.status);
+      }
+      const r2Binding = bindings.find(b => b?.name === 'SNAPSHOT_BUCKET' && b?.type === 'r2_bucket');
+      const doBinding = bindings.find(b => b?.name === 'HUB_COORDINATOR' && b?.type === 'durable_object_namespace');
+      if (r2Binding?.bucket_name !== snapshotsBucket || doBinding?.class_name !== 'HubCoordinatorDo') {
+        throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_TARGET_UNVERIFIED', 'verify-existing-target');
+      }
+
+      const bucketUrl = `${CF_API_BASE}/accounts/${accountId}/r2/buckets/${snapshotsBucket}`;
+      const infoResp = await transport(bucketUrl, { headers });
+      const infoBody = await readJsonOrNull(infoResp);
+      const creationDate = infoBody?.result?.creation_date;
+      if (infoBody?.success !== true || infoBody.result?.name !== snapshotsBucket || typeof creationDate !== 'string' || !creationDate) {
+        throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_BACKUP_FAILED', 'snapshot-r2-backup', infoResp.status);
+      }
+
+      const listResp = await transport(`${bucketUrl}/objects?per_page=1000`, { headers });
+      const listBody = await readJsonOrNull(listResp);
+      const items = listBody?.result;
+      const listInfo = listBody?.result_info;
+      if (listBody?.success !== true || !Array.isArray(items) || items.length > 1000 ||
+          (listInfo !== undefined && (listInfo?.is_truncated || listInfo?.cursor))) {
+        throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_BACKUP_FAILED', 'snapshot-r2-backup', listResp.status);
+      }
+
+      const durableObjects = items.filter(obj => typeof obj?.key === 'string' && !obj.key.startsWith('orch-staging/'));
+      if (durableObjects.some(obj => !Number.isSafeInteger(obj.size) || obj.size < 0 || typeof obj.etag !== 'string')) {
+        throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_BACKUP_FAILED', 'snapshot-r2-backup');
+      }
+      const totalBytes = durableObjects.reduce((acc, obj) => acc + obj.size, 0);
+      if (totalBytes > 64 * 1024 * 1024) {
+        throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_BACKUP_FAILED', 'snapshot-r2-backup');
+      }
+
+      const backupDir = mkdtempSync(join(tmpdir(), 'orch-sba-backup-'));
+      const objectRecords = [];
+      for (let i = 0; i < durableObjects.length; i++) {
+        const obj = durableObjects[i];
+        const objResp = await transport(`${bucketUrl}/objects/${encodeURIComponent(obj.key)}`, { headers });
+        if (!objResp.ok) {
+          await drainBody(objResp);
+          rmSync(backupDir, { recursive: true, force: true });
+          throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_BACKUP_FAILED', 'snapshot-r2-backup', objResp.status);
+        }
+        const raw = Buffer.from(await objResp.arrayBuffer());
+        if (raw.byteLength !== obj.size) {
+          rmSync(backupDir, { recursive: true, force: true });
+          throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_BACKUP_FAILED', 'snapshot-r2-backup');
+        }
+        const sha256 = createHash('sha256').update(raw).digest('hex');
+        writeFileSync(join(backupDir, `object-${i}.bin`), raw, { mode: 0o600 });
+        objectRecords.push({ key: obj.key, size: obj.size, etag: obj.etag, sha256 });
+      }
+      const witness = {
+        workerName,
+        snapshotsBucket,
+        bucketCreatedAt: creationDate,
+        objects: objectRecords.sort((a, b) => a.key.localeCompare(b.key)),
+      };
+      writeFileSync(join(backupDir, 'witness.json'), JSON.stringify(witness, null, 2), { mode: 0o600 });
+      return { witness, backupDir };
+    },
+    async verifyUpdatePreservation({ accountId, workerName, snapshotsBucket, cfToken, witness, backupDir }) {
+      const headers = { Authorization: `Bearer ${cfToken}` };
+      try {
+        const settingsResp = await transport(`${CF_API_BASE}/accounts/${accountId}/workers/scripts/${workerName}/settings`, { headers });
+        const settingsBody = await readJsonOrNull(settingsResp);
+        const bindings = settingsBody?.result?.bindings;
+        if (settingsBody?.success !== true || !Array.isArray(bindings)) {
+          throw new SbaExecutionAbort('unknown', 'ORCH_UPDATE_PRESERVATION_UNCERTAIN', 'verify-data-preserved', settingsResp.status);
+        }
+        const r2Binding = bindings.find(b => b?.name === 'SNAPSHOT_BUCKET' && b?.type === 'r2_bucket');
+        const requiredDos = [
+          ['HUB_COORDINATOR', 'HubCoordinatorDo'],
+          ['ACCOUNT_HUB', 'AccountHub'],
+          ['BROWSER_GRANT', 'BrowserGrant'],
+        ];
+        if (r2Binding?.bucket_name !== snapshotsBucket ||
+            !requiredDos.every(([name, cls]) => bindings.some(b => b?.name === name && b?.type === 'durable_object_namespace' && b?.class_name === cls))) {
+          throw new SbaExecutionAbort('unknown', 'ORCH_UPDATE_PRESERVATION_UNCERTAIN', 'verify-data-preserved');
+        }
+
+        const bucketUrl = `${CF_API_BASE}/accounts/${accountId}/r2/buckets/${snapshotsBucket}`;
+        const infoResp = await transport(bucketUrl, { headers });
+        const infoBody = await readJsonOrNull(infoResp);
+        if (infoBody?.success !== true || infoBody.result?.name !== snapshotsBucket ||
+            infoBody.result?.creation_date !== witness.bucketCreatedAt) {
+          throw new SbaExecutionAbort('unknown', 'ORCH_UPDATE_PRESERVATION_UNCERTAIN', 'verify-data-preserved', infoResp.status);
+        }
+
+        const listResp = await transport(`${bucketUrl}/objects?per_page=1000`, { headers });
+        const listBody = await readJsonOrNull(listResp);
+        const items = listBody?.result;
+        const listInfo = listBody?.result_info;
+        if (listBody?.success !== true || !Array.isArray(items) ||
+            (listInfo !== undefined && (listInfo?.is_truncated || listInfo?.cursor))) {
+          throw new SbaExecutionAbort('unknown', 'ORCH_UPDATE_PRESERVATION_UNCERTAIN', 'verify-data-preserved', listResp.status);
+        }
+        const byKey = new Map(items.filter(o => typeof o?.key === 'string').map(o => [o.key, o]));
+        for (const expected of witness.objects) {
+          const actual = byKey.get(expected.key);
+          if (!actual || actual.size !== expected.size || actual.etag !== expected.etag) {
+            throw new SbaExecutionAbort('unknown', 'ORCH_UPDATE_PRESERVATION_UNCERTAIN', 'verify-data-preserved');
+          }
+        }
+        if (backupDir) rmSync(backupDir, { recursive: true, force: true });
+      } catch (err) {
+        if (err instanceof SbaExecutionAbort) throw err;
+        throw new SbaExecutionAbort('unknown', 'ORCH_UPDATE_PRESERVATION_UNCERTAIN', 'verify-data-preserved');
       }
     },
     async ensureStagingLifecycle({ accountId, snapshotsBucket, cfToken }) {
@@ -333,14 +452,14 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
 
   try {
     let t0 = Date.now();
-    const browserOrigin = workerConfig(repoRoot, {}).vars.ORCH_APP_ORIGIN;
-    validateIncomingRequest(request, manifest, browserOrigin);
+    const baseVars = workerConfig(repoRoot, {}).vars;
+    const browserOrigin = baseVars.ORCH_APP_ORIGIN;
+    const defaultClientId = baseVars.NACCOUNT_CLIENT_ID;
+    validateIncomingRequest(request, manifest, browserOrigin, defaultClientId);
     recordCheck('request-validated', true, t0);
 
-    // Inventory and health checks are not a restorable backup, a verified migration,
-    // or a baseline tied to the parent operation. Refuse before any provider call.
+    // Preview isolation and unverified repairs remain refused before any provider call.
     const unavailable = {
-      update: 'ORCH_UPDATE_RESTORE_UNSUPPORTED',
       preview: 'ORCH_PREVIEW_MIGRATION_UNSUPPORTED',
       repair: 'ORCH_REPAIR_BASELINE_UNAVAILABLE',
     };
@@ -351,7 +470,7 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
     }
 
     const cfg = request.configuration;
-    const releaseId = releaseIdFor(request);
+    const releaseId = releaseIdFor(request, repoRoot);
     const originUrl = aliasOriginFor(cfg);
     const verifyService = published => driver.verifyPublicAndMcpGate({
       originUrl, browserOrigin, published, releaseId,
@@ -374,6 +493,60 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
     const { cfToken, masterSecret } = requireWriteSecrets(env);
     if (!ops && !trustedSource(repoRoot, env, request)) {
       throw new SbaExecutionAbort('failed','ORCH_SOURCE_UNVERIFIED','verify-checkout');
+    }
+
+    if (request.action === 'update') {
+      t0 = Date.now();
+      await driver.verifyAccountSubdomain({ ...cfg, cfToken });
+      if (!(await driver.initialWorkerExists({ accountId: cfg.accountId, workerName: cfg.workerName, cfToken }))) {
+        throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_TARGET_UNVERIFIED', 'verify-existing-target');
+      }
+      recordCheck('preflight-verified', true, t0);
+
+      t0 = Date.now();
+      const { witness, backupDir } = await driver.snapshotUpdateState({ ...cfg, cfToken });
+      recordCheck('backup-created', true, t0);
+
+      try {
+        t0 = Date.now();
+        await driver.buildAndPublishWorker({
+          configuration: cfg,
+          releaseId,
+          cfToken,
+          beforePublish: async () => {
+            if (!(await driver.initialWorkerExists({ accountId: cfg.accountId, workerName: cfg.workerName, cfToken }))) {
+              throw new SbaExecutionAbort('failed', 'ORCH_UPDATE_TARGET_UNVERIFIED', 'verify-existing-target');
+            }
+            await driver.ensureStagingLifecycle({ ...cfg, cfToken });
+          },
+          secretsMap: {
+            ORCH_MASTER_SECRET: masterSecret,
+          },
+        });
+        recordCheck('worker-published', true, t0);
+
+        t0 = Date.now();
+        await driver.verifyUpdatePreservation({ ...cfg, cfToken, witness, backupDir });
+        recordCheck('data-preserved', true, t0);
+      } finally {
+        if (backupDir) rmSync(backupDir, { recursive: true, force: true });
+      }
+
+      t0 = Date.now();
+      try {
+        await verifyService(true);
+      } catch (err) {
+        recordCheck('service-ready', false, t0);
+        throw new SbaExecutionAbort('deployed-unverified', 'ORCH_POSTCHECK_FAILED', err.failedStep ?? 'verify-service', err.providerStatus);
+      }
+      recordCheck('release-identity-matched', true, t0);
+      recordCheck('service-ready', true, t0);
+
+      return {
+        ...baseResult(),
+        status: 'succeeded',
+        checks,
+      };
     }
 
     if (request.action === 'deploy' || recovery) {

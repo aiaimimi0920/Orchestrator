@@ -93,12 +93,12 @@ node apps/web/build.mjs <NeuroDesign目录> --check
 
 仓库已包含符合 **SpringBok manifest v3 + deployment v2** 规范的 `.sba/` 接入目录（应用 ID：`orchestrator-hub`，运行时：`ubuntu-24.04` / Node 22）：
 
-- **可执行动作**：`deploy`（首次部署）、`verify`、`destroy-preview`。`complete-unpublished-hub` 是受限的 `repair`：仅接受已核验的首发失败回执，核对原桶创建时间、空对象清单和 Worker 不存在后，才允许向同一目标首次发布。它不能覆盖现有 Worker，也不是通用重试。其余 `repair`、`update`、`preview` 仍会拒绝执行；不要用首次部署替代升级。
+- **可执行动作**：`deploy`（首次部署）、`update`（同实例保全升级：发布前核验既有 Worker 绑定并快照非暂存 R2 对象清单与内容，发布保留 `HubCoordinatorDo` 的增量 DO 迁移 `v2-naccount` 后复核对象及绑定无损）、`verify`、`destroy-preview`。`complete-unpublished-hub` 是受限的 `repair`：仅接受已核验的首发失败回执，核对原桶创建时间、空对象清单和 Worker 不存在后，才允许向同一目标首次发布。它不能覆盖现有 Worker，也不是通用重试。其余 `repair` 与 `preview` 仍会拒绝执行。
 - **声明资源与写入目标**：
   - 单 Cloudflare 运行账号（秘密名：`ORCH_CLOUDFLARE_API_TOKEN`）
   - 平台预创建实例专用 R2 桶：`orch-{instance}-snapshots`（工作区中转，不是业务数据库备份）。首次发布前，SBA 在新桶上初始化并读回 **`orch-staging/` 前缀、1 天后过期**的规则，保留默认分段上传清理；遇到不兼容的自定义规则则停止，不覆盖它们。外部 R2 桶仍需由桶的所有者配置。`snapshots/` 下的离线快照不应被此规则删除。
   - Worker 目标：`orch-{instance}-hub`（含账号工作区 `AccountHub`、会话 `BrowserGrant` 及保留的旧 `HubCoordinatorDo`）及 HTTPS 访问域名目标
-  - 云端业务秘密（`applicationSecrets`）：与现网密钥档案对齐声明 `ORCH_MASTER_SECRET` 与兼容项 `ORCH_ADMIN_TOKEN`，部署器仅向边缘 Worker 注入 `ORCH_MASTER_SECRET`，绝不绑定或暴露 `ORCH_ADMIN_TOKEN`。公开字段 `naccountClientId` 填 Orchestrator 专属 SPA client ID（如 `orchestrator-hub-spa`），不能用部署凭据或单机管理员令牌替代。
+  - 云端业务秘密（`applicationSecrets`）：与现网密钥档案对齐声明 `ORCH_MASTER_SECRET` 与兼容项 `ORCH_ADMIN_TOKEN`，部署器仅向边缘 Worker 注入 `ORCH_MASTER_SECRET`，绝不绑定或暴露 `ORCH_ADMIN_TOKEN`。Worker 默认绑定已在 NAccount 声明的公开客户端 `orchestrator-hub-spa`，不能用部署凭据或单机管理员令牌替代。
 
 首发时，先在 SpringBok 选定可读仓库及**固定提交**，选择已验证的 Cloudflare 连接和与该仓库、`orchestrator-hub` 精确绑定的应用密钥组；在计划里核对实例名、账号、Worker、桶和访问域名后再确认。不要把业务密钥填入公开配置。SBA 校验账号实际 `workers.dev` 子域，构建和打包期间不向依赖安装器传递秘密。若回执为 `deployed-unverified` 或 `unknown`，应按原任务核对已经产生的资源和版本，不要再提交一次首发。
 

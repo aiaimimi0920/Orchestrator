@@ -15,8 +15,10 @@ export function toolEnvironment(source) {
 
 // One commitment per source/version and target. Do not include secrets, task
 // IDs or timestamps: a later independent verify must reproduce the same value.
-export function releaseIdFor({applicationId,applicationVersion,sourceSha,configuration}) {
-  const {workerOrigin,naccountClientId,snapshotsBucket}=configuration;
+export function releaseIdFor({applicationId,applicationVersion,sourceSha,configuration}, repoRoot = null) {
+  const defaultClientId = repoRoot ? loadBaseWorkerConfig(repoRoot).vars?.NACCOUNT_CLIENT_ID : 'orchestrator-hub-spa';
+  const {workerOrigin,snapshotsBucket}=configuration;
+  const naccountClientId = configuration.naccountClientId ?? defaultClientId;
   const identity=['orch.sba.release.v1',applicationId,applicationVersion,sourceSha,
     workerOrigin,naccountClientId,snapshotsBucket];
   if(!identity.every(v=>typeof v==='string' && v.length>0) || !/^[a-f0-9]{40}$/.test(sourceSha))
