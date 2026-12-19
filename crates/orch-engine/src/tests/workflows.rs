@@ -15,6 +15,7 @@ fn step(key: &str, parents: &[&str]) -> WorkflowStepSpec {
         after_steps: parents.iter().map(|s| s.to_string()).collect(),
         task: SubmitTaskRequest {
             title: key.into(),
+            target_kind: Default::default(),
             payload: TaskPayload::BuildTest {
                 command: "echo".into(),
                 args: vec![],
@@ -28,7 +29,9 @@ fn step(key: &str, parents: &[&str]) -> WorkflowStepSpec {
             required_tags: vec![],
             resource_leases: vec![],
             depends_on: vec![],
+            parent_task_id: None,
             max_retries: 0,
+            retry_on_disconnect: true,
             timeout_secs: None,
         },
     }
@@ -117,6 +120,110 @@ fn unknown_external_dependency_in_last_step_creates_no_workflow_tasks() {
 }
 
 #[test]
+fn malformed_parent_in_late_step_never_starts_earlier_steps() {
+    let engine = engine();
+    for pid in ["missing-parent", "   "] {
+        let mut last = step("last", &["first"]);
+        last.task.parent_task_id = Some(pid.into());
+        let error = engine
+            .submit_workflow_dag_internal(workflow(vec![step("first", &[]), last]))
+            .unwrap_err();
+        assert!(error.contains("parent_task_id"), "{error}");
+        assert!(engine.list_tasks(10).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn impossible_late_root_does_not_leave_an_earlier_approval() {
+    let engine = engine();
+    let mut last = step("z", &[]);
+    last.task.requires_approval = false;
+    let error = engine
+        .submit_workflow_dag_internal(workflow(vec![step("a", &[]), last]))
+        .unwrap_err();
+    assert!(error.contains("step 'z'"), "{error}");
+    assert!(engine.list_tasks(10).unwrap().is_empty());
+}
+
+#[test]
+fn parent_id_is_stored_as_validated_and_cancellation_reaches_children() {
+    let engine = engine();
+    let parent = engine.dispatch_task(step("parent", &[]).task).unwrap();
+    let mut child = step("child", &[]).task;
+    child.parent_task_id = Some(format!("  {}  ", parent.task_id));
+    let child = engine.dispatch_task(child).unwrap();
+    assert_eq!(child.req.parent_task_id.as_ref(), Some(&parent.task_id));
+    assert!(engine.cancel_task(&parent.task_id).unwrap());
+    assert_eq!(
+        engine.storage.get_task_state(&child.task_id).unwrap(),
+        Some(TaskState::Cancelled)
+    );
+}
+
+#[test]
+fn unlocked_step_without_a_worker_waits_in_the_recoverable_queue() {
+    let engine = engine();
+    let mut build = step("build", &["gate"]);
+    build.task.requires_approval = false;
+    let result = engine
+        .submit_workflow_dag_internal(workflow(vec![
+            step("gate", &[]),
+            build,
+            step("verify", &["build"]),
+        ]))
+        .unwrap();
+    let ids = result.step_task_ids;
+    let state = |key: &str| engine.storage.get_task_state(&ids[key]).unwrap().unwrap();
+    engine
+        .apply_task_state_update(
+            None,
+            &ids["gate"],
+            TaskState::Succeeded,
+            None,
+            None,
+            None,
+            2000,
+        )
+        .unwrap();
+    assert_eq!(state("build"), TaskState::Queued);
+    assert_eq!(state("verify"), TaskState::BlockedByDependencies);
+    assert_eq!(engine.drain_pending_queue().unwrap(), 0);
+    let node = NodeProfile {
+        node_id: "new".into(),
+        display_name: "new".into(),
+        os: OsFamily::Linux,
+        tags: vec![],
+        agents: vec![],
+        apps: vec![],
+        workspaces: vec![],
+        lan: LanFingerprint {
+            lan_segment_id: String::new(),
+            local_ips: vec![],
+            peer_probe_port: None,
+            project_origin_id: None,
+        },
+        metrics: NodeMetrics::default(),
+        online: true,
+        last_heartbeat_ms: 0,
+    };
+    engine.mark_node_connected(node).unwrap();
+    engine.flush_queued_tasks_for_node("new").unwrap();
+    assert_eq!(state("build"), TaskState::Dispatched);
+    engine
+        .apply_task_state_update(
+            Some("new"),
+            &ids["build"],
+            TaskState::Succeeded,
+            None,
+            None,
+            None,
+            2100,
+        )
+        .unwrap();
+    assert_eq!(state("verify"), TaskState::AwaitingApproval);
+}
+
+#[test]
 fn successful_wakeup_cascades_a_previously_persisted_sibling_failure() {
     let engine = engine();
     let result = engine
@@ -133,7 +240,15 @@ fn successful_wakeup_cascades_a_previously_persisted_sibling_failure() {
     failed.state = TaskState::Failed;
     engine.storage.upsert_task(&failed).unwrap();
     engine
-        .apply_task_state_update(None, &ids["a"], TaskState::Succeeded, None, None, 2000)
+        .apply_task_state_update(
+            None,
+            &ids["a"],
+            TaskState::Succeeded,
+            None,
+            None,
+            None,
+            2000,
+        )
         .unwrap();
     for key in ["join", "tail"] {
         assert_eq!(

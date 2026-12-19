@@ -7,7 +7,7 @@ fn undelivered_task_keeps_its_assignment_but_not_its_slot() {
         fn is_node_connected(&self, _: &str) -> bool {
             true
         }
-        fn send_to_node(&self, _: &str, _: &HubToNodeFrame) -> bool {
+        fn send_to_node(&self, _: &str, _: HubToNodeFrame) -> bool {
             self.0.get()
         }
     }
@@ -133,6 +133,7 @@ fn burst_dispatch_respects_live_max_concurrency_and_protects_terminal_cancel() {
             .submit_task_with_workflow(
                 SubmitTaskRequest {
                     title: format!("Burst #{i}"),
+                    target_kind: Default::default(),
                     project_id: Some("ProjX".into()),
                     pinned_node_id: None,
                     affinity: AffinityMode::PreferLocal,
@@ -145,8 +146,10 @@ fn burst_dispatch_respects_live_max_concurrency_and_protects_terminal_cancel() {
                     },
                     resource_leases: vec![],
                     depends_on: vec![],
+                    parent_task_id: None,
                     requires_approval: false,
                     max_retries: 0,
+                    retry_on_disconnect: true,
                     timeout_secs: None,
                 },
                 None,
@@ -174,6 +177,7 @@ fn burst_dispatch_respects_live_max_concurrency_and_protects_terminal_cancel() {
             TaskState::Succeeded,
             Some(0),
             None,
+            None,
             2_000,
         )
         .unwrap();
@@ -188,6 +192,7 @@ fn burst_dispatch_respects_live_max_concurrency_and_protects_terminal_cancel() {
             TaskState::Failed,
             Some(99),
             Some("spoofed".into()),
+            None,
             2_500,
         )
         .unwrap();
@@ -243,6 +248,7 @@ fn elastic_fifo_queue_parks_saturated_tasks_and_auto_drains_on_completion() {
 
     let mk_req = |title: &str, tags: Vec<String>| SubmitTaskRequest {
         title: title.into(),
+        target_kind: Default::default(),
         project_id: None,
         pinned_node_id: None,
         affinity: AffinityMode::AnyCapable,
@@ -255,8 +261,10 @@ fn elastic_fifo_queue_parks_saturated_tasks_and_auto_drains_on_completion() {
         },
         resource_leases: vec![],
         depends_on: vec![],
+        parent_task_id: None,
         requires_approval: false,
         max_retries: 0,
+        retry_on_disconnect: true,
         timeout_secs: None,
     };
 
@@ -296,6 +304,7 @@ fn elastic_fifo_queue_parks_saturated_tasks_and_auto_drains_on_completion() {
             TaskState::Succeeded,
             Some(0),
             None,
+            None,
             2_000,
         )
         .unwrap();
@@ -315,6 +324,7 @@ fn elastic_fifo_queue_parks_saturated_tasks_and_auto_drains_on_completion() {
             &b.task_id,
             TaskState::Succeeded,
             Some(0),
+            None,
             None,
             3_000,
         )

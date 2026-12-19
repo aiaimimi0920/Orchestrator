@@ -21,7 +21,7 @@ orch-router.workspace = true
 orch-vault.workspace = true
 rand_core.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

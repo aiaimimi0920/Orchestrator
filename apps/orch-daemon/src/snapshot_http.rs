@@ -27,8 +27,7 @@ impl SnapshotTicketQuery {
         if !ticket_ok && !is_admin_authorized(headers, &state.admin_token) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        if key.is_empty()
-            || key.contains(['\\', ':'])
+        if !valid_snapshot_key(key)
             || !std::path::Path::new(key)
                 .components()
                 .all(|p| matches!(p, Component::Normal(_)))
@@ -46,14 +45,25 @@ pub(super) async fn handle_put_snapshot(
     Query(q): Query<SnapshotTicketQuery>,
     body: Bytes,
 ) -> Response {
-    let key = key.trim_start_matches('/');
-    let path = match q.path(&state, &headers, "PUT", key) {
+    let path = match q.path(&state, &headers, "PUT", &key) {
         Ok(p) => p,
         Err(s) => return snapshot_error(s),
     };
     let len = body.len();
+    if len == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"empty snapshot"})),
+        )
+            .into_response();
+    }
     let nonce = state.engine.clock.random_hex(12);
-    match tokio::task::spawn_blocking(move || snapshot_files::publish(&path, &body, &nonce)).await {
+    match tokio::task::spawn_blocking(move || {
+        snapshot_files::check_object(&state.snapshot_dir, &path)?;
+        snapshot_files::publish(&path, &body, &nonce)
+    })
+    .await
+    {
         Ok(Ok(())) => Json(json!({"stored":true, "object_key":key, "bytes":len})).into_response(),
         _ => snapshot_error(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -65,19 +75,23 @@ pub(super) async fn handle_get_snapshot(
     Path(key): Path<String>,
     Query(q): Query<SnapshotTicketQuery>,
 ) -> Response {
-    let path = match q.path(&state, &headers, "GET", key.trim_start_matches('/')) {
+    let path = match q.path(&state, &headers, "GET", &key) {
         Ok(p) => p,
         Err(s) => return snapshot_error(s),
     };
-    match tokio::fs::read(path).await {
-        Ok(bytes) => (
+    match tokio::task::spawn_blocking(move || snapshot_files::read(&state.snapshot_dir, &path))
+        .await
+    {
+        Ok(Ok(bytes)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
             bytes,
         )
             .into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => snapshot_error(StatusCode::NOT_FOUND),
-        Err(_) => snapshot_error(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            snapshot_error(StatusCode::NOT_FOUND)
+        }
+        _ => snapshot_error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 

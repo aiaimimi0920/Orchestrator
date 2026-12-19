@@ -58,6 +58,7 @@ fn sample_node(
 fn base_req(project_id: Option<&str>) -> SubmitTaskRequest {
     SubmitTaskRequest {
         title: "Test".into(),
+        target_kind: Default::default(),
         project_id: project_id.map(str::to_string),
         pinned_node_id: None,
         affinity: AffinityMode::PreferLocal,
@@ -70,10 +71,59 @@ fn base_req(project_id: Option<&str>) -> SubmitTaskRequest {
         },
         resource_leases: vec![],
         depends_on: vec![],
+        parent_task_id: None,
         requires_approval: false,
         max_retries: 0,
+        retry_on_disconnect: true,
         timeout_secs: None,
     }
+}
+
+#[test]
+fn herdr_requires_explicit_adapter_and_primary_project_not_legacy_hc() {
+    let router = SoftAffinityRouter::default();
+    let mut no_hc = sample_node(
+        "plain-pc",
+        OsFamily::Windows,
+        "lan-1",
+        "10.0.0.2",
+        10.0,
+        None,
+    );
+    no_hc.agents = vec![orch_protocol::AgentKind::Codex];
+    let mut with_hc = sample_node(
+        "hc-pc",
+        OsFamily::Windows,
+        "lan-1",
+        "10.0.0.3",
+        10.0,
+        Some("P"),
+    );
+    with_hc.agents = vec![orch_protocol::AgentKind::Codex];
+    with_hc.tags.push("hc".into());
+
+    let mut req = base_req(Some("P"));
+    req.required_tags.clear();
+    req.payload = TaskPayload::AgentDispatch {
+        agent: orch_protocol::AgentKind::Codex,
+        prompt: "inspect repo".into(),
+        extra_args: vec![],
+        inject_mcp_url: None,
+        session_mode: orch_protocol::AgentSessionMode::HerdrInteractive,
+        role_template: None,
+    };
+
+    assert!(!router.has_potentially_capable_node(&[no_hc.clone()], &req));
+    assert!(!router.has_potentially_capable_node(&[with_hc.clone()], &req));
+    with_hc.tags.push(orch_protocol::resident_tag(
+        &orch_protocol::AgentKind::Codex,
+        "P",
+    ));
+    let mut other = with_hc.clone();
+    other.workspaces[0].is_primary_worktree = false;
+    assert!(!router.has_potentially_capable_node(&[other], &req));
+    let routed = router.select_node(&[no_hc, with_hc], &req, "t1").unwrap();
+    assert_eq!(routed.target_node_id, "hc-pc");
 }
 
 #[test]
@@ -305,4 +355,63 @@ fn validates_dag_topological_order_and_rejects_cycles() {
         },
     ];
     assert!(validate_workflow_dag(&cyclic_steps).is_err());
+}
+
+#[test]
+fn low_disk_blocks_workspace_dispatch_and_fails_over_to_healthy_peer() {
+    let router = SoftAffinityRouter::default();
+    let mut disk_full_primary = sample_node(
+        "pc-primary",
+        OsFamily::Linux,
+        "lan-1",
+        "10.0.0.10",
+        10.0,
+        Some("AppA"),
+    );
+    disk_full_primary.metrics.free_disk_gib = 0;
+
+    let mut healthy_peer =
+        sample_node("pc-peer", OsFamily::Linux, "lan-1", "10.0.0.11", 15.0, None);
+    healthy_peer.metrics.free_disk_gib = 80;
+
+    let build_req = base_req(Some("AppA"));
+    // Queue admission still recognizes the primary node as potentially capable once disk is freed.
+    assert!(
+        router.has_potentially_capable_node(std::slice::from_ref(&disk_full_primary), &build_req)
+    );
+    // Immediate dispatch refuses the 0 GiB node with an explicit diagnostic.
+    let err = router
+        .select_node(
+            std::slice::from_ref(&disk_full_primary),
+            &build_req,
+            "t-disk",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("insufficient disk"));
+
+    // With a healthy peer online, PreferLocal automatically fails over to the peer.
+    let failover = router
+        .select_node(
+            &[disk_full_primary.clone(), healthy_peer],
+            &build_req,
+            "t-disk",
+        )
+        .unwrap();
+    assert_eq!(failover.target_node_id, "pc-peer");
+
+    // Non-workspace AppAction triggers are unaffected by workspace disk headroom.
+    let mut app_req = base_req(None);
+    app_req.required_tags.clear();
+    app_req.payload = TaskPayload::AppAction {
+        app_id: "loom".into(),
+        action: "ping".into(),
+        params: Default::default(),
+    };
+    assert_eq!(
+        router
+            .select_node(std::slice::from_ref(&disk_full_primary), &app_req, "t-app")
+            .unwrap()
+            .target_node_id,
+        "pc-primary"
+    );
 }

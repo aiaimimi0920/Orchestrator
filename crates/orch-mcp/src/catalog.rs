@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Value> {
+pub(super) fn build_tool_catalog(
+    category: &str,
+    granted: &[McpScope],
+    supports_looms: bool,
+    supports_submissions: bool,
+) -> Vec<Value> {
     let mut tools = Vec::new();
     if (category == "all" || category == "nodes") && has_scope(granted, &McpScope::NodesRead) {
         tools.push(json!({
@@ -9,11 +14,22 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
             "inputSchema": { "type": "object", "properties": {} }
         }));
     }
+    if supports_looms
+        && (category == "all" || category == "looms")
+        && has_scope(granted, &McpScope::NodesRead)
+    {
+        tools.push(json!({
+            "name": "looms_list",
+            "description": "List enrolled Loom domains and read-only device/app catalogs for the current account workspace (registration and catalog only; does not authorize task execution).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+    }
     if category == "all" || category == "tasks" {
         if has_scope(granted, &McpScope::TasksWrite) {
+            let first = tools.len();
             tools.push(json!({
                 "name": "tasks_dispatch",
-                "description": "Route and dispatch a build/test command, coding agent session, or local app action across worker computers using locality-first soft affinity, optional DAG dependencies, retries, and approval gates.",
+                "description": "Legacy dispatch without deduplication. Agents require nodes_read and tasks_read for delegation. Explicit resource_leases require accounts_lease. Without tasks_read the receipt has only task_id and state. Experimental herdr_interactive requires read-only Codex, an enabled project_id, requires_approval:true, max_retries:0, no extra_args or leases; no headless fallback.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["title", "payload"],
@@ -25,8 +41,11 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
                         "required_os": { "type": "string", "enum": ["windows", "linux", "macos"] },
                         "required_tags": { "type": "array", "items": { "type": "string" } },
                         "depends_on": { "type": "array", "items": { "type": "string" } },
+                        "parent_task_id": { "type": "string" },
                         "requires_approval": { "type": "boolean" },
-                        "max_retries": { "type": "integer" },
+                        "max_retries": { "type": "integer", "minimum":0, "maximum":5, "description":"Use 0 for non-idempotent operations, including timeouts." },
+                        "retry_on_disconnect": { "type":"boolean", "default":true, "description":"Allow retries when the worker disconnects and side effects are unknown. Set false to require manual verification." },
+                        "resource_leases": { "type": "array", "items": { "type": "object" } },
                         "timeout_secs": { "type": "integer" },
                         "payload": { "type": "object" }
                     }
@@ -34,7 +53,7 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
             }));
             tools.push(json!({
                 "name": "workflows_submit_dag",
-                "description": "Validate dependencies before submitting a multi-step DAG pipeline across worker machines and agents.",
+                "description": "Legacy DAG submission without deduplication. Checks dependencies and tasks_dispatch permissions for every step.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["workflow_name", "steps"],
@@ -44,6 +63,15 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
                     }
                 }
             }));
+            if supports_submissions {
+                let task = submission_tool("tasks_submit", "task", &tools[first]["inputSchema"]);
+                let dag = submission_tool(
+                    "workflows_submit",
+                    "workflow",
+                    &tools[first + 1]["inputSchema"],
+                );
+                tools.splice(first..first, [task, dag]);
+            }
         }
         if has_scope(granted, &McpScope::TasksApprove) {
             tools.push(json!({
@@ -63,13 +91,14 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
         if has_scope(granted, &McpScope::TasksRead) {
             tools.push(json!({
                 "name": "tasks_status",
-                "description": "Inspect task routing decision, execution state, and incremental stdout/stderr/agent events.",
+                "description": "Inspect routing, state and one page of incremental events. While events_more, pass next_after_seq as after_seq.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["task_id"],
                     "properties": {
                         "task_id": { "type": "string" },
-                        "after_seq": { "type": "integer" }
+                        "after_seq": { "type": "integer", "minimum": 0 },
+                        "limit":{"type":"integer","minimum":1,"maximum":orch_protocol::EventLimit::MAX}
                     }
                 }
             }));
@@ -81,8 +110,60 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
                     "properties": { "limit": { "type": "integer" } }
                 }
             }));
+            if has_scope(granted, &McpScope::TasksWrite)
+                || has_scope(granted, &McpScope::TasksApprove)
+            {
+                tools.push(turn_action::schema());
+            }
         }
         if has_scope(granted, &McpScope::TasksWrite) {
+            tools.push(json!({
+                "name": "tasks_terminal_read",
+                "description": "Request a terminal snapshot. Without tasks_read only task_id and state are returned. With tasks_read, poll tasks_status for a newer session.last_screen_at_ms than the receipt.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id"],
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "lines": { "type": "integer", "minimum": 0, "maximum": 4294967295u64, "default": 80 }
+                    }
+                }
+            }));
+            tools.push(json!({
+                "name": "tasks_request_input",
+                "description": "Save a question for the operator. Finish the current turn successfully after this call; the task becomes awaiting_input only after the worker confirms the turn has stopped.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id", "question"],
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "question": { "type": "string" }
+                    }
+                }
+            }));
+            if may_delegate_agent(granted) {
+                tools.push(json!({
+                "name": "tasks_reply",
+                "description": "Reply to a paused or completed/failed agent on its assigned node. Tasks with explicit resource_leases also require accounts_lease.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id", "message"],
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "message": { "type": "string" }
+                    }
+                }
+              }));
+            }
+            tools.push(json!({
+                "name": "tasks_interrupt",
+                "description": "Interrupt the active turn of a coding agent session while keeping its workspace and session alive in `awaiting_input`.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["task_id"],
+                    "properties": { "task_id": { "type": "string" } }
+                }
+            }));
             tools.push(json!({
                 "name": "tasks_cancel",
                 "description": "Cancel a queued or running task and terminate its remote subprocess.",
@@ -105,13 +186,13 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
         if has_scope(granted, &McpScope::AccountsLease) {
             tools.push(json!({
                 "name": "accounts_acquire_lease",
-                "description": "Acquire a short-lived scoped access token or R2 presigned URL from the encrypted Cloudflare credential pool.",
+                "description": "Acquire a scoped credential with explicit non-wildcard scopes. R2 object_key requires Cloudflare and exactly snapshot:read (GET) or snapshot:write (PUT).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["provider", "scopes", "ttl_secs"],
                     "properties": {
                         "provider": { "type": "string", "enum": ["google", "google_drive", "cloudflare", "generic_o_auth"] },
-                        "scopes": { "type": "array", "items": { "type": "string" } },
+                        "scopes": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
                         "task_id": { "type": "string" },
                         "object_key": { "type": "string" },
                         "ttl_secs": { "type": "integer" }
@@ -135,4 +216,18 @@ pub(super) fn build_tool_catalog(category: &str, granted: &[McpScope]) -> Vec<Va
         }
     }
     tools
+}
+
+fn submission_tool(name: &str, field: &str, body: &Value) -> Value {
+    json!({
+        "name": name,
+        "description": format!("Submit a {field} once per key and authority. Use a fresh random key per request. On timeout, lookup using the same key and credential, omitting {field}. Not found does not rule out an in-flight write. Agents also require nodes_read and tasks_read; explicit leases require accounts_lease."),
+        "inputSchema": {
+            "type":"object","additionalProperties":false,"required":["action","key"],
+            "properties":{"action":{"enum":["submit","lookup"],"type":"string"},
+                "key":{"type":"string","pattern":"^[0-9a-f]{32}$"},(field):body},
+            "if":{"properties":{"action":{"const":"submit"}}},
+            "then":{"required":[field]},"else":{"not":{"required":[field]}}
+        }
+    })
 }

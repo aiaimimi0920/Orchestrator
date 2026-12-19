@@ -10,9 +10,11 @@ mod tree;
 use anyhow::{ensure, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use orch_protocol::MAX_SNAPSHOT_BYTES;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
 const MAX_SINGLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -66,26 +68,59 @@ pub fn pack_workspace_snapshot_delta(
     baseline_digests: &BTreeMap<String, String>,
 ) -> Result<WorkspaceSnapshotBundle> {
     let mut files = Vec::new();
+    // Count the JSON envelope, including the final 64-byte hex digest.
+    // Each file is accounted for before allocating its base64 content.
+    let mut wire_bytes = serde_json::to_vec(&WorkspaceSnapshotBundle {
+        format_version: 1,
+        project_id: project_id.into(),
+        files: Vec::new(),
+        bundle_sha256: "0".repeat(64),
+    })?
+    .len();
     tree::check_root(workspace_root)?;
+    let mut raw = Vec::with_capacity(65_536);
     tree::walk(workspace_root, "", false, &mut |path, rel| {
-        let raw = std::fs::read(path)?;
+        raw.clear();
+        std::fs::File::open(path)?
+            .take(MAX_SINGLE_FILE_BYTES + 1)
+            .read_to_end(&mut raw)?;
         ensure!(
             raw.len() as u64 <= MAX_SINGLE_FILE_BYTES,
             "file grew during snapshot: {rel}"
         );
         let sha256 = hex::encode(Sha256::digest(&raw));
         let unchanged = baseline_digests.get(rel) == Some(&sha256);
-        files.push(SnapshotFileEntry {
+        let mut entry = SnapshotFileEntry {
             rel_path: rel.into(),
             size_bytes: raw.len() as u64,
             sha256,
-            content_b64: if unchanged {
-                String::new()
-            } else {
-                B64.encode(&raw)
-            },
+            content_b64: String::new(),
             unchanged,
-        });
+        };
+        struct ByteCounter(usize);
+        impl std::io::Write for ByteCounter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut entry_len = ByteCounter(0);
+        serde_json::to_writer(&mut entry_len, &entry)?;
+        wire_bytes += usize::from(!files.is_empty()) + entry_len.0;
+        if !unchanged {
+            wire_bytes += raw.len().div_ceil(3) * 4;
+        }
+        ensure!(
+            wire_bytes <= MAX_SNAPSHOT_BYTES,
+            "snapshot exceeds 32 MiB encoded limit"
+        );
+        if !unchanged {
+            entry.content_b64 = B64.encode(&raw);
+        }
+        files.push(entry);
         Ok(())
     })?;
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -117,6 +152,11 @@ fn manifest_paths(files: &[SnapshotFileEntry]) -> Result<BTreeMap<String, (&str,
     let mut paths = BTreeMap::new();
     for f in files {
         let rel = f.rel_path.as_str();
+        // Build no quadratic prefix index for a single untrusted, deeply nested path.
+        ensure!(
+            rel.len() <= 4096 && rel.split('/').count() <= 64,
+            "snapshot path exceeds limits"
+        );
         for (end, is_dir) in rel
             .match_indices('/')
             .map(|(i, _)| (i, true))
@@ -140,6 +180,16 @@ pub fn unpack_workspace_snapshot(
     bundle: &WorkspaceSnapshotBundle,
     dest_root: &Path,
 ) -> Result<usize> {
+    unpack(bundle, dest_root, true)
+}
+
+/// Operator downloads are not mirrors. Never prune or replace local contents,
+/// even if another process creates a file after the empty-directory check.
+pub fn restore_new_workspace(bundle: &WorkspaceSnapshotBundle, dest_root: &Path) -> Result<usize> {
+    unpack(bundle, dest_root, false)
+}
+
+fn unpack(bundle: &WorkspaceSnapshotBundle, dest_root: &Path, mirror: bool) -> Result<usize> {
     if bundle.format_version != 1 {
         anyhow::bail!(
             "unsupported snapshot format_version {}",
@@ -153,9 +203,15 @@ pub fn unpack_workspace_snapshot(
     }
 
     tree::check_root(dest_root)?;
+    if !mirror {
+        tree::require_empty(dest_root)?;
+    }
     let paths = manifest_paths(&bundle.files)?;
     let mut pending = Vec::new();
-    for f in &bundle.files {
+    let mut raw_buf = Vec::new();
+    let mut read_buf = [0u8; 65_536];
+    let mut hex_buf = [0u8; 64];
+    for (idx, f) in bundle.files.iter().enumerate() {
         let path = tree::target(dest_root, &f.rel_path)?;
         ensure!(
             f.size_bytes <= MAX_SINGLE_FILE_BYTES,
@@ -164,7 +220,17 @@ pub fn unpack_workspace_snapshot(
         );
         let matches = match std::fs::metadata(&path) {
             Ok(meta) if meta.len() == f.size_bytes => {
-                hex::encode(Sha256::digest(std::fs::read(&path)?)) == f.sha256
+                let mut file = std::fs::File::open(&path)?;
+                let mut hasher = Sha256::new();
+                loop {
+                    let n = file.read(&mut read_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&read_buf[..n]);
+                }
+                hex::encode_to_slice(hasher.finalize(), &mut hex_buf).expect("sha256 hex");
+                hex_buf.as_slice() == f.sha256.as_bytes()
             }
             Ok(_) => false,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -182,23 +248,37 @@ pub fn unpack_workspace_snapshot(
                 "encoded size mismatch: {}",
                 f.rel_path
             );
-            let raw = B64
-                .decode(&f.content_b64)
+            raw_buf.clear();
+            B64.decode_vec(&f.content_b64, &mut raw_buf)
                 .with_context(|| format!("invalid base64 for {}", f.rel_path))?;
+            hex::encode_to_slice(Sha256::digest(&raw_buf), &mut hex_buf).expect("sha256 hex");
             ensure!(
-                raw.len() as u64 == f.size_bytes && hex::encode(Sha256::digest(&raw)) == f.sha256,
+                raw_buf.len() as u64 == f.size_bytes && hex_buf.as_slice() == f.sha256.as_bytes(),
                 "snapshot size or SHA-256 mismatch: {}",
                 f.rel_path
             );
             if !matches {
-                pending.push((path, raw));
+                pending.push((path, idx));
             }
         }
     }
     std::fs::create_dir_all(dest_root)?;
     let count = pending.len();
-    for (path, raw) in pending {
-        tree::write_file(&path, &raw)?;
+    if !mirror {
+        tree::require_empty(dest_root)?;
+        for (path, idx) in pending {
+            raw_buf.clear();
+            B64.decode_vec(&bundle.files[idx].content_b64, &mut raw_buf)
+                .expect("validated base64");
+            tree::create_file(&path, &raw_buf)?;
+        }
+        return Ok(count);
+    }
+    for (path, idx) in pending {
+        raw_buf.clear();
+        B64.decode_vec(&bundle.files[idx].content_b64, &mut raw_buf)
+            .expect("validated base64");
+        tree::write_file(&path, &raw_buf)?;
     }
     tree::walk(dest_root, "", true, &mut |path, rel| {
         let retained = paths
@@ -212,13 +292,33 @@ pub fn unpack_workspace_snapshot(
     Ok(count)
 }
 
+pub fn encode_bundle(bundle: &WorkspaceSnapshotBundle) -> Result<Vec<u8>> {
+    let est = (bundle.transmitted_payload_bytes() + bundle.files.len() * 144 + 128)
+        .min(MAX_SNAPSHOT_BYTES + 4096);
+    let mut body = Vec::with_capacity(est);
+    serde_json::to_writer(&mut body, bundle)?;
+    ensure!(
+        body.len() <= MAX_SNAPSHOT_BYTES,
+        "snapshot exceeds 32 MiB encoded limit"
+    );
+    Ok(body)
+}
+
 pub async fn upload_snapshot_to_presigned_url(
     presigned_put_url: &str,
     bundle: &WorkspaceSnapshotBundle,
 ) -> Result<()> {
-    let body = serde_json::to_vec(bundle)?;
-    let resp = crate::shared_http_client()
-        .put(presigned_put_url)
+    let body = encode_bundle(bundle)?;
+    upload_encoded_snapshot_to_presigned_url(presigned_put_url, body).await
+}
+
+pub async fn upload_encoded_snapshot_to_presigned_url(
+    presigned_put_url: &str,
+    body: impl Into<reqwest::Body>,
+) -> Result<()> {
+    let target = crate::endpoint::transfer_endpoint(presigned_put_url)?;
+    let resp = crate::shared_http_client()?
+        .put(target)
         .header("Content-Type", "application/json")
         .body(body)
         .send()
@@ -230,190 +330,5 @@ pub async fn upload_snapshot_to_presigned_url(
     Ok(())
 }
 
-pub async fn upload_snapshot_to_google_drive(
-    access_token: &str,
-    object_name: &str,
-    bundle: &WorkspaceSnapshotBundle,
-) -> Result<String> {
-    let boundary = "orch_gdrive_snapshot_boundary_v1";
-    let metadata = serde_json::json!({
-        "name": object_name,
-        "mimeType": "application/json"
-    });
-    let bundle_json = serde_json::to_string(bundle)?;
-    let multipart_body = format!(
-        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n{bundle_json}\r\n--{boundary}--"
-    );
-
-    let resp = crate::shared_http_client()
-        .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart")
-        .bearer_auth(access_token)
-        .header(
-            "Content-Type",
-            format!("multipart/related; boundary={boundary}"),
-        )
-        .body(multipart_body)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("Google Drive upload failed with HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
-    Ok(v.get("id")
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .to_string())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prune_preserves_excluded_and_oversized_local_files() {
-        let root = std::env::temp_dir().join(format!("snap-retention-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let empty = pack_workspace_snapshot(&root, "sample").unwrap();
-        for rel in [
-            "cache.sqlite3",
-            "cache.sqlite3-wal",
-            "a.tmp",
-            "target-fast/bin",
-            "tmp-test/data",
-            ".git",
-        ] {
-            let path = root.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, b"local").unwrap();
-        }
-        let large = root.join("large.dat");
-        std::fs::File::create(&large)
-            .unwrap()
-            .set_len(MAX_SINGLE_FILE_BYTES + 1)
-            .unwrap();
-        std::fs::write(root.join("old.rs"), "stale").unwrap();
-        assert_eq!(
-            pack_workspace_snapshot(&root, "sample")
-                .unwrap()
-                .files
-                .len(),
-            1
-        );
-        assert_eq!(unpack_workspace_snapshot(&empty, &root).unwrap(), 0);
-        assert!(!root.join("old.rs").exists());
-        for rel in [
-            "cache.sqlite3",
-            "cache.sqlite3-wal",
-            "a.tmp",
-            "target-fast/bin",
-            "tmp-test/data",
-            ".git",
-        ] {
-            assert_eq!(std::fs::read(root.join(rel)).unwrap(), b"local");
-        }
-        assert_eq!(
-            std::fs::metadata(large).unwrap().len(),
-            MAX_SINGLE_FILE_BYTES + 1
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn invalid_later_entry_is_rejected_before_writing_or_pruning() {
-        let root = std::env::temp_dir().join(format!("snap-validation-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("old"), "original").unwrap();
-        let mut bundle = pack_workspace_snapshot(&root, "sample").unwrap();
-        bundle.files[0].rel_path = "new".into();
-        let first = bundle.files[0].clone();
-        for kind in ["size", "duplicate", "alias", "delta", "conflict"] {
-            let mut last = first.clone();
-            last.rel_path = "last".into();
-            match kind {
-                "size" => last.size_bytes += 1,
-                "duplicate" => last.rel_path = "NEW".into(),
-                "alias" => last.rel_path = "dir/./file".into(),
-                "delta" => {
-                    last.unchanged = true;
-                    last.content_b64.clear();
-                }
-                _ => last.rel_path = "new/file".into(),
-            }
-            bundle.files = vec![first.clone(), last];
-            bundle.bundle_sha256 = compute_manifest_digest(&bundle.files);
-            assert!(unpack_workspace_snapshot(&bundle, &root).is_err(), "{kind}");
-            assert!(!root.join("new").exists());
-            assert_eq!(std::fs::read(root.join("old")).unwrap(), b"original");
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn snapshot_delta_skips_unchanged_payloads_and_blocks_path_traversal() {
-        let tmp = std::env::temp_dir().join(format!(
-            "orch_snap_delta_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let src = tmp.join("src_proj");
-        let dst = tmp.join("dst_proj");
-        std::fs::create_dir_all(src.join("src")).unwrap();
-        std::fs::create_dir_all(src.join("target").join("debug")).unwrap();
-
-        std::fs::write(src.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-        std::fs::write(
-            src.join("src").join("lib.rs"),
-            "pub fn answer() -> i32 { 42 }\n".repeat(50),
-        )
-        .unwrap();
-        std::fs::write(src.join("target").join("debug").join("demo.exe"), b"binary").unwrap();
-
-        let full_bundle = pack_workspace_snapshot(&src, "demo").unwrap();
-        assert_eq!(full_bundle.files.len(), 2);
-        let full_bytes = full_bundle.transmitted_payload_bytes();
-        assert!(full_bytes > 1000);
-
-        let written_initial = unpack_workspace_snapshot(&full_bundle, &dst).unwrap();
-        assert_eq!(written_initial, 2);
-
-        // Modify ONLY Cargo.toml; keep large src/lib.rs unchanged -> delta snapshot transmits tiny payload!
-        let baseline = full_bundle.digest_index();
-        std::fs::write(
-            src.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
-        )
-        .unwrap();
-        let delta_bundle = pack_workspace_snapshot_delta(&src, "demo", &baseline).unwrap();
-        let delta_bytes = delta_bundle.transmitted_payload_bytes();
-        assert!(
-            delta_bytes < full_bytes / 5,
-            "delta payload ({delta_bytes}B) should be much smaller than full payload ({full_bytes}B)"
-        );
-
-        let written_delta = unpack_workspace_snapshot(&delta_bundle, &dst).unwrap();
-        assert_eq!(
-            written_delta, 1,
-            "only the 1 modified file should be rewritten"
-        );
-
-        // Stale deleted files in dst must be pruned upon subsequent unpack!
-        std::fs::write(dst.join("src").join("stale_orphan.rs"), "// orphan\n").unwrap();
-        assert!(dst.join("src").join("stale_orphan.rs").exists());
-        let written_prune = unpack_workspace_snapshot(&delta_bundle, &dst).unwrap();
-        assert_eq!(written_prune, 0);
-        assert!(
-            !dst.join("src").join("stale_orphan.rs").exists(),
-            "stale deleted file must be pruned from warm destination"
-        );
-
-        // Path traversal must fail closed
-        let mut evil = full_bundle;
-        evil.files[0].rel_path = "../escaped.txt".into();
-        evil.bundle_sha256 = compute_manifest_digest(&evil.files);
-        assert!(unpack_workspace_snapshot(&evil, &dst).is_err());
-
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-}
+mod tests;

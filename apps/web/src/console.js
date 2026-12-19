@@ -1,0 +1,214 @@
+const $ = id => document.getElementById(id);
+const all = selector => Array.from(document.querySelectorAll(selector));
+const text = (id, value) => { const el = $(id); if (el.textContent !== value) el.textContent = value; };
+const show = (id, visible) => { $(id).hidden = !visible; };
+const val = id => $(id).value.trim();
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function html(id, content) {
+  const el = $(id);
+  if (el._markup !== content) {
+    const openKeys = el.querySelectorAll ? new Set(Array.from(el.querySelectorAll('details[data-key][open]'), d => d.dataset.key)) : null;
+    el.innerHTML = content; el._markup = content;
+    if (openKeys?.size) el.querySelectorAll('details[data-key]').forEach(d => { if (openKeys.has(d.dataset.key)) d.open = true; });
+  }
+}
+const clockTime = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour12:false });
+const dateTime = ms => ms ? new Date(ms).toLocaleString('zh-CN', { hour12:false }) : '—';
+const authStore = 'orch_admin_token';
+const state = { token:'', mode:'checking', account:null, auth:0, rev:0, page:'', tab:'nodes', filter:'attention', query:'', offset:0,
+  rows:[], detail:null, opened:null, nodes:[], accounts:[], clone:null, busy:false, synced:false };
+let timer, refreshSeq = 0, activeRefresh = null, activeRefreshSignal = null, actionTrigger, resolveDecision;
+const connected=()=>!!(state.account || state.token);
+function message(id, value = '', tone = '') {
+  text(id,value); $(id).dataset.tone = tone; show(id,!!value);
+}
+function authValue(value) {
+  try {
+    if (value === undefined) return sessionStorage.getItem(authStore);
+    if (value) sessionStorage.setItem(authStore,value); else sessionStorage.removeItem(authStore);
+  } catch { /* Storage can be disabled. Keep the live session in memory. */ }
+}
+// Browsers canonicalize IPv4 and bracket IPv6 in location.hostname.
+const isLoopback=()=>['localhost','[::1]'].includes(location.hostname) || /^127(?:\.\d{1,3}){3}$/.test(location.hostname);
+async function responseText(resp,limit) {
+  if(!resp.body) return '';
+  const reader=resp.body.getReader(), decoder=new TextDecoder('utf-8',{fatal:true});
+  let size=0, raw='';
+  try {
+    if(Number(resp.headers.get('Content-Length'))>limit) throw Error('控制面响应过大。');
+    while(true) {
+      const {done,value}=await reader.read();
+      if(done) return raw+decoder.decode();
+      size+=value.byteLength;
+      if(size>limit) throw Error('控制面响应过大。');
+      raw+=decoder.decode(value,{stream:true});
+    }
+  } catch(error) {
+    // Do not wait for a misbehaving peer to finish an oversized response.
+    void reader.cancel().catch(()=>{ /* preserve the original read failure */ });
+    throw error;
+  } finally { reader.releaseLock(); }
+}
+async function request(path, {method='GET', body, token=state.token, signal, onHeaders} = {}) {
+  if(location.protocol!=='https:' && !(location.protocol==='http:' && isLoopback()))
+    throw Error('远程控制面必须使用 HTTPS，请从可信入口重新打开。');
+  const deadline=AbortSignal.timeout(15000);
+  const callerSignal=signal || (method==='GET' ? activeRefreshSignal : null);
+  const resp = await fetch(path, {method, cache:'no-store', mode:'same-origin', redirect:'error',
+    signal:callerSignal?AbortSignal.any([callerSignal,deadline]):deadline,
+    headers:{ ...(state.account ? {'X-Orch-Session':state.account.guard} : token && state.mode==='local-admin' ? {Authorization:`Bearer ${token}`} : {}),
+      ...(body !== undefined ? {'Content-Type':'application/json'} : {}) },
+    ...(body !== undefined ? {body:JSON.stringify(body)} : {}) });
+  if (!resp.ok) {
+    let reason='';
+    try {
+      const info=JSON.parse(await responseText(resp,16*1024));
+      if(typeof info?.error==='string') reason=info.error.slice(0,350);
+    } catch { /* Preserve the HTTP status, not a proxy page or parser excerpt. */ }
+    const error = Error(`HTTP ${resp.status}${reason ? ` · ${reason}` : ''}`);
+    error.status = resp.status; throw error;
+  }
+  onHeaders?.(resp.headers);
+  const raw=await responseText(resp,32*1024*1024);
+  try { return JSON.parse(raw); }
+  catch { throw Error('控制面未返回有效的 JSON 回执。'); }
+}
+function clearSecrets() {
+  state.visibleClient=null;
+  for (const kind of ['pair','mcp']) { text(`${kind}-secret`,''); text(`${kind}-expiry`,''); show(`${kind}-output`,false); }
+}
+function resetSession() {
+  trackSubmission(null);
+  state.refreshAbort?.abort(); state.refreshAbort=null;
+  state.auth++; state.rev++; refreshSeq++; state.token=''; state.account=null; state.busy=false; state.synced=false;
+  state.initialInbox=null;
+  state.rows=[]; state.nodes=[]; state.accounts=[]; state.clients=null; state.filter='attention'; state.query=''; state.offset=0;
+  state.page=''; $('task-search').value=''; $('token').value=''; authValue(''); clearSecrets();
+  clearDetail(); resetComposer(); $('account-form').reset(); $('mcp-form').reset();
+  for (const id of ['nodes-list','looms-list','accounts-list','mcp-clients','tasks-list','detail-facts','detail-meta','detail-relations']) html(id,'');
+  for (const id of ['count-input','count-approval','count-failed','count-active']) text(id,'—');
+  $('task-pinned-node').replaceChildren(new Option('自动选择',''));
+  delete $('task-pinned-node')._markup;
+  if ($('decision').open) $('decision').close();
+  message('sync-error'); message('notice'); text('sync-time','');
+  renderRoute();
+}
+async function connect(token, automatic = false) {
+  if(state.mode!=='local-admin') return;
+  const auth = ++state.auth;
+  try {
+    message('sync-error'); text('connection-state','正在验证…');
+    // Login is proven by a protected read, not by the public health endpoint.
+    const first=await request('/v1/task-inbox?view=attention',{token});
+    if (auth !== state.auth) return;
+    state.initialInbox=first; state.token=token; authValue(token); $('token').value=''; state.page='';
+    trackSubmission(automatic?storedSubmission('local-admin'):null);
+    renderRoute();
+  } catch (e) {
+    if (auth !== state.auth) return;
+    resetSession();
+    message('sync-error', e.status === 401 ? '认证失败：请输入当前 Hub 的 Admin Token。' :
+      `未能连接控制面：${e.message}。请检查服务后重试。`);
+    if (!automatic) $('token').focus();
+  }
+}
+function failed(e, id='sync-error') {
+  if (e.status === 401 || e.status === 403) {
+    resetSession(); message('sync-error','会话已失效，请重新连接控制面。');
+  } else message(id,`读取失败，显示的内容可能已过期：${e.message}`);
+}
+function routeInfo() {
+  const [root, param] = location.hash.slice(1).split('/');
+  return { root:['compose','resources','settings','task'].includes(root) ? root : 'inbox',
+    param: (()=>{ try { return decodeURIComponent(param || ''); } catch { return ''; } })() };
+}
+function renderRoute(focus = false) {
+  const {root,param} = routeInfo();
+  const page = root === 'settings' ? root : !connected() ? 'login' : root === 'task' ? 'inbox' : root;
+  if(page!=='inbox') state.initialInbox=null;
+  const tab = ['nodes','accounts','mcp'].includes(param) ? param : 'nodes';
+  state.refreshAbort?.abort(); state.refreshAbort=null;
+  state.rev++; state.synced=false;
+  if (state.page !== page || state.tab !== tab) { clearSecrets(); state.clients=null; $('acc-secret').value=''; }
+  if ($('decision').open) $('decision').close();
+  message('sync-error'); state.page=page; state.tab=tab;
+  const id = page === 'inbox' && root === 'task' ? param : null;
+  if (id !== state.opened || page !== 'inbox') clearDetail();
+  state.opened=id;
+  all('[data-page]').forEach(el => { el.hidden = el.dataset.page !== page; });
+  all('[data-nav]').forEach(el => el.setAttribute('aria-current',el.dataset.nav === (page==='login'?'inbox':page) ? 'page':'false'));
+  all('[data-resource-tab]').forEach(el => el.setAttribute('aria-current',el.dataset.resourceTab === tab?'page':'false'));
+  all('[data-resource]').filter(el=>el.tagName==='SECTION').forEach(el=>{ el.hidden=el.dataset.resource!==tab; });
+  $('workbench').classList.toggle('opened',!!id);
+  $('page-inbox').classList.toggle('drilldown',!!id);
+  document.querySelector('[data-action="refresh"]').hidden=!connected() || page==='settings';
+  const current=state.account?.label || (state.token?'单机管理员':'未登录');
+  text('connection-state',current); $('session-dot').classList.toggle('success',connected());
+  text('session-label',state.account?`NAccount · ${current}`:current);
+  document.querySelector('[data-action="disconnect"]').hidden=!connected();
+  show('login-form',state.mode==='local-admin'); show('naccount-form',state.mode==='naccount');
+  show('auth-wait',!['local-admin','naccount'].includes(state.mode));
+  const base=location.origin+(state.account?`/w/${state.account.workspace}`:'');
+  text('pair-command',`orch-node --hub ${base} --pair-code <配对码> --projects-root <项目目录>`);
+  text('mcp-url',`${base}/mcp`);
+  text('sync-time',''); show('pager',false);
+  if (focus) {
+    const heading=id && matchMedia('(max-width:54rem)').matches ? document.querySelector('.back-list') : document.querySelector(`#page-${page} h1`);
+    heading?.focus({preventScroll:true});
+  }
+  if (connected()) void refreshAll();
+}
+async function refreshAll({ poll = false } = {}) {
+  const active = document.activeElement;
+  const drafting = active?.id === 'reply-input' && val('reply-input').length > 0;
+  const interacting = !!active?.closest?.('#nodes-list button, #looms-list button');
+  if (!connected() || (poll && (state.busy || drafting || interacting || activeRefresh === state.rev || $('decision').open || document.hidden))) return;
+  const rev=state.rev, seq=++refreshSeq, page=state.page;
+  const current=()=>state.rev===rev && seq===refreshSeq;
+  if (!poll) state.refreshAbort?.abort();
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  state.refreshAbort = ctrl;
+  activeRefresh=rev;
+  const prevSignal = activeRefreshSignal;
+  activeRefreshSignal = ctrl?.signal || null;
+  try {
+    if (page==='inbox') await refreshInbox(current);
+    else if (page==='resources' || page==='compose') await refreshResources(current);
+    if (current()) { state.synced=true; message('sync-error'); text('sync-time',`已更新 ${clockTime(Date.now())}`); }
+  } catch (e) { if (current() && e?.name !== 'AbortError') { state.synced=false; failed(e); } }
+  finally {
+    activeRefreshSignal = prevSignal;
+    if (state.refreshAbort === ctrl) state.refreshAbort = null;
+    if (seq===refreshSeq) activeRefresh=null;
+  }
+}
+function toggleAutoRefresh() {
+  clearInterval(timer);
+  if ($('auto-refresh').checked) timer=setInterval(()=>void refreshAll({poll:true}),5000);
+}
+function confirmAction(title,prompt,reason=false) {
+  actionTrigger=document.activeElement;
+  text('decision-title',title); text('decision-prompt',prompt); text('decision-apply',title);
+  show('reason-wrap',reason); $('decision-reason').value='';
+  $('decision').returnValue=''; $('decision').showModal();
+  return new Promise(resolve=>{ resolveDecision=resolve; });
+}
+async function guarded(trigger, fn) {
+  if (state.busy || !connected()) return;
+  const auth=state.auth;
+  state.busy=true; state.rev++; trigger?.setAttribute('aria-busy','true'); message('notice');
+  try { await fn(); }
+  catch(e) {
+    if (state.auth===auth) {
+      if ([401,403].includes(e.status)) failed(e);
+      else {
+        const unknown=!e.local && (!e.status || e.status>=500 || [408,422].includes(e.status));
+        message('notice',`${e.message}${unknown ? '。未确认是否写入，请先刷新核对，不要重复提交。' : ''}`,'error');
+      }
+    }
+  } finally {
+    trigger?.removeAttribute('aria-busy');
+    if (state.auth===auth) { state.busy=false; void refreshAll(); }
+  }
+}
+function validation(reason) { const e=Error(reason); e.local=true; throw e; }

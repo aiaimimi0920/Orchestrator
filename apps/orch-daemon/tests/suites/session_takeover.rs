@@ -11,6 +11,7 @@ async fn connect(addr: SocketAddr, profile: &NodeProfile, token: &str) -> Socket
     send(
         &mut ws,
         NodeToHubFrame::Authenticate {
+            attempt_version: TASK_ATTEMPT_VERSION,
             node_id: profile.node_id.clone(),
             node_token: token.into(),
             profile: Box::new(profile.clone()),
@@ -65,36 +66,59 @@ async fn only_current_socket_can_mutate_or_disconnect_a_node() {
         .unwrap();
     let mut a = connect(addr, &profile, &pair.node_token).await;
     assert!(matches!(recv(&mut a).await, HubToNodeFrame::Welcome { .. }));
+    // Even a legitimately paired older executable must not take ownership
+    // or force the current connection to retry a task.
+    for version in [None, Some(0), Some(2)] {
+        let mut old = connect_async(format!("ws://{addr}/v1/nodes/ws"))
+            .await
+            .unwrap()
+            .0;
+        let mut frame = json!({"type":"authenticate","node_id":profile.node_id,"node_token":pair.node_token,"profile":profile});
+        if let Some(value) = version {
+            frame["attempt_version"] = json!(value);
+        }
+        old.send(Message::Text(frame.to_string())).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), old.next()).await.unwrap(),
+            Some(Ok(Message::Close(Some(c)))) if u16::from(c.code)==NODE_FRAME_REJECTED && c.reason==NODE_UPGRADE_REASON
+        ));
+    }
     let mut invalid = connect(addr, &profile, "wrong-token").await;
-    assert!(!matches!(
+    assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), invalid.next())
             .await
             .unwrap(),
-        Some(Ok(Message::Text(_)))
+        Some(Ok(Message::Close(Some(c)))) if u16::from(c.code) == NODE_FRAME_REJECTED
     ));
     let task: TaskRecord = http.post(format!("{hub}/v1/tasks")).bearer_auth(admin)
         .json(&json!({"title":"recovery","max_retries":1,"payload":{"kind":"build_test","command":"echo","args":[],"env":{}}}))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(
-        matches!(recv(&mut a).await, HubToNodeFrame::DispatchTask {task: t} if t.task_id == task.task_id)
+        matches!(recv(&mut a).await, HubToNodeFrame::DispatchTask {task: t, ..} if t.task_id == task.task_id)
     );
-    let update = |state| NodeToHubFrame::TaskStateUpdate {
+    let update = |state, retry: Option<u32>| NodeToHubFrame::TaskStateUpdate {
         task_id: task.task_id.clone(),
+        attempt: retry.map(|retry_count| TaskAttempt {
+            turn_count: 0,
+            retry_count,
+        }),
         state,
         exit_code: None,
         summary: None,
+        session_id: None,
         ts_ms: 100,
     };
-    send(&mut a, update(TaskState::Running)).await;
+    send(&mut a, update(TaskState::Succeeded, None)).await;
+    send(&mut a, update(TaskState::Running, Some(0))).await;
     let mut b = connect(addr, &profile, &pair.node_token).await;
     assert!(matches!(recv(&mut b).await, HubToNodeFrame::Welcome { .. }));
     assert!(
-        matches!(recv(&mut b).await, HubToNodeFrame::DispatchTask {task: t} if t.task_id == task.task_id && t.retry_count == 1)
+        matches!(recv(&mut b).await, HubToNodeFrame::DispatchTask {task: t, ..} if t.task_id == task.task_id && t.retry_count == 1)
     );
     // Even if the transport still accepts a queued old frame, it is fenced.
     let _ = a
         .send(Message::Text(
-            serde_json::to_string(&update(TaskState::Succeeded)).unwrap(),
+            serde_json::to_string(&update(TaskState::Succeeded, Some(0))).unwrap(),
         ))
         .await;
     let old_close = tokio::time::timeout(Duration::from_secs(3), a.next())
@@ -105,7 +129,9 @@ async fn only_current_socket_can_mutate_or_disconnect_a_node() {
         "old connection did not receive the revoke reason: {old_close:?}"
     );
     drop(a);
-    send(&mut b, update(TaskState::Running)).await;
+    send(&mut b, update(TaskState::Succeeded, None)).await;
+    send(&mut b, update(TaskState::Succeeded, Some(0))).await;
+    send(&mut b, update(TaskState::Running, Some(1))).await;
     let task_url = format!("{hub}/v1/tasks/{}", task.task_id);
     let wait = |expected| {
         let url = task_url.clone();

@@ -11,9 +11,11 @@ impl NodeSignalSink for Signals {
     fn is_node_connected(&self, id: &str) -> bool {
         id != "source" || self.source_online.get()
     }
-    fn send_to_node(&self, _: &str, frame: &HubToNodeFrame) -> bool {
-        self.sent.borrow_mut().push(frame.clone());
-        !(matches!(frame, HubToNodeFrame::StageWorkspaceSnapshot { .. }) && self.reject_stage.get())
+    fn send_to_node(&self, _: &str, frame: HubToNodeFrame) -> bool {
+        let rejected = matches!(frame, HubToNodeFrame::StageWorkspaceSnapshot { .. })
+            && self.reject_stage.get();
+        self.sent.borrow_mut().push(frame);
+        !rejected
     }
 }
 type Engine = OrchestratorEngine<IndexedMemStore, Signals, DeterministicClock>;
@@ -43,6 +45,94 @@ fn account(engine: &Engine, id: &str, scopes: &[&str], priority: u32) {
         scopes: scopes.iter().map(|s| s.to_string()).collect(), priority, quota_limit:0, quota_window_secs:None
     }).unwrap();
 }
+#[test]
+fn r2_object_lease_requires_exact_scope_and_pins_the_read_generation() {
+    let engine = engine();
+    account(&engine, "store", &["*"], 1);
+    let request = |scopes: &[&str]| AcquireLeaseRequest {
+        provider: AccountProvider::Cloudflare,
+        scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        object_key: Some("snapshots/app/latest.bundle.json".into()),
+        ttl_secs: 600,
+        task_id: None,
+        preferred_account_label: None,
+    };
+    for scopes in [
+        &[][..],
+        &[""],
+        &["*"],
+        &["output:read"],
+        &["snapshot:read", "snapshot:write"],
+        &["snapshot:read", "other"],
+        &["overwrite"],
+    ] {
+        assert!(engine.acquire_lease_sync(request(scopes)).is_err());
+    }
+    assert_eq!(
+        engine
+            .storage
+            .get_account("store")
+            .unwrap()
+            .unwrap()
+            .quota_used,
+        0
+    );
+    let (read, binding) = engine
+        .acquire_lease_for_account(request(&["snapshot:read"]), None)
+        .unwrap();
+    assert_eq!(
+        read.credential_kind,
+        IssuedCredentialKind::PresignedDownloadUrl
+    );
+    let (write, _) = engine
+        .acquire_lease_for_account(request(&["snapshot:write"]), Some(&binding))
+        .unwrap();
+    assert_eq!(
+        write.credential_kind,
+        IssuedCredentialKind::PresignedUploadUrl
+    );
+    account(&engine, "store", &["*"], 1);
+    assert!(engine
+        .acquire_lease_for_account(request(&["snapshot:write"]), Some(&binding))
+        .is_err());
+    assert_eq!(
+        engine
+            .storage
+            .get_account("store")
+            .unwrap()
+            .unwrap()
+            .quota_used,
+        0
+    );
+}
+
+#[test]
+fn snapshot_urls_sign_the_logical_key_but_transport_encoded_components() {
+    let engine = engine();
+    let mut t = task();
+    t.req.project_id = Some("项目 A+1".into());
+    assert!(engine.prepare_delivery(&mut t, 2000).is_err());
+    assert!(t.granted_leases.is_empty());
+    let logical = latest_snapshot_key(t.req.project_id.as_deref().unwrap()).unwrap();
+    if let Some(SyncPlan::WanSnapshot { object_key, .. }) = &mut t.sync_plan {
+        *object_key = logical.clone();
+    }
+    engine.prepare_delivery(&mut t, 2000).unwrap();
+    let grant = &t.granted_leases[0];
+    let path = "snapshots/%E9%A1%B9%E7%9B%AE%20A%2B1/latest.bundle.json";
+    assert!(grant
+        .credential_value
+        .starts_with(&format!("/v1/snapshots/{path}?")));
+    let sig = grant.credential_value.split_once("&sig=").unwrap().1;
+    assert!(engine.verify_hub_snapshot_ticket("GET", &logical, grant.expires_at_ms, sig));
+    assert!(!engine.verify_hub_snapshot_ticket("GET", path, grant.expires_at_ms, sig));
+    account(&engine, "read-only", &["snapshot:read"], 1);
+    engine.prepare_delivery(&mut t, 3000).unwrap();
+    assert!(t.granted_leases[0].credential_value.starts_with(&format!(
+        "https://read-only.r2.cloudflarestorage.com/test/{path}?"
+    )));
+}
+
 #[test]
 fn delivery_refreshes_snapshot_but_preserves_live_business_grant_and_offline_latest() {
     let engine = engine();
@@ -131,6 +221,28 @@ fn negative_stage_send_never_dispatches_or_reserves_a_slot() {
         .borrow()
         .iter()
         .any(|f| matches!(f, HubToNodeFrame::DispatchTask { .. })));
+}
+
+#[test]
+fn account_staged_external_urls_preserve_node_suffix_and_scope_the_offline_mirror() {
+    let engine = engine().with_snapshot_workspace(Some("owner-a".into()));
+    engine.signals.source_online.set(true);
+    account(&engine, "shared", &["snapshot:read", "snapshot:write"], 1);
+    let mut t = task();
+    engine.prepare_delivery(&mut t, 2000).unwrap();
+    let physical = format!("orch-staging/accounts-v1/owner-a/{}", key(&t));
+    assert!(t.granted_leases[0].credential_value.contains(&physical));
+    assert!(matches!(engine.signals.sent.borrow().last(),
+        Some(HubToNodeFrame::StageWorkspaceSnapshot { upload_url, latest_upload_url: Some(latest), .. })
+        if upload_url.contains(&physical) && latest.contains("accounts-v1/owner-a/snapshots/app/latest.bundle.json")));
+    for invalid in [
+        "/outside",
+        "../another",
+        "prefix/%2e%2e/shared",
+        "x?override",
+    ] {
+        assert!(crate::workspace_object_key("owner-a", invalid).is_err());
+    }
 }
 
 #[test]

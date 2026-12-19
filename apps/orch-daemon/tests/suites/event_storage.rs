@@ -1,3 +1,4 @@
+use orch_mcp::McpBackend;
 use orch_protocol::*;
 
 #[tokio::test]
@@ -58,4 +59,23 @@ async fn sqlite_batch_event_ingest_concurrent_wal_readers_and_sse_throughput() {
     let first_live = sse_rx.try_recv().expect("SSE broadcast event");
     assert_eq!(first_live.seq, 1);
     assert_eq!(first_live.task_id, "task_perf_1");
+    let size = EventLimit::parse(64).unwrap();
+    let mut cursor = 0;
+    for page_index in 0..11 {
+        let page = engine.task_event_page("task_perf_1", cursor, size).unwrap();
+        assert_eq!(page.events[0].seq, cursor + 1);
+        assert_eq!(page.more, page_index < 10);
+        assert_eq!(page.next, ((page_index + 1) * 64).min(700));
+        cursor = page.next;
+    }
+    let tail = engine
+        .task_event_page("task_perf_1", 5, size.latest())
+        .unwrap();
+    assert!(tail.earlier && !tail.more);
+    assert_eq!((tail.events[0].seq, tail.next), (637, 700));
+    let end = engine
+        .task_event_page("task_perf_1", u64::MAX, size)
+        .unwrap();
+    assert_eq!(end.next, u64::MAX);
+    assert!(end.events.is_empty() && !end.more);
 }

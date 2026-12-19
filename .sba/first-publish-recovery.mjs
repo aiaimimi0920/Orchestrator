@@ -31,7 +31,11 @@ export async function sameEmptyBucket(request, cfToken, transport, proof = revie
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/r2/buckets/${snapshotsBucket}`;
   const get = async suffix => {
     const res = await transport(url + suffix, { headers: { Authorization: `Bearer ${cfToken}` } });
-    return res.status === 200 ? res.json() : null;
+    if (res.status !== 200) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    return res.json().catch(() => null);
   };
   const info = await get('');
   const b = info?.result;

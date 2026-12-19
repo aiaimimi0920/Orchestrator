@@ -46,6 +46,7 @@ fn forty_step_chain_advances_with_2000_background_tasks_and_reaps_stale_nodes() 
                 workflow_id: None,
                 req: SubmitTaskRequest {
                     title: "Historical".into(),
+                    target_kind: Default::default(),
                     project_id: None,
                     pinned_node_id: None,
                     affinity: AffinityMode::AnyCapable,
@@ -58,8 +59,10 @@ fn forty_step_chain_advances_with_2000_background_tasks_and_reaps_stale_nodes() 
                     },
                     resource_leases: vec![],
                     depends_on: vec![],
+                    parent_task_id: None,
                     requires_approval: false,
                     max_retries: 0,
+                    retry_on_disconnect: true,
                     timeout_secs: None,
                 },
                 state: TaskState::Succeeded,
@@ -68,6 +71,7 @@ fn forty_step_chain_advances_with_2000_background_tasks_and_reaps_stale_nodes() 
                 score_breakdown: None,
                 granted_leases: vec![],
                 retry_count: 0,
+                session: None,
                 created_at_ms: 1,
                 updated_at_ms: 1,
                 exit_code: Some(0),
@@ -87,6 +91,7 @@ fn forty_step_chain_advances_with_2000_background_tasks_and_reaps_stale_nodes() 
             },
             task: SubmitTaskRequest {
                 title: format!("Step {idx}"),
+                target_kind: Default::default(),
                 project_id: None,
                 pinned_node_id: None,
                 affinity: AffinityMode::AnyCapable,
@@ -99,8 +104,10 @@ fn forty_step_chain_advances_with_2000_background_tasks_and_reaps_stale_nodes() 
                 },
                 resource_leases: vec![],
                 depends_on: vec![],
+                parent_task_id: None,
                 requires_approval: false,
                 max_retries: 0,
+                retry_on_disconnect: true,
                 timeout_secs: None,
             },
         });
@@ -124,6 +131,7 @@ fn forty_step_chain_advances_with_2000_background_tasks_and_reaps_stale_nodes() 
                 tid,
                 TaskState::Succeeded,
                 Some(0),
+                None,
                 None,
                 2000 + idx as u64,
             )

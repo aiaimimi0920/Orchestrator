@@ -7,14 +7,21 @@
 //! - Optional local LAN peer probe listener so co-located machines can verify direct LAN reachability.
 
 use anyhow::{Context, Result};
-use futures_util::{SinkExt, StreamExt};
-use orch_drivers::{
-    detect_installed_agents, detect_toolchain_tags, execute_task_payload,
-    load_generic_app_manifests, prepare_workspace_sync, ExecutionOutcomeKind, GenericAppManifest,
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
+#[cfg(windows)]
+pub use orch_drivers::herdr::ResidentPool;
+use orch_drivers::GenericAppManifest;
+mod discovery;
+pub use discovery::{
+    auto_discover_node_profile, check_application_health, optional_env, read_git_head_branch,
+    try_discover_node_profile,
 };
+#[cfg(not(windows))]
+pub enum ResidentPool {}
 use orch_protocol::*;
-use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,37 +59,13 @@ pub fn compute_reconnect_delay_ms(attempt: u32, node_id: &str) -> u64 {
     base_ms + hash_byte
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PersistedNodeCredentials {
-    pub hub_url: String,
-    pub node_id: String,
-    pub node_token: String,
-}
+mod credentials;
+pub use credentials::{
+    load_persisted_credentials, read_persisted_credentials, resolve_node_token,
+    save_persisted_credentials, PersistedNodeCredentials,
+};
 
-pub fn save_persisted_credentials(path: &Path, creds: &PersistedNodeCredentials) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let json = serde_json::to_string_pretty(creds)?;
-    std::fs::write(&tmp, json)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-pub fn load_persisted_credentials(path: &Path) -> Option<PersistedNodeCredentials> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeAgentConfig {
     pub hub_http_url: String,
     pub node_id: String,
@@ -92,28 +75,12 @@ pub struct NodeAgentConfig {
     pub generic_apps: Vec<GenericAppManifest>,
 }
 
-#[derive(Deserialize)]
-struct ProjectOriginFile {
-    origin: Option<String>,
-    device: Option<String>,
-}
-
-fn probe_local_tcp(default_addr: &str, env_url_var: &str) -> bool {
-    if std::env::var("ORCH_ASSUME_APPS_HEALTHY").as_deref() == Ok("1") {
-        return true;
+impl std::fmt::Debug for NodeAgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeAgentConfig")
+            .field("node_id", &self.node_id)
+            .finish_non_exhaustive()
     }
-    let host_port = std::env::var(env_url_var)
-        .ok()
-        .and_then(|u| {
-            u.strip_prefix("http://")
-                .or_else(|| u.strip_prefix("https://"))
-                .map(|rest| rest.split('/').next().unwrap_or(default_addr).to_string())
-        })
-        .unwrap_or_else(|| default_addr.to_string());
-    let Ok(sock_addr) = host_port.parse::<std::net::SocketAddr>() else {
-        return false;
-    };
-    std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(80)).is_ok()
 }
 
 /// Discovers primary outbound private LAN IPv4 via pure kernel routing lookup (zero packets transmitted).
@@ -146,260 +113,81 @@ pub fn discover_lan_ipv4() -> (String, Vec<String>) {
     (String::new(), vec!["127.0.0.1".to_string()])
 }
 
-/// Zero-subprocess Git `.git/HEAD` branch reader (~10µs, never spawns `git.exe`).
-pub fn read_git_head_branch(workspace_dir: &Path) -> Option<String> {
-    let head_path = workspace_dir.join(".git").join("HEAD");
-    let raw = std::fs::read_to_string(head_path).ok()?;
-    let trimmed = raw.trim();
-    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-        Some(branch.to_string())
-    } else if trimmed.len() >= 7 {
-        Some(trimmed[..7].to_string())
-    } else {
-        None
-    }
-}
+mod telemetry;
+use telemetry::sample_live_node_metrics;
 
-/// Zero-subprocess host telemetry sampler (`/proc/meminfo` & `/proc/loadavg` on Linux; safe defaults elsewhere).
-fn sample_live_node_metrics(base: &NodeMetrics, active_tasks: u32) -> NodeMetrics {
-    let mut m = base.clone();
-    m.active_tasks = active_tasks;
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-            for line in meminfo.lines() {
-                if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    if let Some(kib_str) = rest.split_whitespace().next() {
-                        if let Ok(kib) = kib_str.parse::<u64>() {
-                            m.free_mem_mib = kib / 1024;
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-        if let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") {
-            if let Some(load1_str) = loadavg.split_whitespace().next() {
-                if let Ok(load1) = load1_str.parse::<f32>() {
-                    let cores = std::thread::available_parallelism()
-                        .map(|n| n.get() as f32)
-                        .unwrap_or(4.0)
-                        .max(1.0);
-                    m.cpu_usage_pct = ((load1 / cores) * 100.0).clamp(0.0, 100.0);
-                }
-            }
-        }
-    }
-    m
-}
+mod handshake;
+pub use handshake::{pair_node_with_hub, AuthenticationRejected, SessionReplaced};
+#[allow(deprecated)]
+pub use orch_drivers::prune_aged_session_workspaces;
 
-pub fn auto_discover_node_profile(
-    explicit_node_id: Option<String>,
-    projects_root: Option<&Path>,
-    apps_manifest_dir: Option<&Path>,
-) -> (NodeProfile, Vec<GenericAppManifest>) {
-    let mut origin_uuid = None;
-    let mut origin_device = None;
-
-    if let Some(root) = projects_root {
-        let origin_file = root.join(".project-origin.json");
-        if let Ok(raw) = std::fs::read_to_string(origin_file) {
-            if let Ok(parsed) = serde_json::from_str::<ProjectOriginFile>(&raw) {
-                origin_uuid = parsed.origin;
-                origin_device = parsed.device;
-            }
-        }
-    }
-
-    let node_id = explicit_node_id
-        .or_else(|| origin_device.clone())
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "worker-node-1".to_string());
-
-    let os = if cfg!(target_os = "windows") {
-        OsFamily::Windows
-    } else if cfg!(target_os = "linux") {
-        OsFamily::Linux
-    } else if cfg!(target_os = "macos") {
-        OsFamily::Macos
-    } else {
-        OsFamily::Other
-    };
-
-    let mut workspaces = Vec::new();
-    if let Some(root) = projects_root {
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for e in entries.flatten() {
-                let path = e.path();
-                let Ok(ft) = e.file_type() else { continue };
-                if !ft.is_dir() || ft.is_symlink() {
-                    continue;
-                }
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || name.starts_with('_') || name == "Release" {
-                    continue;
-                }
-                workspaces.push(WorkspaceDescriptor {
-                    project_id: name,
-                    root_path: path.to_string_lossy().to_string(),
-                    is_primary_worktree: true,
-                    git_branch: read_git_head_branch(&path),
-                    // A local path on this machine is not a Git source on a peer.
-                    lan_git_url: None,
-                });
-            }
-        }
-    }
-
-    let generic_apps = apps_manifest_dir
-        .map(load_generic_app_manifests)
-        .unwrap_or_default();
-
-    let mut apps = vec![
-        LocalAppDescriptor {
-            app_id: "loom".into(),
-            display_name: "Loom Control Hub".into(),
-            protocol: AppTriggerProtocol::LoomHttp,
-            healthy: probe_local_tcp("127.0.0.1:8765", "LOOM_DAEMON_URL"),
-        },
-        LocalAppDescriptor {
-            app_id: "beaver".into(),
-            display_name: "Beaver Game Studio".into(),
-            protocol: AppTriggerProtocol::BeaverHttp,
-            healthy: probe_local_tcp("127.0.0.1:4780", "BEAVER_API_URL"),
-        },
-    ];
-    for ga in &generic_apps {
-        apps.push(LocalAppDescriptor {
-            app_id: ga.app_id.clone(),
-            display_name: ga.display_name.clone(),
-            protocol: match ga.trigger {
-                orch_drivers::GenericTriggerSpec::HttpWebhook { .. } => {
-                    AppTriggerProtocol::HttpWebhook
-                }
-                orch_drivers::GenericTriggerSpec::LocalIpc { .. } => AppTriggerProtocol::LocalIpc,
-                orch_drivers::GenericTriggerSpec::ManagedCli { .. } => {
-                    AppTriggerProtocol::ManagedCli
-                }
-            },
-            healthy: true,
-        });
-    }
-
-    let max_concurrency = std::thread::available_parallelism()
-        .map(|n| (n.get() as u32).clamp(2, 16))
-        .unwrap_or(4);
-
-    let (lan_segment_id, local_ips) = discover_lan_ipv4();
-
-    let profile = NodeProfile {
-        node_id: node_id.clone(),
-        display_name: node_id,
-        os,
-        tags: detect_toolchain_tags(),
-        agents: detect_installed_agents(),
-        apps,
-        workspaces,
-        lan: LanFingerprint {
-            lan_segment_id,
-            local_ips,
-            peer_probe_port: None,
-            project_origin_id: origin_uuid,
-        },
-        metrics: NodeMetrics {
-            max_concurrency,
-            ..NodeMetrics::default()
-        },
-        online: true,
-        last_heartbeat_ms: now_ms(),
-    };
-
-    (profile, generic_apps)
-}
-
-pub async fn pair_node_with_hub(
-    hub_http_url: &str,
-    pairing_code: &str,
-    profile: NodeProfile,
-) -> Result<CompletePairingResponse> {
-    let url = format!("{}/v1/pairing/complete", hub_http_url.trim_end_matches('/'));
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(&url)
-        .json(&CompletePairingRequest {
-            pairing_code: pairing_code.to_string(),
-            profile,
-        })
-        .send()
-        .await
-        .context("failed sending pairing request")?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
-        anyhow::bail!("pairing failed ({status}): {txt}");
-    }
-    Ok(resp.json().await?)
-}
-
-#[derive(Debug)]
-pub struct SessionReplaced;
-impl std::fmt::Display for SessionReplaced {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("another connection took ownership of this node ID")
-    }
-}
-impl std::error::Error for SessionReplaced {}
-
+mod dispatch;
+#[cfg(test)]
+mod identity_tests;
+mod outbound;
+#[cfg(windows)]
+mod resident_control;
+#[cfg(test)]
+mod session_tests;
 mod staging;
+#[cfg(test)]
+mod traffic_tests;
 
 pub async fn run_node_session_once(cfg: Arc<NodeAgentConfig>) -> Result<()> {
-    let ws_base = if let Some(rest) = cfg.hub_http_url.strip_prefix("https://") {
-        format!("wss://{}", rest.trim_end_matches('/'))
-    } else if let Some(rest) = cfg.hub_http_url.strip_prefix("http://") {
-        format!("ws://{}", rest.trim_end_matches('/'))
-    } else {
-        cfg.hub_http_url.trim_end_matches('/').to_string()
+    let (_owner, shutdown) = watch::channel(false);
+    run_node_session_until(cfg, shutdown).await
+}
+
+/// Shutdown must reach the task owners before the caller drops the session.
+pub async fn run_node_session_until(
+    cfg: Arc<NodeAgentConfig>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    run_node_session_with_residents(cfg, shutdown, None).await
+}
+
+pub async fn run_node_session_with_residents(
+    cfg: Arc<NodeAgentConfig>,
+    mut shutdown: watch::Receiver<bool>,
+    residents: Option<Arc<ResidentPool>>,
+) -> Result<()> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let Some(ws_stream) = handshake::connect(&cfg, &mut shutdown).await? else {
+        return Ok(());
     };
-    let ws_url = format!("{ws_base}/v1/nodes/ws");
+    let (ws_tx, mut ws_rx) = ws_stream.split();
 
-    let (ws_stream, _) = connect_async(&ws_url)
-        .await
-        .with_context(|| format!("failed connecting WebSocket to {ws_url}"))?;
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<NodeToHubFrame>();
+    let (out_tx, out_rx) = outbound::channel();
     let active_tasks = Arc::new(AtomicU32::new(0));
-    let cancel_map: Arc<Mutex<HashMap<String, watch::Sender<bool>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let jobs = Arc::new(dispatch::Jobs::new(
+        cfg.clone(),
+        out_tx.clone(),
+        active_tasks.clone(),
+        residents.clone(),
+    ));
+    let mut running = tokio::task::JoinSet::new();
 
-    out_tx.send(NodeToHubFrame::Authenticate {
-        node_id: cfg.node_id.clone(),
-        node_token: cfg.node_token.clone(),
-        profile: Box::new(cfg.profile.clone()),
-    })?;
-
-    let writer = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if let Ok(txt) = serde_json::to_string(&frame) {
-                if ws_tx.send(Message::Text(txt)).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
+    let mut writer = tokio::spawn(outbound::write(ws_tx, out_rx));
+    let captures = Arc::new(tokio::sync::Semaphore::new(4));
 
     let hb_tx = out_tx.clone();
     let hb_cfg = cfg.clone();
     let hb_active = active_tasks.clone();
+    #[cfg(windows)]
+    let hb_residents = residents.clone();
     let hb_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        #[cfg(windows)]
+        let mut inventory_due = tokio::time::Instant::now();
         loop {
             ticker.tick().await;
             let m = sample_live_node_metrics(
                 &hb_cfg.profile.metrics,
                 hb_active.load(Ordering::Relaxed),
+                &hb_cfg.scratch_dir,
             );
             if hb_tx
                 .send(NodeToHubFrame::Heartbeat {
@@ -408,27 +196,60 @@ pub async fn run_node_session_once(cfg: Arc<NodeAgentConfig>) -> Result<()> {
                     workspaces: hb_cfg.profile.workspaces.clone(),
                     ts_ms: now_ms(),
                 })
+                .await
                 .is_err()
             {
                 break;
+            }
+            #[cfg(windows)]
+            if let Some(pool) = hb_residents
+                .as_ref()
+                .filter(|_| tokio::time::Instant::now() >= inventory_due)
+            {
+                inventory_due = tokio::time::Instant::now() + Duration::from_secs(60);
+                if resident_control::inventory(pool, &hb_tx).await.is_err() {
+                    break;
+                }
             }
         }
     });
 
     let mut close_error: Option<anyhow::Error> = None;
-    let mut staging = tokio::task::JoinSet::new();
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    let mut staging = staging::Publisher::new();
+    let mut writer_joined = false;
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|v| *v) => break,
+            done = running.join_next(), if !running.is_empty() => {
+                if let Some(Err(e)) = done {
+                    close_error = Some(e.into());
+                    break;
+                }
+                continue;
+            }
+            done = &mut writer => {
+                writer_joined = true;
+                close_error = done.map_err(anyhow::Error::from).and_then(|r| r).err();
+                break;
+            }
+            msg = ws_rx.next() => match msg {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) => {
+                    close_error = Some(e.into());
+                    break;
+                }
+                None => break,
+            },
+        };
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(Some(cf)) => {
                 let code_u16: u16 = cf.code.into();
                 if code_u16 == NODE_SESSION_REPLACED {
                     close_error = Some(SessionReplaced.into());
-                } else if code_u16 == 4001 {
-                    close_error = Some(anyhow::anyhow!(
-                        "hub rejected node authentication (code 4001: {})",
-                        cf.reason
-                    ));
+                } else if code_u16 == NODE_FRAME_REJECTED {
+                    close_error = Some(anyhow::anyhow!("hub rejected a node frame (4001)"));
                 }
                 break;
             }
@@ -442,7 +263,10 @@ pub async fn run_node_session_once(cfg: Arc<NodeAgentConfig>) -> Result<()> {
         match frame {
             HubToNodeFrame::Welcome { .. } => {}
             HubToNodeFrame::Ping { ts_ms } => {
-                let _ = out_tx.send(NodeToHubFrame::Pong { ts_ms });
+                if let Err(e) = out_tx.pong(ts_ms) {
+                    close_error = Some(e);
+                    break;
+                }
             }
             HubToNodeFrame::StageWorkspaceSnapshot {
                 project_id,
@@ -450,186 +274,147 @@ pub async fn run_node_session_once(cfg: Arc<NodeAgentConfig>) -> Result<()> {
                 upload_url,
                 latest_upload_url,
             } => {
-                while let Some(done) = staging.try_join_next() {
-                    if let Err(e) = done {
-                        eprintln!("snapshot staging task ended: {e}");
-                    }
-                }
-                staging.spawn(staging::upload(
+                staging.start(
                     cfg.clone(),
                     project_id,
                     object_key,
                     upload_url,
                     latest_upload_url,
-                ));
+                );
             }
-            HubToNodeFrame::CancelTask { task_id } => {
-                let signalled = {
-                    let map = cancel_map.lock().expect("cancel lock");
-                    if let Some(tx) = map.get(&task_id) {
-                        let _ = tx.send(true);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !signalled {
-                    let _ = out_tx.send(NodeToHubFrame::TaskStateUpdate {
-                        task_id,
-                        state: TaskState::Cancelled,
-                        exit_code: None,
-                        summary: Some("Cancelled before active execution".into()),
-                        ts_ms: now_ms(),
-                    });
+            HubToNodeFrame::ReleaseResident { owner: _owner } => {
+                #[cfg(windows)]
+                resident_control::release(&residents, _owner, &out_tx, &mut running);
+            }
+            HubToNodeFrame::ResidentExitRecorded { owner: _owner } => {
+                #[cfg(windows)]
+                if let Some(pool) = &residents {
+                    pool.forget_exit(&_owner);
                 }
             }
-            HubToNodeFrame::DispatchTask { task } => {
-                let task_cfg = cfg.clone();
-                let frame_tx = out_tx.clone();
-                let active_counter = active_tasks.clone();
-                let cancel_registry = cancel_map.clone();
-                // Register before reading another frame: Cancel/Close may already be buffered.
-                let tid = task.task_id.clone();
-                let (cancel_tx, cancel_rx) = watch::channel(false);
-                {
-                    let mut active = cancel_registry.lock().expect("cancel lock");
-                    if active.contains_key(&tid) {
+            HubToNodeFrame::CancelTask {
+                task_id,
+                created_at_ms,
+                attempt,
+                session_id,
+            } => {
+                if !jobs.cancel(&task_id, created_at_ms, attempt, session_id.as_deref()) {
+                    if let Some(_handle) =
+                        session_id.as_deref().filter(|s| valid_resident_handle(s))
+                    {
+                        #[cfg(windows)]
+                        if let (Some(pool), Some(created), Some(attempt)) =
+                            (&residents, created_at_ms, attempt)
+                        {
+                            pool.close(&task_id, created, _handle, attempt);
+                        }
                         continue;
                     }
-                    active.insert(tid.clone(), cancel_tx);
-                }
-                tokio::spawn(async move {
-                    active_counter.fetch_add(1, Ordering::Relaxed);
-
-                    let _ = frame_tx.send(NodeToHubFrame::TaskStateUpdate {
-                        task_id: tid.clone(),
-                        state: TaskState::Running,
-                        exit_code: None,
-                        summary: Some(format!("Started on node '{}'", task_cfg.node_id)),
-                        ts_ms: now_ms(),
-                    });
-
-                    let (log_tx, mut log_rx) =
-                        mpsc::unbounded_channel::<(EventStreamKind, String)>();
-                    let log_forwarder_tx = frame_tx.clone();
-                    let tid_for_logs = tid.clone();
-                    let log_forwarder = tokio::spawn(async move {
-                        const MAX_BATCH_LINES: usize = 64;
-                        const MAX_LINE_BYTES: usize = 16 * 1024;
-                        const FLUSH_WINDOW: Duration = Duration::from_millis(25);
-
-                        while let Some((first_stream, first_line)) = log_rx.recv().await {
-                            let mut entries = Vec::with_capacity(MAX_BATCH_LINES);
-                            entries.push(LogBatchEntry {
-                                stream: first_stream,
-                                message: truncate_utf8(first_line, MAX_LINE_BYTES),
-                                ts_ms: now_ms(),
-                            });
-
-                            let deadline = tokio::time::Instant::now() + FLUSH_WINDOW;
-                            while entries.len() < MAX_BATCH_LINES {
-                                match tokio::time::timeout_at(deadline, log_rx.recv()).await {
-                                    Ok(Some((stream, line))) => {
-                                        entries.push(LogBatchEntry {
-                                            stream,
-                                            message: truncate_utf8(line, MAX_LINE_BYTES),
-                                            ts_ms: now_ms(),
-                                        });
-                                    }
-                                    Ok(None) | Err(_) => break,
-                                }
-                            }
-
-                            let _ = log_forwarder_tx.send(NodeToHubFrame::TaskLogBatch {
-                                task_id: tid_for_logs.clone(),
-                                entries,
-                            });
-                        }
-                    });
-
-                    let exec_res = async {
-                        let cancelled = || orch_drivers::ExecutionOutcome {
-                            kind: ExecutionOutcomeKind::Cancelled,
-                            exit_code: -1,
-                            summary: "Cancelled before payload execution".into(),
-                        };
-                        if *cancel_rx.borrow() {
-                            return Ok(cancelled());
-                        }
-                        let workspace = prepare_workspace_sync(
-                            &task,
-                            &task_cfg.hub_http_url,
-                            &task_cfg.scratch_dir,
-                            &log_tx,
+                    let (Some(created), Some(attempt)) = (created_at_ms, attempt) else {
+                        // An old, unscoped cancellation cannot authorize deleting idle files.
+                        continue;
+                    };
+                    let owner = cfg.clone();
+                    let tid_clean = task_id;
+                    running.spawn(async move {
+                        if let Err(e) = orch_drivers::cleanup_cancelled_workspace(
+                            &owner.scratch_dir,
+                            &owner.hub_http_url,
+                            &tid_clean,
+                            created,
+                            attempt,
+                            &owner.node_id,
                         )
-                        .await?;
-                        let result = if *cancel_rx.borrow() {
-                            Ok(cancelled())
-                        } else {
-                            execute_task_payload(
-                                &task,
-                                workspace.path(),
-                                &task_cfg.generic_apps,
-                                cancel_rx,
-                                log_tx.clone(),
-                            )
-                            .await
-                        };
-                        if let Err(e) = workspace.cleanup().await {
-                            let _ = log_tx.send((
-                                EventStreamKind::System,
-                                format!("Workspace cleanup failed: {e:#}"),
-                            ));
+                        .await
+                        {
+                            eprintln!("retained workspace cleanup failed for {tid_clean}: {e:#}");
                         }
-                        result
-                    }
-                    .await;
-
-                    drop(log_tx);
-                    let _ = log_forwarder.await;
-                    cancel_registry.lock().expect("cancel lock").remove(&tid);
-                    active_counter.fetch_sub(1, Ordering::Relaxed);
-
-                    match exec_res {
-                        Ok(outcome) => {
-                            let final_state = match outcome.kind {
-                                ExecutionOutcomeKind::Completed if outcome.exit_code == 0 => {
-                                    TaskState::Succeeded
-                                }
-                                ExecutionOutcomeKind::Cancelled => TaskState::Cancelled,
-                                ExecutionOutcomeKind::Completed
-                                | ExecutionOutcomeKind::TimedOut => TaskState::Failed,
-                            };
-                            let _ = frame_tx.send(NodeToHubFrame::TaskStateUpdate {
-                                task_id: tid,
-                                state: final_state,
-                                exit_code: Some(outcome.exit_code),
-                                summary: Some(outcome.summary),
-                                ts_ms: now_ms(),
-                            });
+                    });
+                }
+            }
+            HubToNodeFrame::ReadTerminal {
+                task_id,
+                attempt,
+                session_id,
+                lines,
+            } => {
+                let Ok(permit) = captures.clone().try_acquire_owned() else {
+                    eprintln!("terminal capture busy; skipping request for {task_id}");
+                    continue;
+                };
+                let frame_tx = out_tx.clone();
+                let buffers = jobs.clone();
+                let pool = residents.clone();
+                running.spawn(async move {
+                    let _permit = permit;
+                    let max_lines = lines.clamp(10, 200) as usize;
+                    #[cfg(windows)]
+                    let resident = if let Some(pool) = pool {
+                        match pool.screen(&task_id, session_id.as_deref(), lines).await {
+                            Ok(screen) => screen,
+                            Err(_) => return,
                         }
-                        Err(err) => {
-                            let _ = frame_tx.send(NodeToHubFrame::TaskStateUpdate {
-                                task_id: tid,
-                                state: TaskState::Failed,
-                                exit_code: Some(-1),
-                                summary: Some(format!("Execution error: {err:#}")),
-                                ts_ms: now_ms(),
-                            });
-                        }
-                    }
+                    } else {
+                        None
+                    };
+                    #[cfg(not(windows))]
+                    let resident: Option<String> = {
+                        let _ = pool;
+                        None
+                    };
+                    let (screen, osc_status) = if let Some(screen) = resident {
+                        (screen, Some("verified_progress".to_string()))
+                    } else if session_id.as_deref().is_some_and(valid_resident_handle) {
+                        return;
+                    } else {
+                        let fallback = buffers
+                            .screen(&task_id, max_lines)
+                            .unwrap_or_else(|| "(本地暂无缓冲屏幕输出)".to_string());
+                        (fallback, Some("buffered".to_string()))
+                    };
+                    let _ = frame_tx
+                        .send(NodeToHubFrame::TerminalSnapshot {
+                            task_id,
+                            attempt,
+                            screen: truncate_utf8(screen, 32 * 1024),
+                            osc_status,
+                            ts_ms: now_ms(),
+                        })
+                        .await;
                 });
+            }
+            // The driver owns the terminal; an extra detached hc interrupt can
+            // otherwise hit a subsequent turn after this one already stopped.
+            HubToNodeFrame::InterruptTask {
+                task_id,
+                attempt,
+                session_id,
+            } => jobs.interrupt(&task_id, attempt, session_id.as_deref()),
+            HubToNodeFrame::DispatchTask {
+                task,
+                delegated_mcp_token,
+            } => {
+                jobs.start(&mut running, *task, delegated_mcp_token);
             }
         }
     }
 
-    // Abort any running child tasks if WebSocket connection drops
-    staging.abort_all();
-    for (_, tx) in cancel_map.lock().expect("cancel lock").drain() {
-        let _ = tx.send(true);
-    }
+    // Drop the transport before draining. Never abort a dispatch holding a
+    // workspace: its driver must stop the payload and clean up before reconnect.
     hb_handle.abort();
-    writer.abort();
+    if !writer_joined {
+        writer.abort();
+        let _ = writer.await;
+    }
+    drop(ws_rx);
+    jobs.cancel_all();
+    staging.close().await;
+    while let Some(done) = running.join_next().await {
+        if let Err(e) = done {
+            eprintln!("node task failed during shutdown: {e}");
+            close_error.get_or_insert_with(|| e.into());
+        }
+    }
     if let Some(err) = close_error {
         return Err(err);
     }

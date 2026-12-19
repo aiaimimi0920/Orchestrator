@@ -16,6 +16,12 @@ fn with_cors(resp: Response) -> Result<Response> {
         "Access-Control-Allow-Headers",
         "Authorization, Content-Type, X-Orch-Hub-Id",
     )?;
+    if h.get("Cache-Control")?.is_none() {
+        h.set("Cache-Control", "private, no-store")?;
+    }
+    h.set("Referrer-Policy", "no-referrer")?;
+    h.set("X-Content-Type-Options", "nosniff")?;
+    h.set("X-Frame-Options", "DENY")?;
     Ok(resp.with_headers(h))
 }
 
@@ -25,10 +31,13 @@ pub(super) async fn route_request(mut req: Request, env: Env) -> Result<Response
     }
 
     let path = req.path();
+    if path == "/auth/session" && req.method() == Method::Get {
+        return Response::from_json(&json!({"mode":"local-admin"}));
+    }
 
     // Stream workspace snapshots directly to/from Cloudflare R2 `SNAPSHOT_BUCKET` at the edge!
     if let Some(raw_key) = path.strip_prefix("/v1/snapshots/") {
-        let resp = handle_edge_r2_snapshot(&mut req, &env, raw_key).await?;
+        let resp = handle_edge_r2_snapshot(&mut req, &env, raw_key, None, None, None).await?;
         return with_cors(resp);
     }
 
@@ -65,9 +74,19 @@ pub(super) async fn route_request(mut req: Request, env: Env) -> Result<Response
     }))?)
 }
 
-async fn handle_edge_r2_snapshot(req: &mut Request, env: &Env, raw_key: &str) -> Result<Response> {
-    let clean_key = raw_key.trim_start_matches('/');
-    if clean_key.is_empty() || clean_key.contains("..") || clean_key.contains('\\') {
+pub(super) async fn handle_edge_r2_snapshot(
+    req: &mut Request,
+    env: &Env,
+    raw_key: &str,
+    workspace: Option<&str>,
+    do_vault: Option<&EnvelopeVault>,
+    do_admin_secret: Option<&str>,
+) -> Result<Response> {
+    let Ok(decoded) = js_sys::decode_uri_component(raw_key).map(String::from) else {
+        return Response::error("invalid snapshot encoding", 400);
+    };
+    let clean_key = decoded.as_str();
+    if !valid_snapshot_key(clean_key) {
         return Response::error("invalid snapshot object key", 400);
     }
 
@@ -78,34 +97,68 @@ async fn handle_edge_r2_snapshot(req: &mut Request, env: &Env, raw_key: &str) ->
         _ => return Response::error("method not allowed", 405),
     };
 
-    let admin_secret = env
-        .secret("ORCH_ADMIN_TOKEN")
-        .map(|s| s.to_string())
-        .unwrap_or_default();
     let bearer = HubCoordinatorDo::bearer_from_req(req);
-    let admin_ok = !admin_secret.is_empty() && constant_time_token_eq(&bearer, &admin_secret);
+    let admin_ok = if bearer.is_empty() {
+        false
+    } else if let Some(secret) = do_admin_secret {
+        !secret.is_empty() && constant_time_token_eq(&bearer, secret)
+    } else if let Ok(mut admin_secret) = env.secret("ORCH_ADMIN_TOKEN").map(|s| s.to_string()) {
+        let matched = !admin_secret.is_empty() && constant_time_token_eq(&bearer, &admin_secret);
+        unsafe {
+            admin_secret.as_bytes_mut().fill(0);
+        }
+        core::hint::black_box(&admin_secret);
+        matched
+    } else {
+        false
+    };
 
     let ticket_ok = if admin_ok {
         true
     } else {
         let url = req.url()?;
-        let q_method = query_str(&url, "method").unwrap_or_default();
-        let q_exp = query_u64(&url, "exp").unwrap_or(0);
-        let q_sig = query_str(&url, "sig").unwrap_or_default();
+        let mut q_method = None;
+        let mut q_exp = None;
+        let mut q_sig = None;
+        let mut duplicate_exp = false;
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "method" if q_method.is_none() => q_method = Some(v),
+                "exp" => {
+                    if q_exp.is_some() {
+                        duplicate_exp = true;
+                    } else {
+                        q_exp = v.parse::<u64>().ok();
+                    }
+                }
+                "sig" if q_sig.is_none() => q_sig = Some(v),
+                _ => {}
+            }
+        }
+        let q_method = q_method.as_deref().unwrap_or("");
+        let q_exp = if duplicate_exp { 0 } else { q_exp.unwrap_or(0) };
+        let q_sig = q_sig.as_deref().unwrap_or("");
         if !q_method.eq_ignore_ascii_case(method_str) || q_sig.is_empty() {
             false
-        } else if let Ok(master) = env.secret("ORCH_MASTER_SECRET").map(|s| s.to_string()) {
-            cached_edge_vault(&master)
+        } else if let Some(v) = do_vault {
+            v.verify_snapshot_ticket(method_str, clean_key, q_exp, q_sig, Date::now().as_millis())
+        } else if let Ok(mut master) = env.secret("ORCH_MASTER_SECRET").map(|s| s.to_string()) {
+            let verified = cached_edge_vault(&master)
                 .map(|v| {
                     v.verify_snapshot_ticket(
                         method_str,
                         clean_key,
                         q_exp,
-                        &q_sig,
+                        q_sig,
                         Date::now().as_millis(),
                     )
                 })
-                .unwrap_or(false)
+                .unwrap_or(false);
+            unsafe {
+                master.as_bytes_mut().fill(0);
+            }
+            core::hint::black_box(&master);
+            verified
         } else {
             false
         }
@@ -116,13 +169,33 @@ async fn handle_edge_r2_snapshot(req: &mut Request, env: &Env, raw_key: &str) ->
     }
 
     let bucket = env.bucket("SNAPSHOT_BUCKET")?;
+    // Keep staged objects under the bucket's existing expiry rule. Never
+    // resolve an owner-scoped read against an unowned legacy key.
+    let object_key = match workspace {
+        None => clean_key.to_owned(),
+        Some(id) => match orch_engine::workspace_object_key(id, clean_key) {
+            Ok(key) => key,
+            Err(reason) => return Response::error(reason, 400),
+        },
+    };
     if method == Method::Put {
-        let bytes = req.bytes().await?;
-        if bytes.len() > MAX_SNAPSHOT_BYTES {
+        // Never materialize a caller-sized buffer in WASM. FixedLengthStream
+        // aborts the R2 write on a short or overlong body.
+        let Some(len) = req
+            .headers()
+            .get("Content-Length")?
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return Response::error("snapshot requires Content-Length", 411);
+        };
+        if len > MAX_SNAPSHOT_BYTES as u64 {
             return Response::error("snapshot exceeds 32 MiB limit", 413);
         }
-        let len = bytes.len();
-        bucket.put(clean_key, bytes).execute().await?;
+        if len == 0 {
+            return Response::error("empty snapshot", 400);
+        }
+        let stream = FixedLengthStream::wrap(req.stream()?, len);
+        bucket.put(object_key, stream).execute().await?;
         return Response::from_json(&json!({
             "stored": true,
             "object_key": clean_key,
@@ -130,15 +203,17 @@ async fn handle_edge_r2_snapshot(req: &mut Request, env: &Env, raw_key: &str) ->
         }));
     }
 
-    match bucket.get(clean_key).execute().await? {
+    match bucket.get(object_key).execute().await? {
         Some(obj) => {
+            if obj.size() > MAX_SNAPSHOT_BYTES as u64 {
+                return Response::error("snapshot exceeds 32 MiB limit", 413);
+            }
             let Some(body) = obj.body() else {
                 return Response::error("empty snapshot body", 404);
             };
-            let bytes = body.bytes().await?;
             let headers = Headers::new();
             headers.set("Content-Type", "application/json")?;
-            Ok(Response::from_bytes(bytes)?.with_headers(headers))
+            Ok(Response::from_stream(body.stream()?)?.with_headers(headers))
         }
         None => Response::error("snapshot not found", 404),
     }

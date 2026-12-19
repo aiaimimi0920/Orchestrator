@@ -3,19 +3,13 @@ use orch_protocol::*;
 use orch_vault::constant_time_token_eq;
 use sha2::{Digest, Sha256};
 
-const LEASE_AUDIT_RETENTION_MS: u64 = 7 * 86_400 * 1000;
-
 impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N, C> {
     pub fn create_pairing_code(
         &self,
         req: CreatePairingCodeRequest,
     ) -> Result<CreatePairingCodeResponse, String> {
         let now = self.clock.now_ms();
-        let _ = self
-            .storage
-            .prune_expired(now, now.saturating_sub(LEASE_AUDIT_RETENTION_MS));
-        let ttl = req.ttl_secs.clamp(60, 86_400);
-        let expires_at_ms = now + ttl * 1000;
+        let expires_at_ms = now + req.lifetime_ms();
         let code = format!("orch_pair_{}", self.clock.random_hex(12));
         self.storage
             .insert_pairing_code(&code, &req.label, expires_at_ms)?;
@@ -29,22 +23,30 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         &self,
         req: CompletePairingRequest,
     ) -> Result<CompletePairingResponse, String> {
-        let now = self.clock.now_ms();
+        let id = req.profile.node_id.as_str();
+        if !valid_node_id(id) {
+            return Err("invalid node id".into());
+        }
         let Some(exp_ms) = self.storage.consume_pairing_code(&req.pairing_code)? else {
             return Err("invalid or already consumed pairing code".into());
         };
-        if exp_ms < now {
+        let now = self.clock.now_ms();
+        if exp_ms <= now {
             return Err("pairing code expired".into());
         }
 
         let node_token = format!("orch_node_{}", self.clock.random_hex(24));
-        let token_hash = hex::encode(Sha256::digest(node_token.as_bytes()));
+        let mut hash_hex = [0u8; 64];
+        hex::encode_to_slice(Sha256::digest(node_token.as_bytes()), &mut hash_hex)
+            .expect("sha256 hex");
+        let token_hash = std::str::from_utf8(&hash_hex).expect("ascii hex");
         let mut profile = req.profile;
         profile.online = false;
+        profile.metrics.active_tasks = 0;
         profile.last_heartbeat_ms = now;
 
         self.storage
-            .upsert_node(&profile.node_id, Some(&token_hash), &profile, now)?;
+            .upsert_node(&profile.node_id, Some(token_hash), &profile, now)?;
 
         Ok(CompletePairingResponse {
             node_id: profile.node_id,
@@ -58,23 +60,38 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         node_token: &str,
         profile: &NodeProfile,
     ) -> Result<(), String> {
+        if self.node_credentials_match(node_id, node_token, profile)? {
+            Ok(())
+        } else {
+            Err("invalid node credentials".into())
+        }
+    }
+
+    /// Only a definite mismatch warrants asking the operator to re-pair.
+    /// Storage failures must remain retryable and must not revoke the owner.
+    pub fn node_credentials_match(
+        &self,
+        node_id: &str,
+        node_token: &str,
+        profile: &NodeProfile,
+    ) -> Result<bool, String> {
         if node_id != profile.node_id {
-            return Err("authenticated node and profile IDs differ".into());
+            return Ok(false);
         }
-        let Some((expected_hash, _existing)) = self.storage.get_node_with_token_hash(node_id)?
-        else {
-            return Err(format!("unknown node_id '{node_id}'"));
+        let Some((expected_hash, _existing)) = self.storage.get_node_auth_raw(node_id)? else {
+            return Ok(false);
         };
-        let actual_hash = hex::encode(Sha256::digest(node_token.as_bytes()));
-        if !constant_time_token_eq(&expected_hash, &actual_hash) {
-            return Err("invalid node token".into());
-        }
-        Ok(())
+        let mut actual_hex = [0u8; 64];
+        hex::encode_to_slice(Sha256::digest(node_token.as_bytes()), &mut actual_hex)
+            .expect("sha256 hex");
+        let actual_hash = std::str::from_utf8(&actual_hex).expect("ascii hex");
+        Ok(constant_time_token_eq(&expected_hash, actual_hash))
     }
 
     pub fn mark_node_connected(&self, mut profile: NodeProfile) -> Result<(), String> {
         let now = self.clock.now_ms();
         profile.online = true;
+        profile.metrics.active_tasks = 0;
         profile.last_heartbeat_ms = now;
         self.storage
             .upsert_node(&profile.node_id, None, &profile, now)
@@ -87,9 +104,14 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         workspaces: Vec<WorkspaceDescriptor>,
         _worker_ts_ms: u64,
     ) -> Result<(), String> {
-        if let Some((_, mut profile)) = self.storage.get_node_with_token_hash(node_id)? {
+        if let Some((_, mut profile)) = self.storage.get_node_auth_raw(node_id)? {
             profile.online = true;
-            profile.metrics = metrics;
+            // Samples can predate our latest dispatch or observe an exit
+            // before its completion frame. Only the Hub owns reservations.
+            profile.metrics = NodeMetrics {
+                active_tasks: 0,
+                ..metrics
+            };
             if !workspaces.is_empty() {
                 profile.workspaces = workspaces;
             }
@@ -121,74 +143,112 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                 reaped += 1;
             }
         }
-        let _ = self
-            .storage
-            .prune_expired(now, now.saturating_sub(LEASE_AUDIT_RETENTION_MS));
         Ok(reaped)
     }
 
-    pub(super) fn adjust_node_active_tasks(&self, node_id: &str, delta: i32) {
-        let now = self.clock.now_ms();
-        if let Ok(Some((_, mut profile))) = self.storage.get_node_with_token_hash(node_id) {
-            if delta > 0 {
-                profile.metrics.active_tasks =
-                    profile.metrics.active_tasks.saturating_add(delta as u32);
-            } else if delta < 0 {
-                profile.metrics.active_tasks = profile
-                    .metrics
-                    .active_tasks
-                    .saturating_sub(delta.unsigned_abs());
-            }
-            let _ = self.storage.upsert_node(node_id, None, &profile, now);
-        }
-    }
-
     pub fn flush_queued_tasks_for_node(&self, node_id: &str) -> Result<(), String> {
-        let now = self.clock.now_ms();
-        let queued =
-            self.storage
-                .list_tasks_by_state_and_node(&[TaskState::Queued], Some(node_id), 64)?;
-        for mut task in queued {
-            if self.signals.is_node_connected(node_id) {
-                if let Ok(Some((_, ref profile))) = self.storage.get_node_with_token_hash(node_id) {
-                    if profile.metrics.active_tasks >= profile.metrics.max_concurrency {
-                        break;
-                    }
-                }
-                if !self.deliver_task(&mut task, node_id, now)? && task.state == TaskState::Queued {
-                    break;
-                }
-            }
-        }
-        let _ = self.drain_pending_queue();
+        self.flush_assigned_queue(node_id)?;
+        self.reconcile_blocked_steps()?;
+        self.drain_pending_queue()?;
         Ok(())
     }
 
-    /// Routes and dispatches unassigned `TaskState::Queued` tasks whenever capacity frees up or a node reconnects.
-    pub fn drain_pending_queue(&self) -> Result<usize, String> {
-        let queued = self
+    pub(super) fn flush_assigned_queue(&self, node_id: &str) -> Result<(), String> {
+        if !self.signals.is_node_connected(node_id) {
+            return Ok(());
+        }
+        let (_, profile) = self
             .storage
-            .list_tasks_by_state_and_node(&[TaskState::Queued], None, 64)?;
-        let mut dispatched_count = 0;
-        for mut task in queued {
-            if self.route_and_dispatch_existing(&mut task, &[]).is_ok()
-                && task.state == TaskState::Dispatched
-            {
-                dispatched_count += 1;
+            .get_node_with_token_hash(node_id)?
+            .ok_or_else(|| format!("unknown node_id '{node_id}'"))?;
+        let mut free = profile
+            .metrics
+            .max_concurrency
+            .saturating_sub(profile.metrics.active_tasks);
+        while free > 0 {
+            let limit = free.min(64) as usize;
+            let queued =
+                self.storage
+                    .list_task_page(TaskState::Queued, Some(node_id), None, limit)?;
+            if queued.is_empty() {
+                break;
             }
+            // Delivered and failed preparations both leave this queue. A send
+            // failure keeps its assignment and must wait for a later reconnect.
+            for mut task in queued {
+                if self.deliver_task(&mut task, node_id, self.clock.now_ms())? {
+                    free -= 1;
+                } else if task.state == TaskState::Queued {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan past incompatible work without rewriting it or reloading every
+    /// node for each row. Hosts serialize scheduling mutations during a drain.
+    pub fn drain_pending_queue(&self) -> Result<usize, String> {
+        const PAGE: usize = 64;
+        let mut queued = self
+            .storage
+            .list_task_page(TaskState::Queued, None, None, PAGE)?;
+        if queued.is_empty() {
+            return Ok(0);
+        }
+        let mut nodes = self.storage.list_nodes(false)?;
+        let mut dispatched_count = 0;
+        loop {
+            for task in &mut queued {
+                if !nodes
+                    .iter()
+                    .any(|n| n.online && n.metrics.active_tasks < n.metrics.max_concurrency)
+                {
+                    return Ok(dispatched_count);
+                }
+                if task.req.target_kind != TaskTargetKind::DirectNode {
+                    continue;
+                }
+                let Some(decision) = self
+                    .router
+                    .match_node(&nodes, &task.req, &task.task_id, &[])
+                else {
+                    continue;
+                };
+                let node = nodes
+                    .iter_mut()
+                    .find(|n| n.node_id == decision.target_node_id)
+                    .expect("router selected a node from this snapshot");
+                self.dispatch_selected(task, decision, self.clock.now_ms())?;
+                if task.state == TaskState::Dispatched {
+                    node.metrics.active_tasks += 1;
+                    dispatched_count += 1;
+                }
+            }
+            if queued.len() < PAGE {
+                break;
+            }
+            let last = &queued[PAGE - 1];
+            queued = self.storage.list_task_page(
+                TaskState::Queued,
+                None,
+                Some((last.created_at_ms, &last.task_id)),
+                PAGE,
+            )?;
         }
         Ok(dispatched_count)
     }
 
     pub fn handle_node_disconnect(&self, node_id: &str) -> Result<(), String> {
         let now = self.clock.now_ms();
-        if let Some((_, mut profile)) = self.storage.get_node_with_token_hash(node_id)? {
+        if let Some((_, mut profile)) = self.storage.get_node_auth_raw(node_id)? {
             profile.online = false;
             profile.metrics.active_tasks = 0;
             profile.last_heartbeat_ms = now;
             self.storage.upsert_node(node_id, None, &profile, now)?;
         }
 
+        let mut excluded: Option<[String; 1]> = None;
         loop {
             let in_flight = self.storage.list_tasks_by_state_and_node(
                 &[TaskState::Dispatched, TaskState::Running],
@@ -199,28 +259,30 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                 break;
             }
             for mut task in in_flight {
-                let max_retries = task.req.max_retries.min(5);
-                if task.retry_count < max_retries {
+                if let Some(session) = &mut task.session {
+                    session.pending_question = None;
+                }
+                let max_retries = task.req.retry_limit();
+                if task.req.retry_on_disconnect && task.retry_count < max_retries {
                     task.retry_count += 1;
-                    self.log_system(
+                    self.log_committed(
                         &task.task_id,
                         format!(
                             "Node '{node_id}' disconnected mid-flight; scheduling retry {}/{}",
                             task.retry_count, max_retries
                         ),
                         now,
-                    )?;
-                    self.route_retry(&mut task, &[node_id.to_string()], now)?;
+                    );
+                    let ex = excluded.get_or_insert_with(|| [node_id.to_string()]);
+                    self.route_retry(&mut task, ex, now)?;
                 } else {
                     task.state = TaskState::Failed;
                     task.updated_at_ms = now;
-                    task.summary = Some(format!("Node '{node_id}' disconnected during execution"));
+                    let reason = format!("Node '{node_id}' disconnected; execution outcome unknown; verify side effects before retrying");
+                    task.summary = Some(reason.clone());
                     self.storage.upsert_task(&task)?;
-                    self.log_system(
-                        &task.task_id,
-                        format!("Task failed: node '{node_id}' disconnected"),
-                        now,
-                    )?;
+                    self.log_committed(&task.task_id, reason, now);
+                    self.notify_parent_of_subtask(&task, now);
                     self.advance_dag_dependents(&task.task_id, TaskState::Failed)?;
                 }
             }

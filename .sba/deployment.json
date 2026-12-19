@@ -15,10 +15,15 @@
     "ORCH_ADMIN_TOKEN",
     "ORCH_MASTER_SECRET"
   ],
-  "defaults": {
-    "hubDefaultId": "default"
-  },
+  "defaults": {},
   "fields": [
+    {
+      "path": ["naccountClientId"],
+      "label": "Orchestrator 专属 NAccount SPA Client ID（公开标识）",
+      "type": "text",
+      "required": true,
+      "template": null
+    },
     {
       "path": ["workerName"],
       "label": "Orchestrator 控制面 Worker",
@@ -39,13 +44,6 @@
       "type": "text",
       "required": true,
       "template": "https://orch-{instance}-hub.{subdomain:runtime}.workers.dev"
-    },
-    {
-      "path": ["hubDefaultId"],
-      "label": "默认协调命名空间标识",
-      "type": "text",
-      "required": true,
-      "template": "{instance}"
     }
   ],
   "resources": [

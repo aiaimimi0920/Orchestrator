@@ -6,6 +6,7 @@
 //! - Full CRUD lifecycle (`DELETE /v1/nodes/:id`, `DELETE /v1/accounts/:id`), CORS preflight, and live Google OAuth refresh
 //! - 2 MiB bounded JSON body limit (`32 MiB` dedicated limit on snapshot uploads) & 30s stale-heartbeat reaper.
 
+mod inbox;
 pub mod store;
 
 use anyhow::Result;
@@ -19,50 +20,25 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use orch_engine::{EntropyClock, HubStorage};
-use orch_mcp::{handle_mcp_request, JsonRpcRequest, McpBackend};
+use orch_engine::EntropyClock;
+use orch_mcp::{JsonRpcRequest, McpBackend};
 use orch_protocol::*;
-use orch_vault::{constant_time_token_eq, percent_encode_component};
+use orch_vault::constant_time_token_eq;
 use serde::Deserialize;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::{Component, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use store::{now_ms, open_native_engine, HealthMetrics, NativeHubEngine, WsHubRegistry};
+use store::{now_ms, HealthMetrics, NativeHubEngine, WsHubRegistry};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
 const EMBEDDED_WEB_UI: &str = include_str!("../../web/dist/index.html");
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SNAPSHOT_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SNAPSHOT_BODY_BYTES: usize = MAX_SNAPSHOT_BYTES;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const STALE_NODE_TIMEOUT_MS: u64 = 90_000;
-
-fn oauth_http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
-#[derive(Deserialize)]
-struct GoogleOAuthSecret {
-    client_id: String,
-    client_secret: String,
-    refresh_token: String,
-}
-
-#[derive(Deserialize)]
-struct GoogleTokenEndpointResp {
-    access_token: String,
-    expires_in: Option<u64>,
-}
 
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -72,6 +48,33 @@ pub struct DaemonConfig {
     pub db_path: String,
 }
 
+impl DaemonConfig {
+    pub fn validate_bind(&self, addr: SocketAddr) -> Result<()> {
+        anyhow::ensure!(
+            !matches!(self.edition, RuntimeEdition::Local) || addr.ip().is_loopback(),
+            "local edition requires loopback; configure api or web for remote access"
+        );
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(!self.db_path.trim().is_empty(), "empty database path");
+        anyhow::ensure!(
+            self.admin_token.len() >= 16
+                && self.admin_token.bytes().all(|b| b.is_ascii_graphic())
+                && self.admin_token != "orch_dev_admin_token_change_me",
+            "set a private ORCH_ADMIN_TOKEN (at least 16 visible ASCII characters)"
+        );
+        anyhow::ensure!(
+            self.master_secret.trim().len() >= 16
+                && self.master_secret != "orch_dev_master_secret_kek_2026"
+                && self.master_secret != self.admin_token,
+            "set a distinct private ORCH_MASTER_SECRET (at least 16 bytes)"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<NativeHubEngine>,
@@ -79,25 +82,28 @@ pub struct AppState {
     pub health: HealthMetrics,
     pub event_tx: broadcast::Sender<TaskEvent>,
     pub edition: RuntimeEdition,
-    pub admin_token: String,
-    pub snapshot_dir: PathBuf,
+    pub admin_token: Arc<str>,
+    pub snapshot_dir: Arc<PathBuf>,
 }
 
 pub fn build_router(cfg: DaemonConfig) -> Result<Router> {
-    let (engine, ws_registry, health, event_tx) =
-        open_native_engine(&cfg.db_path, &cfg.master_secret)?;
+    Ok(build_router_for_hub(cfg, None)?.0)
+}
 
-    let snapshot_dir = if cfg.db_path == ":memory:" {
-        std::env::temp_dir().join(format!("orch_hub_snaps_{}", engine.clock.random_hex(12)))
-    } else {
-        PathBuf::from(".tmp").join("hub-snapshots")
-    };
+pub fn build_router_for_hub(cfg: DaemonConfig, expected: Option<&str>) -> Result<(Router, String)> {
+    cfg.validate()?;
+    let (engine, ws_registry, health, event_tx) =
+        store::open_bound_engine(&cfg.db_path, &cfg.master_secret, expected)?;
+    let hub_id = engine.storage.hub_id()?.to_owned();
+
+    let snapshot_dir = Arc::new(engine.storage.snapshot_dir()?);
     if tokio::runtime::Handle::try_current().is_ok() {
         let weak_engine = Arc::downgrade(&engine);
         let registry = ws_registry.clone();
         let dir = snapshot_dir.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_prune = None;
             loop {
                 ticker.tick().await;
@@ -114,8 +120,15 @@ pub fn build_router(cfg: DaemonConfig) -> Result<Router> {
                     {
                         eprintln!("reap stale nodes: {e}");
                     }
+                    if let Err(e) = store::repair_pending(&reaper_engine) {
+                        eprintln!("repair pending task transitions: {e}");
+                    }
                 }
                 let now = now_ms();
+                reaper_engine.storage.sample_node_counts();
+                if let Err(tables) = reaper_engine.storage.prune_expired(now) {
+                    eprintln!("orch_retention_failed: {tables}");
+                }
                 if last_prune.is_none_or(|t| now.saturating_sub(t) >= 1_800_000) {
                     last_prune = Some(now);
                     let dir = dir.clone();
@@ -138,7 +151,7 @@ pub fn build_router(cfg: DaemonConfig) -> Result<Router> {
         health,
         event_tx,
         edition: cfg.edition,
-        admin_token: cfg.admin_token,
+        admin_token: Arc::from(cfg.admin_token),
         snapshot_dir,
     };
 
@@ -150,25 +163,50 @@ pub fn build_router(cfg: DaemonConfig) -> Result<Router> {
         .layer(DefaultBodyLimit::max(MAX_SNAPSHOT_BODY_BYTES));
 
     let mut api_routes = Router::new()
+        .route(
+            "/auth/session",
+            get(|| async { Json(json!({"mode":"local-admin"})) }),
+        )
         .route("/v1/health", get(handle_health))
         .route("/v1/pairing/codes", post(handle_create_pairing))
         .route("/v1/pairing/complete", post(handle_complete_pairing))
-        .route("/v1/mcp/tokens", post(handle_create_mcp_share_token))
+        .route(
+            "/v1/mcp/tokens",
+            get(mcp_clients::list).post(mcp_clients::issue),
+        )
+        .route("/v1/mcp/tokens/:id", delete(mcp_clients::revoke))
         .route("/v1/nodes", get(handle_list_nodes))
         .route("/v1/nodes/:node_id", delete(handle_delete_node))
         .route("/v1/nodes/ws", get(handle_node_ws))
         .route("/v1/tasks", get(handle_list_tasks).post(handle_submit_task))
+        .route("/v1/task-submissions", post(handle_submission))
+        .route("/v1/workflow-submissions", post(handle_workflow_submission))
+        .route("/v1/task-inbox", get(inbox::handle))
+        .route(
+            "/v1/tasks/:task_id/review",
+            get(inbox::review).post(inbox::review),
+        )
         .route("/v1/workflows", post(handle_submit_workflow))
         .route("/v1/tasks/:task_id", get(handle_get_task))
+        .route("/v1/tasks/:task_id/children", get(handle_list_child_tasks))
         .route("/v1/tasks/:task_id/events", get(handle_get_task_events))
         .route("/v1/tasks/:task_id/stream", get(handle_stream_task_events))
         .route("/v1/tasks/:task_id/approve", post(handle_approve_task))
+        .route(
+            "/v1/tasks/:task_id/request-input",
+            post(handle_request_task_input),
+        )
+        .route("/v1/tasks/:task_id/turn-action", post(inbox::turn_action))
+        .route("/v1/tasks/:task_id/reply", post(handle_reply_task))
+        .route("/v1/tasks/:task_id/terminal", post(handle_read_terminal))
+        .route("/v1/tasks/:task_id/interrupt", post(handle_interrupt_task))
         .route("/v1/tasks/:task_id/cancel", post(handle_cancel_task))
         .route(
             "/v1/accounts",
             get(handle_list_accounts).post(handle_register_account),
         )
         .route("/v1/accounts/:account_id", delete(handle_delete_account))
+        .route("/v1/account-changes", post(handle_edit_account))
         .route("/v1/accounts/lease", post(handle_acquire_lease))
         .route("/v1/accounts/cooldown", post(handle_report_cooldown))
         .route("/mcp", post(handle_mcp_http).get(handle_mcp_info))
@@ -181,24 +219,40 @@ pub fn build_router(cfg: DaemonConfig) -> Result<Router> {
             .route("/ui/", get(handle_web_ui));
     }
 
-    Ok(api_routes
-        .merge(snapshot_routes)
-        .layer(middleware::from_fn(cors_middleware))
-        .with_state(state))
+    Ok((
+        api_routes
+            .merge(snapshot_routes)
+            .layer(middleware::from_fn(response_policy))
+            .with_state(state),
+        hub_id,
+    ))
 }
 
-async fn cors_middleware(req: AxumRequest, next: Next) -> Response {
-    if req.method() == Method::OPTIONS {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors_headers(resp.headers_mut());
-        return resp;
-    }
-    let mut resp = next.run(req).await;
-    apply_cors_headers(resp.headers_mut());
-    resp
-}
-
-fn apply_cors_headers(headers: &mut HeaderMap) {
+async fn response_policy(req: AxumRequest, next: Next) -> Response {
+    let mut resp = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = resp.headers_mut();
+    // Include failed requests, signed snapshots and one-time credentials.
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -211,15 +265,17 @@ fn apply_cors_headers(headers: &mut HeaderMap) {
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("Authorization, Content-Type, X-Orch-Hub-Id"),
     );
+    resp
 }
 
 pub async fn spawn_daemon_server(
     bind_addr: SocketAddr,
     cfg: DaemonConfig,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let router = build_router(cfg)?;
+    cfg.validate_bind(bind_addr)?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let router = build_router(cfg)?;
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -251,15 +307,23 @@ async fn handle_web_ui() -> Html<&'static str> {
     Html(EMBEDDED_WEB_UI)
 }
 
-async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
+async fn handle_health(State(state): State<AppState>) -> Response {
+    let Some((total, online)) = state.health.node_counts() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"unavailable","edition":state.edition})),
+        )
+            .into_response();
+    };
     Json(json!({
         "status": "ok",
         "edition": state.edition,
         "role": "pure_task_router",
-        "nodes_total": state.health.nodes_total.load(Ordering::Relaxed),
-        "nodes_online": state.health.nodes_online.load(Ordering::Relaxed),
+        "nodes_total": total,
+        "nodes_online": online,
         "mcp_endpoint": "/mcp"
     }))
+    .into_response()
 }
 
 async fn handle_mcp_info() -> impl IntoResponse {
@@ -270,364 +334,15 @@ async fn handle_mcp_info() -> impl IntoResponse {
     }))
 }
 
-async fn handle_create_mcp_share_token(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CreateMcpShareTokenRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    (
-        StatusCode::CREATED,
-        Json(state.engine.create_mcp_share_token(req)),
-    )
-        .into_response()
-}
+mod mcp_clients;
+mod resource_http;
+use resource_http::*;
 
-async fn handle_create_pairing(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CreatePairingCodeRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.create_pairing_code(req) {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn handle_complete_pairing(
-    State(state): State<AppState>,
-    Json(req): Json<CompletePairingRequest>,
-) -> Response {
-    let _mutation = state.ws_registry.mutation();
-    match state.engine.complete_pairing(req) {
-        Ok(res) => {
-            if state.ws_registry.remove(&res.node_id) {
-                if let Err(e) = state.engine.handle_node_disconnect(&res.node_id) {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e })),
-                    )
-                        .into_response();
-                }
-            }
-            Json(res).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn handle_list_nodes(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.list_nodes() {
-        Ok(nodes) => Json(nodes).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_delete_node(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(node_id): Path<String>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    let _mutation = state.ws_registry.mutation();
-    state.ws_registry.remove(&node_id);
-    match state.engine.remove_node(&node_id) {
-        Ok(removed) => Json(json!({ "node_id": node_id, "removed": removed })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct ListTasksQuery {
-    limit: Option<usize>,
-}
-
-async fn handle_list_tasks(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<ListTasksQuery>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.list_tasks(q.limit.unwrap_or(50).clamp(1, 200)) {
-        Ok(tasks) => Json(tasks).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_submit_task(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SubmitTaskRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    let _mutation = state.ws_registry.mutation();
-    match state.engine.dispatch_task(req) {
-        Ok(rec) => (StatusCode::CREATED, Json(rec)).into_response(),
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_submit_workflow(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<SubmitWorkflowDagRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    let _mutation = state.ws_registry.mutation();
-    match state.engine.submit_workflow_dag(req) {
-        Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_approve_task(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(task_id): Path<String>,
-    Json(req): Json<ApproveTaskRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    let _mutation = state.ws_registry.mutation();
-    match state.engine.approve_task(&task_id, req) {
-        Ok(rec) => Json(rec).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn handle_get_task(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(task_id): Path<String>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.get_task(&task_id) {
-        Ok(Some(rec)) => Json(rec).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct EventsQuery {
-    after_seq: Option<u64>,
-}
-
-async fn handle_get_task_events(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(task_id): Path<String>,
-    Query(q): Query<EventsQuery>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state
-        .engine
-        .get_task_events(&task_id, q.after_seq.unwrap_or(0))
-    {
-        Ok(ev) => Json(ev).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
+mod task_http;
+use task_http::*;
 
 mod event_stream;
-use event_stream::handle_stream_task_events;
-
-async fn handle_cancel_task(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(task_id): Path<String>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    let _mutation = state.ws_registry.mutation();
-    match state.engine.cancel_task(&task_id) {
-        Ok(cancelled) => {
-            Json(json!({ "task_id": task_id, "cancelled": cancelled })).into_response()
-        }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn handle_list_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.list_accounts() {
-        Ok(list) => Json(list).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_register_account(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<RegisterAccountRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.register_account(req) {
-        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    }
-}
-
-async fn handle_delete_account(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(account_id): Path<String>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.remove_account(&account_id) {
-        Ok(removed) => {
-            Json(json!({ "account_id": account_id, "removed": removed })).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_acquire_lease(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<AcquireLeaseRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-
-    if matches!(
-        req.provider,
-        AccountProvider::Google | AccountProvider::GoogleDrive
-    ) {
-        let now = now_ms();
-        if let Ok(mut pool) = state.engine.storage.list_accounts(Some(&req.provider)) {
-            for acc in &mut pool {
-                acc.refresh_time_windows(now);
-            }
-            if let Ok(chosen) = state.engine.vault.select_pool_account(&pool, &req, now) {
-                if let Ok(secret) = state.engine.vault.open_secret(chosen) {
-                    if let Ok(oauth) = serde_json::from_str::<GoogleOAuthSecret>(&secret) {
-                        let form_body = format!(
-                            "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
-                            percent_encode_component(&oauth.client_id),
-                            percent_encode_component(&oauth.client_secret),
-                            percent_encode_component(&oauth.refresh_token),
-                        );
-                        if let Ok(resp) = oauth_http_client()
-                            .post("https://oauth2.googleapis.com/token")
-                            .header("Content-Type", "application/x-www-form-urlencoded")
-                            .body(form_body)
-                            .send()
-                            .await
-                        {
-                            if resp.status().is_success() {
-                                if let Ok(tok) = resp.json::<GoogleTokenEndpointResp>().await {
-                                    let chosen_id = chosen.account_id.clone();
-                                    if let Ok(grant) = state.engine.commit_oauth_access_token_lease(
-                                        &chosen_id,
-                                        req,
-                                        tok.access_token,
-                                        tok.expires_in.unwrap_or(3600),
-                                    ) {
-                                        return Json(grant).into_response();
-                                    }
-                                    return (
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        Json(json!({ "error": "failed recording oauth lease" })),
-                                    )
-                                        .into_response();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    match state.engine.acquire_lease_sync(req) {
-        Ok(grant) => Json(grant).into_response(),
-        Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-async fn handle_report_cooldown(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ReportAccountCooldownRequest>,
-) -> Response {
-    if !is_admin_authorized(&headers, &state.admin_token) {
-        return unauthorized_response();
-    }
-    match state.engine.report_cooldown(req) {
-        Ok(summary) => Json(summary).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
-    }
-}
+use event_stream::{handle_get_task_events, handle_stream_task_events};
 
 async fn handle_mcp_http(
     State(state): State<AppState>,
@@ -635,7 +350,7 @@ async fn handle_mcp_http(
     Json(rpc_req): Json<JsonRpcRequest>,
 ) -> Response {
     let bearer = extract_bearer(&headers);
-    let Some(granted_scopes) = state.engine.verify_mcp_bearer(bearer, &state.admin_token) else {
+    let Some(dispatch) = state.engine.authenticate_mcp(bearer, &state.admin_token) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized mcp token" })),
@@ -643,13 +358,9 @@ async fn handle_mcp_http(
             .into_response();
     };
 
-    let read_only = matches!(
-        rpc_req.params.get("name").and_then(|v| v.as_str()),
-        Some("nodes_list" | "tasks_list" | "tasks_status" | "accounts_list_pools")
-    );
     let _mutation =
-        (rpc_req.method == "tools/call" && !read_only).then(|| state.ws_registry.mutation());
-    match handle_mcp_request(&*state.engine, &granted_scopes, rpc_req) {
+        (!orch_mcp::is_read_only_mcp_request(&rpc_req)).then(|| state.ws_registry.mutation());
+    match dispatch(rpc_req) {
         Some(rpc_resp) => Json(rpc_resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

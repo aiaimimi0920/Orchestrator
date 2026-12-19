@@ -1,0 +1,204 @@
+{
+  "fixtureVersion": "1.0.0",
+  "description": "Versioned synthetic contract fixture shared by Orchestrator JS and Rust tests. Captures NAccount loom.enrollment.v1 wire contracts and Loom schema v3 read-only domain catalog normalization. Never contains real user credentials.",
+  "enrollment": {
+    "protocol": "loom.enrollment.v1",
+    "issuer": "https://auth.example.test",
+    "audience": "https://orch.example.test",
+    "loomClientId": "loom-fixture",
+    "orchClientId": "orch-fixture",
+    "requiredBindScope": "loom.bind",
+    "requiredConsumeScope": "loom.enroll.consume",
+    "proofSigningSchemas": {
+      "bind": ["loom.enrollment.v1", "bind", "issuer", "clientId", "subject", "publicKey", "label", "register_only", "timestamp", "nonce"],
+      "grant": ["loom.enrollment.v1", "grant", "issuer", "clientId", "subject", "loomId", "audience", "timestamp", "nonce"],
+      "consume": ["loom.enrollment.v1", "consume", "issuer", "audience", "ticket"]
+    },
+    "tokenRequest": {
+      "grant_type": "client_credentials",
+      "scope": "loom.enroll.consume"
+    },
+    "tokenResponse": {
+      "token_type": "Bearer",
+      "scope": "loom.enroll.consume",
+      "expires_in": 60
+    },
+    "consumeRequestExactKeys": ["ticket", "signature", "audience"],
+    "consumeResponseExactKeys": [
+      "protocol",
+      "issuer",
+      "subject",
+      "audience",
+      "loomId",
+      "publicKey",
+      "label",
+      "bindingVersion",
+      "enrollmentGeneration",
+      "verifiedAt",
+      "expiresAt"
+    ],
+    "enrollRequestExactKeys": ["ticket", "signature"],
+    "enrollResponseExactKeys": ["loomId", "workspace", "state", "online", "canExecute"],
+    "listItemExactKeys": [
+      "loomId",
+      "label",
+      "bindingVersion",
+      "enrollmentGeneration",
+      "lastEnrolledAt",
+      "state",
+      "online",
+      "canExecute"
+    ],
+    "goldenVector": {
+      "subject": "subject-fixture-a",
+      "label": "Fixture Loom A",
+      "publicKey": "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=",
+      "loomId": "loom-3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f",
+      "bindingVersion": 1,
+      "enrollmentGeneration": 1,
+      "ticket": "ERERERERERERERERERERERERERERERERERERERERERE",
+      "nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "timestamp": 1764300000000,
+      "bindPayload": "[\"loom.enrollment.v1\",\"bind\",\"https://auth.example.test\",\"loom-fixture\",\"subject-fixture-a\",\"IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=\",\"Fixture Loom A\",\"register_only\",1764300000000,\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]",
+      "bindSignature": "qxfICCAtq9yDhQIigAlsoDTup+97k2qNFg3i6zvWfS+1XlADJJA6LB88ZHSBeu/G5yELaexly0iNN5Yu+8x8CA==",
+      "grantPayload": "[\"loom.enrollment.v1\",\"grant\",\"https://auth.example.test\",\"loom-fixture\",\"subject-fixture-a\",\"loom-3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f\",\"https://orch.example.test\",1764300000000,\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]",
+      "grantSignature": "mVFowUDk77hUl+FnHMHWxFqd67l1ji6EKk4XAylNMYo+FebL4S2uzs7frgQ+D5Y4A1eR23tU0bgSwqeuahc3Ag==",
+      "consumePayload": "[\"loom.enrollment.v1\",\"consume\",\"https://auth.example.test\",\"https://orch.example.test\",\"ERERERERERERERERERERERERERERERERERERERERERE\"]",
+      "consumeSignature": "kdh8A/Cu5YXqxMy296wrKJQ+ZYjiSq7LOigKG9RvDQL0HsN+lbaOQHcaepOmNVUFVcL2vdcDM5LNzlwXXK2mAg=="
+    },
+    "expectedEnrollResult": {
+      "state": "registered",
+      "online": null,
+      "canExecute": false
+    }
+  },
+  "domainCatalog": {
+    "protocol": "loom.domain_catalog.v1",
+    "loopbackPublication": {
+      "purpose": "loom.catalog.publish.v1",
+      "ownerPath": "/v1/looms/{loomId}/access/{enrollmentGeneration}",
+      "machinePath": "/w/{workspace}/v1/looms/{loomId}/publish",
+      "receipt": {
+        "method": "POST",
+        "path": "/w/{workspace}/v1/looms/{loomId}/receipt",
+        "purpose": "loom.catalog.receipt.v1",
+        "submissionDigest": "unpadded base64url SHA-256 of the UTF-8 publication signing input",
+        "proofFields": ["purpose", "origin", "workspace", "loomId", "bindingVersion", "enrollmentGeneration", "catalogRevision", "submissionDigest"],
+        "maxEnvelopeBytes": 1024,
+        "retention": "latest exact commit in the currently authorized generation only"
+      },
+      "proofFields": ["purpose", "origin", "workspace", "loomId", "bindingVersion", "enrollmentGeneration", "catalog"],
+      "encoding": "UTF-8 JSON.stringify(array), Ed25519, standard padded base64",
+      "maxEnvelopeBytes": 262144,
+      "validFrom": "lastEnrolledAt",
+      "maxLifetimeMs": 300000,
+      "productionEnabled": false
+    },
+    "sourceHierarchySchemaVersion": 3,
+    "executionTargetModes": ["direct_node", "loom_directed", "loom_delegated"],
+    "forbiddenPublicKeys": [
+      "publicKey",
+      "subject",
+      "ticket",
+      "signature",
+      "node_token",
+      "admin_token",
+      "credential_value",
+      "secret_payload",
+      "access_token",
+      "refresh_token"
+    ],
+    "sampleHierarchyV3": {
+      "schemaVersion": 3,
+      "model": "host_to_apps",
+      "hosts": [
+        {
+          "hostId": "device-local-loom",
+          "identityScope": "loom_installation",
+          "name": "Home Loom Hub",
+          "kind": "desktop",
+          "address": "loom://local",
+          "isLocal": true,
+          "enabled": true,
+          "online": true,
+          "lastSeenAt": 1764300000000,
+          "terminalAgentSlotReady": null,
+          "terminalWorkerHeartbeatObserved": false,
+          "apps": [],
+          "connections": [
+            {
+              "kind": "local",
+              "state": "active",
+              "online": true
+            }
+          ]
+        },
+        {
+          "hostId": "device-otter-mac",
+          "identityScope": "registry_record",
+          "name": "MacBook Otter",
+          "kind": "laptop",
+          "address": "otter://device-otter-mac",
+          "isLocal": false,
+          "enabled": true,
+          "online": true,
+          "lastSeenAt": 1764300001000,
+          "terminalAgentSlotReady": null,
+          "terminalWorkerHeartbeatObserved": false,
+          "apps": [
+            {
+              "appId": "otter",
+              "displayName": "Otter",
+              "connected": true,
+              "executionState": "idle",
+              "activeWorkflowId": null,
+              "activeWorkflowName": null,
+              "nodeCount": 0,
+              "updatedAtMs": 1764300001000
+            }
+          ],
+          "connections": [
+            {
+              "kind": "device_session",
+              "state": "active",
+              "online": true
+            }
+          ]
+        },
+        {
+          "hostId": "device-otter-linux",
+          "identityScope": "registry_record",
+          "name": "Linux Headless Otter",
+          "kind": "server",
+          "address": "otter://device-otter-linux",
+          "isLocal": false,
+          "enabled": true,
+          "online": false,
+          "lastSeenAt": 1764299900000,
+          "terminalAgentSlotReady": null,
+          "terminalWorkerHeartbeatObserved": false,
+          "apps": [
+            {
+              "appId": "otter",
+              "displayName": "Otter",
+              "connected": false,
+              "executionState": "offline",
+              "activeWorkflowId": null,
+              "activeWorkflowName": null,
+              "nodeCount": 0,
+              "updatedAtMs": 1764299900000
+            }
+          ],
+          "connections": [
+            {
+              "kind": "device_session",
+              "state": "offline",
+              "online": false
+            }
+          ]
+        }
+      ],
+      "otterSync": {}
+    }
+  }
+}

@@ -12,10 +12,10 @@ mod eligibility;
 mod tests;
 
 pub use dag::{plan_workflow_dag, validate_workflow_dag, PlannedWorkflowStep};
-use eligibility::{eligible, Availability};
+pub use eligibility::is_same_lan;
+use eligibility::{eligible, same_lan_with_cached_prefixes, Availability};
 use orch_protocol::{AffinityMode, NodeProfile, SnapshotProvider, SubmitTaskRequest, SyncPlan};
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +26,24 @@ pub struct SchedulerWeights {
     pub load_headroom_weight: f64,
     pub wan_snapshot_penalty: f64,
     pub overload_cpu_threshold_pct: f32,
+    #[serde(default = "default_min_free_disk_gib")]
+    pub min_free_disk_gib: u64,
+    #[serde(default = "default_low_disk_threshold_gib")]
+    pub low_disk_threshold_gib: u64,
+    #[serde(default = "default_low_disk_penalty")]
+    pub low_disk_penalty: f64,
+}
+
+const fn default_min_free_disk_gib() -> u64 {
+    1
+}
+
+const fn default_low_disk_threshold_gib() -> u64 {
+    5
+}
+
+const fn default_low_disk_penalty() -> f64 {
+    40.0
 }
 
 impl Default for SchedulerWeights {
@@ -37,6 +55,9 @@ impl Default for SchedulerWeights {
             load_headroom_weight: 50.0,
             wan_snapshot_penalty: 30.0,
             overload_cpu_threshold_pct: 92.0,
+            min_free_disk_gib: default_min_free_disk_gib(),
+            low_disk_threshold_gib: default_low_disk_threshold_gib(),
+            low_disk_penalty: default_low_disk_penalty(),
         }
     }
 }
@@ -75,6 +96,7 @@ struct WinningCandidate<'a> {
     headroom: f64,
     locality_kind: LocalityScoreKind,
     primary_owner: Option<&'a NodeProfile>,
+    lan_git_source: Option<&'a str>,
 }
 
 pub struct SoftAffinityRouter {
@@ -115,9 +137,14 @@ impl SoftAffinityRouter {
         nodes: &[NodeProfile],
         req: &SubmitTaskRequest,
     ) -> bool {
-        nodes
-            .iter()
-            .any(|node| eligible(node, req, Availability::Potential))
+        nodes.iter().any(|node| {
+            eligible(
+                node,
+                req,
+                Availability::Potential,
+                self.weights.min_free_disk_gib,
+            )
+        })
     }
 
     pub fn select_node_excluding(
@@ -127,15 +154,44 @@ impl SoftAffinityRouter {
         task_id: &str,
         excluded_node_ids: &[String],
     ) -> Result<RouteDecision, RouteError> {
-        let mut any_online = false;
-
-        let primary_owner = req.project_id.as_ref().and_then(|proj| {
-            nodes.iter().find(|n| {
-                n.workspaces
+        self.match_node(nodes, req, task_id, excluded_node_ids)
+            .ok_or_else(|| {
+                if nodes
                     .iter()
-                    .any(|w| &w.project_id == proj && w.is_primary_worktree)
+                    .any(|n| n.online && !excluded_node_ids.contains(&n.node_id))
+                {
+                    RouteError::NoCapableNode(self.collect_rejection_summary(
+                        nodes,
+                        req,
+                        excluded_node_ids,
+                    ))
+                } else {
+                    RouteError::NoOnlineNodes
+                }
+            })
+    }
+
+    /// Mismatches are common during queue scans. Do not allocate a diagnostic
+    /// string per rejected worker when the caller only needs a match.
+    pub fn match_node(
+        &self,
+        nodes: &[NodeProfile],
+        req: &SubmitTaskRequest,
+        task_id: &str,
+        excluded_node_ids: &[String],
+    ) -> Option<RouteDecision> {
+        let primary_info = req.project_id.as_ref().and_then(|proj| {
+            nodes.iter().find_map(|n| {
+                let ws = n
+                    .workspaces
+                    .iter()
+                    .find(|w| &w.project_id == proj && w.is_primary_worktree)?;
+                let lan_url = ws.lan_git_url.as_deref().filter(|s| !s.trim().is_empty());
+                Some((n, lan_url))
             })
         });
+        let primary_owner = primary_info.map(|(n, _)| n);
+        let mut owner_prefixes: Option<Vec<[u8; 3]>> = None;
 
         let mut best: Option<WinningCandidate<'_>> = None;
 
@@ -143,8 +199,7 @@ impl SoftAffinityRouter {
             if !node.online || excluded_node_ids.contains(&node.node_id) {
                 continue;
             }
-            any_online = true;
-            if !eligible(node, req, Availability::Now) {
+            if !eligible(node, req, Availability::Now, self.weights.min_free_disk_gib) {
                 continue;
             }
 
@@ -157,6 +212,7 @@ impl SoftAffinityRouter {
             let headroom =
                 (cpu_free_ratio * 0.6 + slot_free_ratio * 0.4) * self.weights.load_headroom_weight;
             let mut score = headroom;
+            let mut lan_git_source = None;
 
             let locality_kind = if let Some(ref proj) = req.project_id {
                 if node
@@ -177,8 +233,11 @@ impl SoftAffinityRouter {
                     } else {
                         LocalityScoreKind::None
                     }
-                } else if let Some(owner) = primary_owner {
-                    if lan_source(owner, node, proj).is_some() {
+                } else if let Some((owner, owner_url)) = primary_info {
+                    if let Some(url) = owner_url
+                        .filter(|_| same_lan_with_cached_prefixes(owner, node, &mut owner_prefixes))
+                    {
+                        lan_git_source = Some(url);
                         let b = self.weights.same_lan_peer_bonus;
                         score += b;
                         LocalityScoreKind::LanGitWorktree(b)
@@ -200,6 +259,12 @@ impl SoftAffinityRouter {
                 LocalityScoreKind::None
             };
 
+            if !matches!(req.payload, orch_protocol::TaskPayload::AppAction { .. })
+                && node.metrics.free_disk_gib < self.weights.low_disk_threshold_gib
+            {
+                score -= self.weights.low_disk_penalty;
+            }
+
             let is_better = match &best {
                 None => true,
                 Some(cur) => {
@@ -208,6 +273,8 @@ impl SoftAffinityRouter {
                         diff > 0.0
                     } else if node.metrics.free_mem_mib != cur.node.metrics.free_mem_mib {
                         node.metrics.free_mem_mib > cur.node.metrics.free_mem_mib
+                    } else if node.metrics.free_disk_gib != cur.node.metrics.free_disk_gib {
+                        node.metrics.free_disk_gib > cur.node.metrics.free_disk_gib
                     } else {
                         node.node_id < cur.node.node_id
                     }
@@ -221,22 +288,12 @@ impl SoftAffinityRouter {
                     headroom,
                     locality_kind,
                     primary_owner,
+                    lan_git_source,
                 });
             }
         }
 
-        if let Some(win) = best {
-            Ok(self.materialize_winner(win, req, task_id))
-        } else if !any_online {
-            Err(RouteError::NoOnlineNodes)
-        } else {
-            // Format rejection diagnostics ONLY on the rare error path!
-            Err(RouteError::NoCapableNode(self.collect_rejection_summary(
-                nodes,
-                req,
-                excluded_node_ids,
-            )))
-        }
+        best.map(|win| self.materialize_winner(win, req, task_id))
     }
 
     fn materialize_winner(
@@ -256,7 +313,7 @@ impl SoftAffinityRouter {
                     workspace_path: ws.root_path.clone(),
                 }
             } else if let Some(owner) = win.primary_owner {
-                if let Some(source) = lan_source(owner, win.node, proj) {
+                if let Some(source) = win.lan_git_source {
                     let peer_probe_addr = owner.lan.peer_probe_port.and_then(|port| {
                         owner.lan.local_ips.first().map(|ip| format!("{ip}:{port}"))
                     });
@@ -288,23 +345,38 @@ impl SoftAffinityRouter {
             SyncPlan::StatelessScratch
         };
 
-        let loc_note = match win.locality_kind {
-            LocalityScoreKind::None => String::new(),
-            LocalityScoreKind::PrimaryLocal(b) => format!(", primary_local=+{b:.0}"),
-            LocalityScoreKind::PrimaryOverloaded(b) => format!(", primary_overloaded=+{b:.1}"),
-            LocalityScoreKind::LanGitWorktree(b) => format!(", lan_git_worktree=+{b:.0}"),
-            LocalityScoreKind::WarmCheckout(b) => format!(", warm_checkout=+{b:.0}"),
-            LocalityScoreKind::WanSnapshotPenalty(p) => format!(", wan_snapshot=-{p:.0}"),
-        };
+        use std::fmt::Write as _;
+        let mut explanation = String::with_capacity(96);
+        let _ = write!(
+            explanation,
+            "node={} score={:.1} (headroom=+{:.1}",
+            win.node.node_id, win.score, win.headroom
+        );
+        match win.locality_kind {
+            LocalityScoreKind::None => {}
+            LocalityScoreKind::PrimaryLocal(b) => {
+                let _ = write!(explanation, ", primary_local=+{b:.0}");
+            }
+            LocalityScoreKind::PrimaryOverloaded(b) => {
+                let _ = write!(explanation, ", primary_overloaded=+{b:.1}");
+            }
+            LocalityScoreKind::LanGitWorktree(b) => {
+                let _ = write!(explanation, ", lan_git_worktree=+{b:.0}");
+            }
+            LocalityScoreKind::WarmCheckout(b) => {
+                let _ = write!(explanation, ", warm_checkout=+{b:.0}");
+            }
+            LocalityScoreKind::WanSnapshotPenalty(p) => {
+                let _ = write!(explanation, ", wan_snapshot=-{p:.0}");
+            }
+        }
+        explanation.push(')');
 
         RouteDecision {
             target_node_id: win.node.node_id.clone(),
             score: win.score,
             sync_plan,
-            explanation: format!(
-                "node={} score={:.1} (headroom=+{:.1}{loc_note})",
-                win.node.node_id, win.score, win.headroom
-            ),
+            explanation,
         }
     }
 
@@ -339,6 +411,15 @@ impl SoftAffinityRouter {
                 reasons.push(format!("{}: missing tag '{tag}'", node.node_id));
                 continue;
             }
+            if !matches!(req.payload, orch_protocol::TaskPayload::AppAction { .. })
+                && node.metrics.free_disk_gib < self.weights.min_free_disk_gib
+            {
+                reasons.push(format!(
+                    "{}: insufficient disk ({} GiB < {} GiB)",
+                    node.node_id, node.metrics.free_disk_gib, self.weights.min_free_disk_gib
+                ));
+                continue;
+            }
             reasons.push(format!("{}: constraint/capacity mismatch", node.node_id));
         }
         reasons.join("; ")
@@ -355,46 +436,4 @@ impl SoftAffinityRouter {
         }
         self.default_wan_provider
     }
-}
-
-fn lan_source<'a>(owner: &'a NodeProfile, peer: &NodeProfile, project: &str) -> Option<&'a str> {
-    if !is_same_lan(owner, peer) {
-        return None;
-    }
-    owner
-        .workspaces
-        .iter()
-        .find(|w| w.is_primary_worktree && w.project_id == project)?
-        .lan_git_url
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-}
-
-/// Strictly checks co-located LAN membership via explicit `lan_segment_id` or RFC1918 private `/24` IPv4 subnet.
-pub fn is_same_lan(a: &NodeProfile, b: &NodeProfile) -> bool {
-    if a.node_id == b.node_id {
-        return true;
-    }
-    if !a.lan.lan_segment_id.is_empty() && a.lan.lan_segment_id == b.lan.lan_segment_id {
-        return true;
-    }
-    for ip_a in &a.lan.local_ips {
-        if let Some(prefix_a) = private_ipv4_24_prefix(ip_a) {
-            for ip_b in &b.lan.local_ips {
-                if private_ipv4_24_prefix(ip_b) == Some(prefix_a) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn private_ipv4_24_prefix(ip: &str) -> Option<[u8; 3]> {
-    let addr: Ipv4Addr = ip.parse().ok()?;
-    if !addr.is_private() {
-        return None;
-    }
-    let octets = addr.octets();
-    Some([octets[0], octets[1], octets[2]])
 }

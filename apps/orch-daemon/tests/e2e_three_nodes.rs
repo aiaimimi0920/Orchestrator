@@ -8,10 +8,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "suites/account_edits.rs"]
+mod account_edits;
+#[path = "suites/agent_sessions.rs"]
+mod agent_sessions;
+#[path = "suites/bootstrap.rs"]
+mod bootstrap;
 #[path = "suites/cancellation.rs"]
 mod cancellation;
 #[path = "suites/event_storage.rs"]
 mod event_storage;
+#[path = "suites/ipc.rs"]
+mod ipc;
 #[path = "suites/session_takeover.rs"]
 mod session_takeover;
 #[path = "suites/workflow_http.rs"]
@@ -118,7 +126,7 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
     let app_a_dir = tmp_root.join("AppA");
     std::fs::create_dir_all(&app_a_dir).unwrap();
     std::fs::write(app_a_dir.join("SYNC_PROOF.txt"), "lan-committed-source\n").unwrap();
-    let ipc_file = tmp_root.join("custom_app_ipc.json");
+    let (endpoint, ipc_receiver) = ipc::listen(&tmp_root);
     // This LAN fixture really checks out committed source on the peer. Only the
     // newly created temporary AppA repository is initialized, never the project.
     for args in [
@@ -168,7 +176,7 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
         app_id: "custom-render".into(),
         display_name: "Custom Render Tool".into(),
         trigger: GenericTriggerSpec::LocalIpc {
-            pipe_or_socket_path: ipc_file.to_string_lossy().to_string(),
+            pipe_or_socket_path: endpoint,
         },
     };
 
@@ -262,6 +270,16 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
     }
 
     // 3. Verify Least-Privilege Scoped MCP Share Token (`orch_mcp_...`)
+    for label in ["", "subagent:legacy"] {
+        let denied = client
+            .post(format!("{base_url}/v1/mcp/tokens"))
+            .bearer_auth(&admin_token)
+            .json(&json!({"label":label,"scopes":["tasks_read"],"ttl_secs":300}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status().as_u16(), 400);
+    }
     let share_tok: CreateMcpShareTokenResponse = client
         .post(format!("{base_url}/v1/mcp/tokens"))
         .bearer_auth(&admin_token)
@@ -345,7 +363,7 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
 
     // 4. Register Cloudflare R2 + 2 Google Drive accounts & verify 429 cooldown failover!
     let r2_secret = json!({
-        "account_id": "cf_demo_acct",
+        "account_id": "cf-demo-acct",
         "bucket": "orch-snapshots",
         "access_key_id": "AKIA_DEMO",
         "secret_access_key": "DO_NOT_LEAK_ROOT_R2_SECRET"
@@ -532,7 +550,7 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
     assert_eq!(t1_done.assigned_node_id.as_deref(), Some("windows-desktop"));
     assert_eq!(t1_done.state, TaskState::Succeeded);
 
-    // Approve Step 2 -> automatically routes to `windows-laptop` via `LanGitWorktree` and writes IPC file!
+    // Approve step 2: real IPC peer on the LAN worktree worker.
     let approved_t2: TaskRecord = client
         .post(format!("{base_url}/v1/tasks/{step2_id}/approve"))
         .bearer_auth(&admin_token)
@@ -555,15 +573,37 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
         Some(SyncPlan::LanGitWorktree { .. })
     ));
 
-    for _ in 0..40 {
-        if ipc_file.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(std::fs::read_to_string(&ipc_file)
+    let message = tokio::time::timeout(Duration::from_secs(8), ipc_receiver)
+        .await
         .unwrap()
-        .contains("finale"));
+        .unwrap();
+    assert_eq!(
+        message,
+        json!({"action":"export_scene","params":{"scene":"finale"}})
+    );
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let rec: TaskRecord = client
+                .get(format!("{base_url}/v1/tasks/{step2_id}"))
+                .bearer_auth(&admin_token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if rec.state.is_terminal() {
+                assert_eq!(rec.state, TaskState::Succeeded, "{:?}", rec.summary);
+                assert!(rec.summary.unwrap().contains("accepted"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     // 6. Verify both the hub cancellation and the worker's subprocess teardown.
     cancellation::verify_live_cancel(&client, &base_url, &admin_token).await;

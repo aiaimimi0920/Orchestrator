@@ -1,33 +1,51 @@
-use crate::{EntropyClock, HubStorage, NodeSignalSink, OrchestratorEngine};
-use orch_protocol::*;
-use orch_vault::{
-    constant_time_token_eq, format_amz_date_utc, generate_r2_presigned_url, R2CredentialConfig,
+use crate::{
+    account_change::AccountChange, EntropyClock, HubStorage, NodeSignalSink, OrchestratorEngine,
 };
+use orch_protocol::*;
+use orch_vault::{format_amz_date_utc, generate_r2_presigned_url, R2CredentialConfig};
+
+pub(super) fn zeroize_str(secret: &mut str) {
+    // SAFETY: Filling valid UTF-8 bytes with ASCII NUL (0x00) preserves valid UTF-8.
+    unsafe {
+        secret.as_bytes_mut().fill(0);
+    }
+    std::hint::black_box(secret);
+}
+
+/// Zeroizes decrypted secret plaintext on drop, including on early error returns.
+pub(super) struct ZeroizingSecret(pub(super) String);
+
+impl std::ops::Deref for ZeroizingSecret {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        zeroize_str(&mut self.0);
+    }
+}
+
+/// Local-only binding between a snapshot read and its subsequent writes.
+pub(super) struct AccountGeneration {
+    id: String,
+    revision: String,
+}
+
+impl AccountGeneration {
+    fn of(account: &orch_vault::EncryptedAccountRecord) -> Self {
+        Self {
+            id: account.account_id.clone(),
+            revision: account.credential_revision(),
+        }
+    }
+}
 
 impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N, C> {
-    pub fn create_mcp_share_token(
-        &self,
-        req: CreateMcpShareTokenRequest,
-    ) -> CreateMcpShareTokenResponse {
-        let tid = format!("mcp_{}", self.clock.random_hex(8));
-        self.vault
-            .mint_mcp_share_token(&tid, &req, self.clock.now_ms())
-    }
-
-    pub fn verify_mcp_bearer(
-        &self,
-        provided_token: &str,
-        admin_token: &str,
-    ) -> Option<Vec<McpTokenScope>> {
-        if constant_time_token_eq(provided_token, admin_token) {
-            return Some(vec![McpTokenScope::Admin]);
-        }
-        self.vault
-            .verify_mcp_share_token(provided_token, self.clock.now_ms())
-    }
-
     pub fn remove_account(&self, account_id: &str) -> Result<bool, String> {
-        self.storage.delete_account(account_id)
+        self.storage.delete_account(account_id, None)
     }
 
     pub fn mint_hub_snapshot_ticket_path(
@@ -41,8 +59,9 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         let exp = now + ttl_secs.clamp(60, 3600) * 1000;
         let m = method.to_ascii_uppercase();
         let sig = self.vault.sign_snapshot_ticket(&m, clean_key, exp);
+        let path = orch_vault::encode_object_path(clean_key);
         (
-            format!("/v1/snapshots/{clean_key}?method={m}&exp={exp}&sig={sig}"),
+            format!("/v1/snapshots/{path}?method={m}&exp={exp}&sig={sig}"),
             exp,
         )
     }
@@ -58,36 +77,27 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
             .verify_snapshot_ticket(method, object_key, exp_ms, sig, self.clock.now_ms())
     }
 
-    pub fn commit_oauth_access_token_lease(
-        &self,
-        account_id: &str,
-        req: AcquireLeaseRequest,
-        access_token: String,
-        expires_in_secs: u64,
-    ) -> Result<ShortLivedLeaseGrant, String> {
-        let now = self.clock.now_ms();
-        let Some(mut acc) = self.storage.get_account(account_id)? else {
-            return Err(format!("account '{account_id}' not found"));
-        };
-        acc.refresh_time_windows(now);
-        acc.quota_used = acc.quota_used.saturating_add(1);
-        let grant = ShortLivedLeaseGrant {
-            lease_id: format!("lease_{}", self.clock.random_hex(8)),
-            account_id: account_id.to_string(),
-            provider: req.provider,
-            scopes: req.scopes,
-            credential_kind: IssuedCredentialKind::OAuthAccessToken,
-            credential_value: access_token,
-            expires_at_ms: now + expires_in_secs.clamp(60, 7200) * 1000,
-        };
-        self.storage.upsert_account(&acc, now)?;
-        self.storage
-            .record_lease_audit(&grant, req.task_id.as_deref(), now)?;
-        Ok(grant)
-    }
-
     pub fn register_account(&self, req: RegisterAccountRequest) -> Result<AccountSummary, String> {
         let now = self.clock.now_ms();
+        let sealed = self.prepare_account(req, now)?;
+        if !self.storage.write_account(&sealed, now, false)? {
+            return Err("account registration not applied".into());
+        }
+        Ok(sealed.to_summary())
+    }
+
+    pub(super) fn prepare_account(
+        &self,
+        req: RegisterAccountRequest,
+        now: u64,
+    ) -> Result<orch_vault::EncryptedAccountRecord, String> {
+        if req.account_id.trim().is_empty() || req.secret_payload.trim().is_empty() {
+            return Err("account id and secret are required".into());
+        }
+        crate::oauth::google_form(&req.provider, &req.secret_payload)?;
+        if req.provider == AccountProvider::Cloudflare {
+            R2CredentialConfig::parse(&req.secret_payload).map_err(|e| e.to_string())?;
+        }
         let mut dek = [0u8; 32];
         let mut dek_nonce = [0u8; 12];
         let mut sec_nonce = [0u8; 12];
@@ -95,8 +105,7 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         self.clock.fill_entropy(&mut dek_nonce);
         self.clock.fill_entropy(&mut sec_nonce);
 
-        let sealed = self
-            .vault
+        self.vault
             .seal_account(
                 &req.account_id,
                 &req.label,
@@ -111,10 +120,7 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                 dek_nonce,
                 sec_nonce,
             )
-            .map_err(|e| e.to_string())?;
-        let summary = sealed.to_summary();
-        self.storage.upsert_account(&sealed, now)?;
-        Ok(summary)
+            .map_err(|e| e.to_string())
     }
 
     pub fn report_cooldown(
@@ -122,13 +128,15 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         req: ReportAccountCooldownRequest,
     ) -> Result<AccountSummary, String> {
         let now = self.clock.now_ms();
-        let Some(mut acc) = self.storage.get_account(&req.account_id)? else {
+        let Some(acc) = self.storage.get_account(&req.account_id)? else {
             return Err(format!("account '{}' not found", req.account_id));
         };
-        acc.refresh_time_windows(now);
-        acc.apply_cooldown(req.cooldown_secs, req.mark_unhealthy, now);
-        let summary = acc.to_summary();
-        self.storage.upsert_account(&acc, now)?;
+        let mut change = AccountChange::new(&acc, now);
+        change
+            .replacement
+            .apply_cooldown(req.cooldown_secs, req.mark_unhealthy, now);
+        let summary = change.replacement.to_summary();
+        self.storage.apply_account_change(change)?;
         Ok(summary)
     }
 
@@ -137,85 +145,95 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         req: AcquireLeaseRequest,
     ) -> Result<ShortLivedLeaseGrant, String> {
         self.acquire_lease_for_account(req, None)
+            .map(|(grant, _)| grant)
     }
 
     pub(super) fn acquire_lease_for_account(
         &self,
         req: AcquireLeaseRequest,
-        account_id: Option<&str>,
-    ) -> Result<ShortLivedLeaseGrant, String> {
+        expected: Option<&AccountGeneration>,
+    ) -> Result<(ShortLivedLeaseGrant, AccountGeneration), String> {
         let now = self.clock.now_ms();
-        let mut pool = match account_id {
-            Some(id) => self.storage.get_account(id)?.into_iter().collect(),
+        let pool = match expected {
+            Some(binding) => self.storage.get_account(&binding.id)?.into_iter().collect(),
             None => self.storage.list_accounts(Some(&req.provider))?,
         };
-        for acc in &mut pool {
-            acc.refresh_time_windows(now);
-        }
-        let selected_id = self
+        let selected = self
             .vault
             .select_pool_account(&pool, &req, now)
-            .map_err(|e| e.to_string())?
-            .account_id
-            .clone();
+            .map_err(|e| e.to_string())?;
+        let generation = AccountGeneration::of(selected);
+        if expected
+            .is_some_and(|old| old.id != generation.id || old.revision != generation.revision)
+        {
+            return Err("snapshot account changed during delivery".into());
+        }
+        // Even internal grants must authenticate the stored envelope before
+        // signing or charging. An incorrect restore key is not a usable account.
+        let raw = ZeroizingSecret(
+            self.vault
+                .open_secret(selected)
+                .map_err(|e| e.to_string())?,
+        );
+        if crate::oauth::google_form(&req.provider, &raw)?.is_some() {
+            return Err("Google OAuth refresh requires the HTTP lease endpoint".into());
+        }
+        self.issue_sync_grant(selected, req, now, &raw)
+            .map(|grant| (grant, generation))
+    }
 
-        let idx = pool
-            .iter()
-            .position(|a| a.account_id == selected_id)
-            .expect("selected exists");
+    pub(super) fn issue_sync_grant(
+        &self,
+        selected: &orch_vault::EncryptedAccountRecord,
+        req: AcquireLeaseRequest,
+        now: u64,
+        secret_raw: &str,
+    ) -> Result<ShortLivedLeaseGrant, String> {
         let lease_id = format!("lease_{}", self.clock.random_hex(8));
 
-        let grant = if req.provider == AccountProvider::Cloudflare && req.object_key.is_some() {
-            let secret_raw = self
-                .vault
-                .open_secret(&pool[idx])
-                .map_err(|e| e.to_string())?;
-            if let Ok(r2_cfg) = serde_json::from_str::<R2CredentialConfig>(&secret_raw) {
-                let method = if req
-                    .scopes
-                    .iter()
-                    .any(|s| s.contains("write") || s.contains("put"))
-                {
-                    "PUT"
+        let grant = if let (AccountProvider::Cloudflare, Some(key)) =
+            (&req.provider, req.object_key.as_deref())
+        {
+            let r2_cfg = R2CredentialConfig::parse(secret_raw)
+                .map_err(|e| e.to_string())?
+                .ok_or("object lease requires R2 credentials")?;
+            let method = req.snapshot_method().ok_or("expected one snapshot scope")?;
+            // Dynamic live UTC `X-Amz-Date` derived from `now`!
+            let amz_date = format_amz_date_utc(now);
+            let physical = self
+                .snapshot_workspace
+                .as_deref()
+                .map(|ws| crate::workspace_object_key(ws, key))
+                .transpose()?;
+            let url = generate_r2_presigned_url(
+                &r2_cfg,
+                method,
+                physical.as_deref().unwrap_or(key),
+                &amz_date,
+                req.ttl_secs,
+            )
+            .map_err(|e| e.to_string())?;
+            ShortLivedLeaseGrant {
+                lease_id,
+                account_id: selected.account_id.clone(),
+                provider: AccountProvider::Cloudflare,
+                scopes: req.scopes.clone(),
+                credential_kind: if method == "PUT" {
+                    IssuedCredentialKind::PresignedUploadUrl
                 } else {
-                    "GET"
-                };
-                // Dynamic live UTC `X-Amz-Date` derived from `now`!
-                let amz_date = format_amz_date_utc(now);
-                let url = generate_r2_presigned_url(
-                    &r2_cfg,
-                    method,
-                    req.object_key.as_deref().unwrap_or("snapshots/blob.json"),
-                    &amz_date,
-                    req.ttl_secs,
-                )
-                .map_err(|e| e.to_string())?;
-                ShortLivedLeaseGrant {
-                    lease_id,
-                    account_id: pool[idx].account_id.clone(),
-                    provider: AccountProvider::Cloudflare,
-                    scopes: req.scopes.clone(),
-                    credential_kind: if method == "PUT" {
-                        IssuedCredentialKind::PresignedUploadUrl
-                    } else {
-                        IssuedCredentialKind::PresignedDownloadUrl
-                    },
-                    credential_value: url,
-                    expires_at_ms: now + req.ttl_secs.clamp(60, 3600) * 1000,
-                }
-            } else {
-                self.vault
-                    .mint_scoped_lease_token(&lease_id, &pool[idx], &req, now)
+                    IssuedCredentialKind::PresignedDownloadUrl
+                },
+                credential_value: url,
+                expires_at_ms: now + req.ttl_secs.clamp(60, 3600) * 1000,
             }
         } else {
             self.vault
-                .mint_scoped_lease_token(&lease_id, &pool[idx], &req, now)
+                .mint_scoped_lease_token(&lease_id, selected, &req, now)
         };
 
-        pool[idx].quota_used = pool[idx].quota_used.saturating_add(1);
-        self.storage.upsert_account(&pool[idx], now)?;
-        self.storage
-            .record_lease_audit(&grant, req.task_id.as_deref(), now)?;
+        self.storage.apply_account_change(
+            AccountChange::new(selected, now).charge(&grant, req.task_id.as_deref()),
+        )?;
         Ok(grant)
     }
 
@@ -224,24 +242,36 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         &self,
         req: AcquireLeaseRequest,
         live: bool,
-    ) -> Result<Option<ShortLivedLeaseGrant>, String> {
+    ) -> Result<Option<(ShortLivedLeaseGrant, AccountGeneration)>, String> {
         let mut pool = self.storage.list_accounts(Some(&req.provider))?;
         let now = self.clock.now_ms();
         let mut selection = req.clone();
+        // Selection checks the union of permissions. The actual GET and PUT
+        // are issued as separate, single-scope grants.
+        selection.object_key = None;
         if live {
             selection.scopes.push("snapshot:write".into());
         }
-        for acc in &mut pool {
-            acc.refresh_time_windows(now);
-        }
         loop {
-            let Ok(chosen) = self.vault.select_pool_account(&pool, &selection, now) else {
-                return Ok(None);
+            let chosen = match self.vault.select_pool_account(&pool, &selection, now) {
+                Ok(chosen) => chosen,
+                Err(orch_vault::VaultError::NoAvailableAccount(_)) => return Ok(None),
+                Err(err) => return Err(err.to_string()),
             };
             let id = chosen.account_id.clone();
-            let raw = self.vault.open_secret(chosen).map_err(|e| e.to_string())?;
-            if serde_json::from_str::<R2CredentialConfig>(&raw).is_ok() {
-                return self.acquire_lease_for_account(req, Some(&id)).map(Some);
+            let raw = ZeroizingSecret(self.vault.open_secret(chosen).map_err(|e| e.to_string())?);
+            if R2CredentialConfig::parse(&raw)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                let single = std::slice::from_ref(chosen);
+                let verified = self
+                    .vault
+                    .select_pool_account(single, &req, now)
+                    .map_err(|e| e.to_string())?;
+                let binding = AccountGeneration::of(verified);
+                let grant = self.issue_sync_grant(verified, req, now, &raw)?;
+                return Ok(Some((grant, binding)));
             }
             // A generic Cloudflare token is not a snapshot URL; do not charge a lease for it.
             pool.retain(|acc| acc.account_id != id);

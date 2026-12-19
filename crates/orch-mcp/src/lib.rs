@@ -10,28 +10,104 @@
 //! - Fine-grained `McpTokenScope` authorization.
 
 use orch_protocol::{
-    AccountSummary, AcquireLeaseRequest, ApproveTaskRequest, McpTokenScope, NodeProfile,
-    ReportAccountCooldownRequest, ShortLivedLeaseGrant, SubmitTaskRequest,
-    SubmitWorkflowDagRequest, SubmitWorkflowDagResponse, TaskEvent, TaskRecord,
+    AccountSummary, AcquireLeaseRequest, AgentRoleTemplate, ApproveTaskRequest, ChildTaskSummary,
+    ContinueTaskRequest, LoomDomainEntry, McpTokenScope, NodeProfile, ReportAccountCooldownRequest,
+    RequestTaskInputRequest, ShortLivedLeaseGrant, SubmitTaskRequest, SubmitWorkflowDagRequest,
+    SubmitWorkflowDagResponse, TaskEvent, TaskRecord, TurnAction, TurnActionRequest, TurnReceipt,
+    TurnTarget,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
+pub fn is_read_only_mcp_request(req: &JsonRpcRequest) -> bool {
+    if req.method != "tools/call" {
+        return true;
+    }
+    match req.params.get("name").and_then(Value::as_str) {
+        Some(
+            "nodes_list" | "looms_list" | "tasks_list" | "tasks_status" | "accounts_list_pools",
+        ) => true,
+        Some("tasks_submit" | "workflows_submit") => req
+            .params
+            .get("arguments")
+            .and_then(|a| a.get("action"))
+            .and_then(Value::as_str)
+            .is_some_and(|act| act == "lookup"),
+        _ => false,
+    }
+}
+
 pub type McpScope = McpTokenScope;
+
+/// Keep issuance and submission checks tied to a single permission set.
+pub const AGENT_SCOPES: &[McpScope] = &[
+    McpScope::NodesRead,
+    McpScope::TasksRead,
+    McpScope::TasksWrite,
+];
+
+fn may_delegate_agent(granted: &[McpScope]) -> bool {
+    AGENT_SCOPES.iter().all(|scope| has_scope(granted, scope))
+}
 
 pub trait McpBackend {
     fn list_nodes(&self) -> Result<Vec<NodeProfile>, String>;
+    fn supports_loom_domains(&self) -> bool {
+        false
+    }
+    fn list_loom_domains(&self) -> Result<Vec<LoomDomainEntry>, String> {
+        Ok(Vec::new())
+    }
     fn list_tasks(&self, limit: usize) -> Result<Vec<TaskRecord>, String>;
     fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, String>;
     fn get_task_events(&self, task_id: &str, after_seq: u64) -> Result<Vec<TaskEvent>, String>;
+    fn task_event_page(
+        &self,
+        task_id: &str,
+        after_seq: u64,
+        limit: orch_protocol::EventLimit,
+    ) -> Result<orch_protocol::EventPage, String> {
+        self.get_task_events(task_id, after_seq)
+            .map(|events| limit.page(after_seq, events))
+    }
+    fn list_child_tasks(&self, _parent_task_id: &str) -> Result<Vec<ChildTaskSummary>, String> {
+        Ok(Vec::new())
+    }
     fn dispatch_task(&self, req: SubmitTaskRequest) -> Result<TaskRecord, String>;
     fn submit_workflow_dag(
         &self,
         req: SubmitWorkflowDagRequest,
     ) -> Result<SubmitWorkflowDagResponse, String>;
     fn approve_task(&self, task_id: &str, req: ApproveTaskRequest) -> Result<TaskRecord, String>;
+    fn request_task_input(
+        &self,
+        _task_id: &str,
+        _req: RequestTaskInputRequest,
+    ) -> Result<TaskRecord, String> {
+        Err("request_task_input not supported by this backend".into())
+    }
+    fn continue_task(
+        &self,
+        _task_id: &str,
+        _req: ContinueTaskRequest,
+    ) -> Result<TaskRecord, String> {
+        Err("continue_task not supported by this backend".into())
+    }
+    fn request_terminal_snapshot(&self, _task_id: &str, _lines: u32) -> Result<TaskRecord, String> {
+        Err("request_terminal_snapshot not supported by this backend".into())
+    }
+    fn interrupt_task_turn(&self, _task_id: &str) -> Result<TaskRecord, String> {
+        Err("interrupt_task_turn not supported by this backend".into())
+    }
+    fn apply_turn_action(
+        &self,
+        _task_id: &str,
+        _req: TurnActionRequest,
+    ) -> Result<TurnReceipt, String> {
+        Err("apply_turn_action not supported by this backend".into())
+    }
     fn cancel_task(&self, task_id: &str) -> Result<bool, String>;
     fn list_accounts(&self) -> Result<Vec<AccountSummary>, String>;
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<ShortLivedLeaseGrant, String>;
@@ -95,7 +171,27 @@ pub fn handle_mcp_request<B: McpBackend>(
     granted_scopes: &[McpScope],
     req: JsonRpcRequest,
 ) -> Option<JsonRpcResponse> {
+    // Scopes alone cannot identify the owner of a recoverable submission.
+    handle_authorized_request(backend, granted_scopes, req, None)
+}
+
+pub fn handle_authorized_request<B: McpBackend>(
+    backend: &B,
+    granted_scopes: &[McpScope],
+    req: JsonRpcRequest,
+    submissions: Option<&dyn SubmissionBackend>,
+) -> Option<JsonRpcResponse> {
     let id = req.id?;
+    if !(id.is_i64() || id.is_u64() || id.is_string()) {
+        return Some(JsonRpcResponse::err(
+            Value::Null,
+            -32600,
+            "invalid request id",
+        ));
+    }
+    if req.jsonrpc != "2.0" || (!req.params.is_null() && !req.params.is_object()) {
+        return Some(JsonRpcResponse::err(id, -32600, "invalid MCP request"));
+    }
 
     match req.method.as_str() {
         "initialize" => Some(JsonRpcResponse::ok(
@@ -124,7 +220,7 @@ pub fn handle_mcp_request<B: McpBackend>(
                 .unwrap_or("all");
             Some(JsonRpcResponse::ok(
                 id,
-                json!({ "tools": build_tool_catalog(category_filter, granted_scopes) }),
+                json!({ "tools": build_tool_catalog(category_filter, granted_scopes, backend.supports_loom_domains(), submissions.is_some()) }),
             ))
         }
         "prompts/list" => Some(JsonRpcResponse::ok(
@@ -143,6 +239,11 @@ pub fn handle_mcp_request<B: McpBackend>(
             }),
         )),
         "prompts/get" => {
+            let workflow_tool = if submissions.is_some() {
+                "`workflows_submit` with a fresh random 32-character lowercase hex key; if the response is lost, look up the same key"
+            } else {
+                "`workflows_submit_dag`"
+            };
             let project_id = req
                 .params
                 .pointer("/arguments/project_id")
@@ -162,32 +263,53 @@ pub fn handle_mcp_request<B: McpBackend>(
                         "content": {
                             "type": "text",
                             "text": format!(
-                                "First call `nodes_list` to inspect which machine holds the primary worktree for `{project_id}` and which coding agents are installed. Then submit a DAG via `workflows_submit_dag` to accomplish: {goal}. Prefer `prefer_local` affinity so code, assets, and builds stay on the primary machine unless OS/load constraints require cross-node fallback."
+                                "First call `nodes_list` to inspect which machine holds the primary worktree for `{project_id}` and which coding agents are installed. Then submit a DAG via {workflow_tool} to accomplish: {goal}. Prefer `prefer_local` affinity so code, assets, and builds stay on the primary machine unless OS/load constraints require cross-node fallback."
                             )
                         }
                     }]
                 }),
             ))
         }
-        "resources/list" => Some(JsonRpcResponse::ok(
-            id,
-            json!({
-                "resources": [
-                    {
-                        "uri": "orch://topology/nodes",
-                        "name": "Authenticated Worker Machines",
-                        "mimeType": "application/json",
-                        "description": "Live inventory of paired PCs, workspaces, agents, and local apps."
-                    },
-                    {
-                        "uri": "orch://accounts/pools",
-                        "name": "Reusable Platform Account Pools",
-                        "mimeType": "application/json",
-                        "description": "Google, Google Drive, and Cloudflare pooled accounts, quotas, and cooldowns."
-                    }
-                ]
-            }),
-        )),
+        "resources/list" => {
+            let mut resources = vec![
+                json!({
+                    "uri": "orch://topology/nodes",
+                    "name": "Authenticated Worker Machines",
+                    "mimeType": "application/json",
+                    "description": "Live inventory of paired PCs, workspaces, agents, and local apps."
+                }),
+                json!({
+                    "uri": "orch://accounts/pools",
+                    "name": "Reusable Platform Account Pools",
+                    "mimeType": "application/json",
+                    "description": "Google, Google Drive, and Cloudflare pooled accounts, quotas, and cooldowns."
+                }),
+                json!({
+                    "uri": "orch://templates/roles",
+                    "name": "Built-in Coding Agent Role Templates",
+                    "mimeType": "application/json",
+                    "description": "Herdr-style specialized role presets (reviewer, investigator, implementer, verifier)."
+                }),
+            ];
+            resources.retain(|resource| match resource["uri"].as_str() {
+                Some("orch://topology/nodes") => has_scope(granted_scopes, &McpScope::NodesRead),
+                Some("orch://accounts/pools") => has_scope(granted_scopes, &McpScope::AccountsRead),
+                Some("orch://templates/roles") => {
+                    has_scope(granted_scopes, &McpScope::TasksRead)
+                        || has_scope(granted_scopes, &McpScope::TasksWrite)
+                }
+                _ => false,
+            });
+            if backend.supports_loom_domains() && has_scope(granted_scopes, &McpScope::NodesRead) {
+                resources.push(json!({
+                    "uri": "orch://topology/looms",
+                    "name": "Enrolled Loom Domains (Read-Only)",
+                    "mimeType": "application/json",
+                    "description": "Read-only Loom registration records and device/app resource catalogs for this account."
+                }));
+            }
+            Some(JsonRpcResponse::ok(id, json!({ "resources": resources })))
+        }
         "resources/read" => {
             let uri = req
                 .params
@@ -217,6 +339,28 @@ pub fn handle_mcp_request<B: McpBackend>(
                         Err(e) => Some(JsonRpcResponse::err(id, -32000, e)),
                     }
                 }
+                "orch://topology/looms" if backend.supports_loom_domains() => {
+                    if !has_scope(granted_scopes, &McpScope::NodesRead) {
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32003,
+                            "missing scope: nodes_read",
+                        ));
+                    }
+                    match backend.list_loom_domains() {
+                        Ok(looms) => Some(JsonRpcResponse::ok(
+                            id,
+                            json!({
+                                "contents": [{
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": serde_json::to_string_pretty(&looms).unwrap_or_default()
+                                }]
+                            }),
+                        )),
+                        Err(e) => Some(JsonRpcResponse::err(id, -32000, e)),
+                    }
+                }
                 "orch://accounts/pools" => {
                     if !has_scope(granted_scopes, &McpScope::AccountsRead) {
                         return Some(JsonRpcResponse::err(
@@ -239,6 +383,36 @@ pub fn handle_mcp_request<B: McpBackend>(
                         Err(e) => Some(JsonRpcResponse::err(id, -32000, e)),
                     }
                 }
+                "orch://templates/roles" => {
+                    if !has_scope(granted_scopes, &McpScope::TasksRead)
+                        && !has_scope(granted_scopes, &McpScope::TasksWrite)
+                    {
+                        return Some(JsonRpcResponse::err(
+                            id,
+                            -32003,
+                            "missing scope: tasks_read",
+                        ));
+                    }
+                    let roles = [
+                        AgentRoleTemplate::Reviewer,
+                        AgentRoleTemplate::Investigator,
+                        AgentRoleTemplate::Implementer,
+                        AgentRoleTemplate::Verifier,
+                    ]
+                    .into_iter()
+                    .map(|r| json!({ "role": r.as_str(), "instructions": r.instructions() }))
+                    .collect::<Vec<_>>();
+                    Some(JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": serde_json::to_string_pretty(&roles).unwrap_or_default()
+                            }]
+                        }),
+                    ))
+                }
                 _ => Some(JsonRpcResponse::err(
                     id,
                     -32602,
@@ -247,20 +421,30 @@ pub fn handle_mcp_request<B: McpBackend>(
             }
         }
         "tools/call" => {
-            let tool_name = match req.params.get("name").and_then(|v| v.as_str()) {
-                Some(n) => n,
-                None => return Some(JsonRpcResponse::err(id, -32602, "missing tool 'name'")),
+            let mut params = match req.params {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
             };
-            let args = req
-                .params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(Value::String(tool_name)) = params.remove("name") else {
+                return Some(JsonRpcResponse::err(id, -32602, "missing tool 'name'"));
+            };
+            let args = params
+                .remove("arguments")
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            if matches!(tool_name.as_str(), "tasks_submit" | "workflows_submit") {
+                return Some(submission::call(
+                    submissions,
+                    granted_scopes,
+                    id,
+                    &tool_name,
+                    args,
+                ));
+            }
             Some(dispatch_tool_call(
                 backend,
                 granted_scopes,
                 id,
-                tool_name,
+                &tool_name,
                 args,
             ))
         }
@@ -272,336 +456,18 @@ pub fn handle_mcp_request<B: McpBackend>(
     }
 }
 
-fn dispatch_tool_call<B: McpBackend>(
-    backend: &B,
-    scopes: &[McpScope],
-    id: Value,
-    name: &str,
-    args: Value,
-) -> JsonRpcResponse {
-    match name {
-        "nodes_list" => {
-            if !has_scope(scopes, &McpScope::NodesRead) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: nodes_read");
-            }
-            wrap_tool_result(id, backend.list_nodes())
-        }
-        "tasks_list" => {
-            if !has_scope(scopes, &McpScope::TasksRead) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: tasks_read");
-            }
-            let limit = match args.get("limit") {
-                None => 20,
-                Some(n) => match n.as_u64() {
-                    Some(n) => n.clamp(1, 200) as usize,
-                    None => {
-                        return JsonRpcResponse::err(
-                            id,
-                            -32602,
-                            "limit must be a non-negative integer",
-                        )
-                    }
-                },
-            };
-            wrap_tool_result(
-                id,
-                backend
-                    .list_tasks(limit)
-                    .map(|tasks| tasks.into_iter().map(task_view).collect::<Vec<_>>()),
-            )
-        }
-        "tasks_status" => {
-            if !has_scope(scopes, &McpScope::TasksRead) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: tasks_read");
-            }
-            let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) else {
-                return JsonRpcResponse::err(id, -32602, "missing 'task_id'");
-            };
-            let after_seq = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-            match (
-                backend.get_task(task_id),
-                backend.get_task_events(task_id, after_seq),
-            ) {
-                (Ok(Some(task)), Ok(events)) => {
-                    wrap_tool_result(id, Ok(json!({ "task": task_view(task), "events": events })))
-                }
-                (Ok(None), _) => {
-                    JsonRpcResponse::err(id, -32004, format!("task not found: {task_id}"))
-                }
-                (Err(e), _) | (_, Err(e)) => JsonRpcResponse::err(id, -32000, e),
-            }
-        }
-        "tasks_dispatch" => {
-            if !has_scope(scopes, &McpScope::TasksWrite) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: tasks_write");
-            }
-            let parsed: SubmitTaskRequest = match serde_json::from_value(args) {
-                Ok(r) => r,
-                Err(e) => {
-                    return JsonRpcResponse::err(id, -32602, format!("invalid task spec: {e}"))
-                }
-            };
-            wrap_tool_result(id, backend.dispatch_task(parsed).map(task_view))
-        }
-        "workflows_submit_dag" => {
-            if !has_scope(scopes, &McpScope::TasksWrite) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: tasks_write");
-            }
-            let parsed: SubmitWorkflowDagRequest = match serde_json::from_value(args) {
-                Ok(r) => r,
-                Err(e) => {
-                    return JsonRpcResponse::err(id, -32602, format!("invalid DAG spec: {e}"))
-                }
-            };
-            wrap_tool_result(
-                id,
-                backend.submit_workflow_dag(parsed).map(|mut dag| {
-                    dag.tasks = dag.tasks.into_iter().map(task_view).collect();
-                    dag
-                }),
-            )
-        }
-        "tasks_approve" => {
-            if !has_scope(scopes, &McpScope::TasksApprove) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: tasks_approve");
-            }
-            #[derive(Deserialize)]
-            struct Approval {
-                task_id: String,
-                #[serde(flatten)]
-                decision: ApproveTaskRequest,
-            }
-            match serde_json::from_value::<Approval>(args) {
-                Ok(input) => wrap_tool_result(
-                    id,
-                    backend
-                        .approve_task(&input.task_id, input.decision)
-                        .map(task_view),
-                ),
-                Err(error) => {
-                    JsonRpcResponse::err(id, -32602, format!("invalid approval: {error}"))
-                }
-            }
-        }
-        "tasks_cancel" => {
-            if !has_scope(scopes, &McpScope::TasksWrite) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: tasks_write");
-            }
-            let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) else {
-                return JsonRpcResponse::err(id, -32602, "missing 'task_id'");
-            };
-            wrap_tool_result(
-                id,
-                backend
-                    .cancel_task(task_id)
-                    .map(|cancelled| json!({ "task_id": task_id, "cancelled": cancelled })),
-            )
-        }
-        "accounts_list_pools" => {
-            if !has_scope(scopes, &McpScope::AccountsRead) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: accounts_read");
-            }
-            wrap_tool_result(id, backend.list_accounts())
-        }
-        "accounts_acquire_lease" => {
-            if !has_scope(scopes, &McpScope::AccountsLease) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: accounts_lease");
-            }
-            let parsed: AcquireLeaseRequest = match serde_json::from_value(args) {
-                Ok(r) => r,
-                Err(e) => {
-                    return JsonRpcResponse::err(id, -32602, format!("invalid lease spec: {e}"))
-                }
-            };
-            wrap_tool_result(id, backend.acquire_lease(parsed))
-        }
-        "accounts_report_cooldown" => {
-            if !has_scope(scopes, &McpScope::AccountsLease) {
-                return JsonRpcResponse::err(id, -32003, "missing scope: accounts_lease");
-            }
-            let parsed: ReportAccountCooldownRequest = match serde_json::from_value(args) {
-                Ok(r) => r,
-                Err(e) => {
-                    return JsonRpcResponse::err(id, -32602, format!("invalid cooldown spec: {e}"))
-                }
-            };
-            wrap_tool_result(id, backend.report_account_cooldown(parsed))
-        }
-        _ => JsonRpcResponse::err(id, -32602, format!("unknown tool: {name}")),
-    }
-}
-
-/// Task inspection and dispatch receipts are not credential issuance endpoints.
-fn task_view(mut task: TaskRecord) -> TaskRecord {
-    for grant in &mut task.granted_leases {
-        grant.credential_value.clear();
-    }
-    task
-}
-
-fn wrap_tool_result<T: Serialize>(id: Value, res: Result<T, String>) -> JsonRpcResponse {
-    match res {
-        Ok(val) => JsonRpcResponse::ok(
-            id,
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                }],
-                "isError": false
-            }),
-        ),
-        Err(err_msg) => JsonRpcResponse::ok(
-            id,
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": err_msg
-                }],
-                "isError": true
-            }),
-        ),
-    }
-}
+mod submission;
+pub use submission::SubmissionBackend;
+mod tools;
+use tools::dispatch_tool_call;
 
 fn has_scope(granted: &[McpScope], required: &McpScope) -> bool {
     granted.iter().any(|s| s.allows(required))
 }
 
 mod catalog;
+mod turn_action;
 use catalog::build_tool_catalog;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct DummyBackend;
-    impl McpBackend for DummyBackend {
-        fn list_nodes(&self) -> Result<Vec<NodeProfile>, String> {
-            Ok(vec![])
-        }
-        fn list_tasks(&self, _limit: usize) -> Result<Vec<TaskRecord>, String> {
-            Ok(vec![])
-        }
-        fn get_task(&self, _task_id: &str) -> Result<Option<TaskRecord>, String> {
-            Ok(None)
-        }
-        fn get_task_events(
-            &self,
-            _task_id: &str,
-            _after_seq: u64,
-        ) -> Result<Vec<TaskEvent>, String> {
-            Ok(vec![])
-        }
-        fn dispatch_task(&self, _req: SubmitTaskRequest) -> Result<TaskRecord, String> {
-            Err("no nodes".into())
-        }
-        fn submit_workflow_dag(
-            &self,
-            _req: SubmitWorkflowDagRequest,
-        ) -> Result<SubmitWorkflowDagResponse, String> {
-            Err("no nodes".into())
-        }
-        fn approve_task(
-            &self,
-            _task_id: &str,
-            req: ApproveTaskRequest,
-        ) -> Result<TaskRecord, String> {
-            Err(format!("received approved={}", req.approved))
-        }
-        fn cancel_task(&self, _task_id: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-        fn list_accounts(&self) -> Result<Vec<AccountSummary>, String> {
-            Ok(vec![])
-        }
-        fn acquire_lease(&self, _req: AcquireLeaseRequest) -> Result<ShortLivedLeaseGrant, String> {
-            Err("empty pool".into())
-        }
-        fn report_account_cooldown(
-            &self,
-            _req: ReportAccountCooldownRequest,
-        ) -> Result<AccountSummary, String> {
-            Err("not found".into())
-        }
-    }
-
-    #[test]
-    fn approval_requires_an_explicit_boolean_even_with_scope() {
-        let call = |args| {
-            dispatch_tool_call(
-                &DummyBackend,
-                &[McpScope::TasksApprove],
-                json!(1),
-                "tasks_approve",
-                args,
-            )
-        };
-        for args in [
-            json!({"task_id":"t"}),
-            json!({"task_id":"t","approved":"false"}),
-            json!({"task_id":"t","approved":null}),
-        ] {
-            assert_eq!(call(args).error.unwrap().code, -32602);
-        }
-        for decision in [true, false] {
-            let result = call(json!({"task_id":"t","approved":decision}))
-                .result
-                .unwrap();
-            assert_eq!(
-                result["content"][0]["text"],
-                format!("received approved={decision}")
-            );
-        }
-    }
-
-    #[test]
-    fn mcp_enforces_scopes_and_supports_prompts() {
-        let backend = DummyBackend;
-        let init_resp = handle_mcp_request(
-            &backend,
-            &[McpScope::NodesRead],
-            JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(json!(1)),
-                method: "tools/list".into(),
-                params: json!({ "category": "nodes" }),
-            },
-        )
-        .unwrap();
-        let tools = init_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 1);
-
-        let prompts_resp = handle_mcp_request(
-            &backend,
-            &[McpScope::NodesRead],
-            JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(json!(2)),
-                method: "prompts/list".into(),
-                params: json!({}),
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            prompts_resp.result.unwrap()["prompts"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let denied = handle_mcp_request(
-            &backend,
-            &[McpScope::NodesRead],
-            JsonRpcRequest {
-                jsonrpc: "2.0".into(),
-                id: Some(json!(3)),
-                method: "tools/call".into(),
-                params: json!({ "name": "tasks_approve", "arguments": { "task_id": "t1", "approved": true } }),
-            },
-        )
-        .unwrap();
-        assert_eq!(denied.error.unwrap().code, -32003);
-    }
-}
+mod tests;

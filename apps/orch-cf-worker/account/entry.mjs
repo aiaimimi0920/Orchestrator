@@ -1,0 +1,104 @@
+import {authHeaders,bindingStatusEnabled,catalogPreview,configuration,error,json,receiptPreview} from './identity.mjs';
+import {authRoute,session} from './session.mjs';
+import {workspaceRequest} from './workspace.mjs';
+import {enroll,queryBindingStatus,reconcileWorkspaceBindings} from './enrollment.mjs';
+import {readBoundedBytes} from './bounded-body.mjs';
+import {CATALOG_LIMIT,RECEIPT_LIMIT} from './catalog-sync.mjs';
+export {BrowserGrant} from './session.mjs';
+export {AccountHub} from './workspace.mjs';
+// Keep old instances intact across migration, but expose no public route to them.
+export {HubCoordinatorDo} from '../build/worker/shim.mjs';
+const releaseId=typeof __ORCH_RELEASE_ID__==='string'?__ORCH_RELEASE_ID__:undefined;
+
+async function route(req,env) {
+  const url=new URL(req.url), path=url.pathname;
+  const cfg=configuration(env);
+  if(path==='/v1/health' && req.method==='GET') return json({status:'ok',edition:'cloudflare_edge',
+    auth:'naccount',login_configured:!!cfg,releaseId}); // no tenant occupancy or identity
+  if(path==='/mcp') return error('请使用工作区的 MCP 地址和受限令牌。',401);
+  if((path==='/' || path==='/index.html') && ['GET','HEAD'].includes(req.method)) {
+    const res=await env.ASSETS.fetch(req);
+    const out=new Response(res.body,res);
+    for(const [k,v] of Object.entries(authHeaders)) out.headers.set(k,v);
+    // no-referrer on the form's document makes Chromium send Origin:null
+    // on same-origin navigation POST. Keep strict Origin checks at the BFF.
+    out.headers.set('Referrer-Policy','same-origin');
+    out.headers.set('Content-Security-Policy',"frame-ancestors 'none'");
+    return out;
+  }
+  if(!cfg || url.origin!==cfg.origin) {
+    if(path==='/auth/session' && req.method==='GET') return json({mode:'naccount',configured:false,session:null});
+    return cfg?error('请使用已登记的工作区域名。',421):error('NAccount 登录未配置。',503);
+  }
+  if(path.startsWith('/auth/')) return authRoute(req,env,cfg);
+  if(req.headers.has('X-Orch-Hub-Id') || req.headers.has('X-Orch-Owner')) return error('不接受客户端指定资源归属。',403);
+  if(path==='/v1/loom/enroll') {
+    if(req.method!=='POST' || url.search) return error('未知的 Loom 登记请求。',404);
+    return enroll(req,env,cfg);
+  }
+  if(path.startsWith('/v1/')) {
+    const s=await session(req,env,cfg);
+    if(!s) return error('请先登录 NAccount。',401);
+    if(req.headers.get('X-Orch-Session')!==s.guard ||
+      (!['GET','HEAD'].includes(req.method) && req.headers.get('Origin')!==cfg.origin))
+      return error('当前账号或请求来源已变更，请重新进入工作区。',403);
+    if(path==='/v1/nodes/ws' || path==='/v1/pairing/complete') return error('请使用设备接入地址。',404);
+    if(bindingStatusEnabled(cfg,env)) {
+      if(path==='/v1/looms' && req.method==='GET') {
+        const rec=await reconcileWorkspaceBindings(env,cfg,s.workspace);
+        if(!rec.ok) return error('无法复核 Loom 绑定状态，请稍后重试。',503);
+      } else {
+        const targetLoom=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(?:resources|access\/[1-9]\d{0,15})$/.exec(path);
+        if(targetLoom) {
+          const check=await queryBindingStatus(env,cfg,s.workspace,targetLoom[1]);
+          if(check.observation==='revoked')
+            return path.endsWith('/resources')?error('not found',404):error('该 Loom 绑定已在 NAccount 撤销。',403);
+          if(check.observation==='not_found')
+            return error(path.endsWith('/resources')?'not found':'未登记。',404);
+          if(check.observation==='denied') {
+            if(req.method!=='DELETE') return error('该 Loom 绑定当前未获 NAccount 授权。',403);
+          } else if(check.observation!=='active') {
+            return error('无法复核 Loom 绑定状态，请稍后重试。',503);
+          }
+        }
+      }
+    }
+    return workspaceRequest(req,env,s.workspace,path,true);
+  }
+  const machine=/^\/w\/([a-f0-9]{64})(\/.*)$/.exec(path);
+  if(machine) {
+    const [,id,rest]=machine;
+    const syncMatch=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt)$/.exec(rest);
+    const publish=req.method==='PUT' && syncMatch?.[2]==='publish';
+    const receipt=receiptPreview(cfg,env) && req.method==='POST' && syncMatch?.[2]==='receipt';
+    if(catalogPreview(cfg) && !url.search && (publish || receipt)) {
+      // Finish bounded ingress before DO forwarding: a DO returning 413
+      // mid-stream can otherwise truncate the outer Worker's error response.
+      const {data,status}=await readBoundedBytes(req,AbortSignal.timeout(10000),receipt?RECEIPT_LIMIT:CATALOG_LIMIT,true);
+      if(status) return error('目录请求无效。',status);
+      if(bindingStatusEnabled(cfg,env)) {
+        const check=await queryBindingStatus(env,cfg,id,syncMatch[1]);
+        if(check.observation==='revoked') return error('该 Loom 绑定已在 NAccount 撤销。',403);
+        if(check.observation==='not_found') return error(receipt?'未确认回执。':'未在当前工作区登记该 Loom。',404);
+        if(check.observation==='denied') return error('该 Loom 绑定当前未获 NAccount 授权。',403);
+        if(check.observation!=='active') return error('无法复核 Loom 绑定状态，请稍后重试。',503);
+      }
+      const bounded=new Request(req.url,{method:req.method,headers:{'Content-Type':'application/json'},body:data});
+      return workspaceRequest(bounded,env,id,rest,false);
+    }
+    const allowed=(rest==='/v1/nodes/ws' && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket') ||
+      (rest==='/v1/pairing/complete' && req.method==='POST') ||
+      (rest.startsWith('/v1/snapshots/') && ['GET','PUT'].includes(req.method)) ||
+      (rest==='/mcp' && req.method==='POST' && req.headers.get('Authorization')?.startsWith('Bearer orch_mcp_'));
+    if(!allowed) return error('此地址只接受已授权的设备、快照票据或 MCP 客户端。',401);
+    if(rest==='/mcp' && bindingStatusEnabled(cfg,env)) {
+      const rec=await reconcileWorkspaceBindings(env,cfg,id);
+      if(!rec.ok) return error('无法复核 Loom 绑定状态，请稍后重试。',503);
+    }
+    return workspaceRequest(req,env,id,rest,false);
+  }
+  return error('not found',404);
+}
+export default {async fetch(req,env) {
+  try{return await route(req,env);} catch{return error('控制面暂不可用，请稍后重试。',503);}
+}};

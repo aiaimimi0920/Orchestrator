@@ -4,153 +4,24 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeEdition {
-    Local,
-    Api,
-    Web,
-    CloudflareEdge,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OsFamily {
-    Windows,
-    Linux,
-    Macos,
-    Other,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LanFingerprint {
-    /// Logical LAN segment or gateway hash used to match co-located machines safely.
-    pub lan_segment_id: String,
-    /// RFC1918 / ULA addresses bound on local interfaces (e.g. `192.168.1.10`).
-    pub local_ips: Vec<String>,
-    /// Optional port exposed on trusted LAN for peer reachability probe.
-    pub peer_probe_port: Option<u16>,
-    /// Optional `.project-origin.json` origin UUID if present on this machine.
-    pub project_origin_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentKind {
-    Codex,
-    ClaudeCode,
-    GeminiCli,
-    CustomCli,
-}
-
-impl AgentKind {
-    pub fn as_tag(&self) -> &'static str {
-        match self {
-            Self::Codex => "agent:codex",
-            Self::ClaudeCode => "agent:claude-code",
-            Self::GeminiCli => "agent:gemini-cli",
-            Self::CustomCli => "agent:custom",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalAppDescriptor {
-    pub app_id: String,
-    pub display_name: String,
-    pub protocol: AppTriggerProtocol,
-    pub healthy: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppTriggerProtocol {
-    LoomHttp,
-    BeaverHttp,
-    HttpWebhook,
-    LocalIpc,
-    ManagedCli,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceDescriptor {
-    /// Canonical project name, e.g. `"Otter"`, `"Loom"`, `"AppA"`.
-    pub project_id: String,
-    /// Local path on this node (never mutated directly across machines).
-    pub root_path: String,
-    /// Whether this machine owns the primary working tree for the project.
-    pub is_primary_worktree: bool,
-    /// Current Git branch if tracked.
-    pub git_branch: Option<String>,
-    /// Optional LAN-accessible Git remote or share path for peer worktree fetch.
-    pub lan_git_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NodeMetrics {
-    /// CPU utilization percentage `0.0..=100.0`.
-    pub cpu_usage_pct: f32,
-    /// Available RAM in MiB.
-    pub free_mem_mib: u64,
-    /// Available disk space in GiB on the workspace volume.
-    pub free_disk_gib: u64,
-    /// Number of tasks currently running on this node.
-    pub active_tasks: u32,
-    /// Maximum concurrent tasks permitted on this node.
-    pub max_concurrency: u32,
-}
-
-impl Default for NodeMetrics {
-    fn default() -> Self {
-        Self {
-            cpu_usage_pct: 10.0,
-            free_mem_mib: 16_384,
-            free_disk_gib: 100,
-            active_tasks: 0,
-            max_concurrency: 4,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NodeProfile {
-    pub node_id: String,
-    pub display_name: String,
-    pub os: OsFamily,
-    /// Capability tags such as `["rust", "msvc", "node", "gpu", "docker", "godot"]`.
-    pub tags: Vec<String>,
-    pub agents: Vec<AgentKind>,
-    pub apps: Vec<LocalAppDescriptor>,
-    pub workspaces: Vec<WorkspaceDescriptor>,
-    pub lan: LanFingerprint,
-    pub metrics: NodeMetrics,
-    pub online: bool,
-    pub last_heartbeat_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreatePairingCodeRequest {
-    pub label: String,
-    pub ttl_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreatePairingCodeResponse {
-    pub pairing_code: String,
-    pub expires_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompletePairingRequest {
-    pub pairing_code: String,
-    pub profile: NodeProfile,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompletePairingResponse {
-    pub node_id: String,
-    pub node_token: String,
-}
+pub mod loom;
+pub use loom::*;
+mod event_page;
+mod resident;
+mod snapshot_key;
+mod submissions;
+mod turn_action;
+pub use event_page::{
+    log_preview, EventLimit, EventPage, LOG_BATCH_BYTES, LOG_BATCH_ENTRIES, LOG_LINE_BYTES,
+};
+pub use resident::{resident_tag, valid_resident_handle, ResidentIdentity, ResidentRelease};
+pub use snapshot_key::{
+    latest_snapshot_key, portable_file_segment, valid_snapshot_key, MAX_SNAPSHOT_BYTES,
+};
+pub use submissions::*;
+pub use turn_action::{TurnAction, TurnActionRequest, TurnReceipt, TurnTarget};
+mod topology;
+pub use topology::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +33,45 @@ pub enum AffinityMode {
     PinLocalOnly,
     /// Route freely across any capable machine based on load & tags.
     AnyCapable,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSessionMode {
+    /// Runs stateless CLI invocations and resumes via captured agent `session_id` on follow-up turns.
+    #[default]
+    HeadlessResume,
+    /// Persistent, explicitly enabled local Herdr terminal, never a headless fallback.
+    HerdrInteractive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRoleTemplate {
+    Reviewer,
+    Investigator,
+    Implementer,
+    Verifier,
+}
+
+impl AgentRoleTemplate {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reviewer => "reviewer",
+            Self::Investigator => "investigator",
+            Self::Implementer => "implementer",
+            Self::Verifier => "verifier",
+        }
+    }
+
+    pub const fn instructions(self) -> &'static str {
+        match self {
+            Self::Reviewer => "[Role: Reviewer] Read-only review only. Do NOT modify files or run mutating commands. Report concise `file:line` findings, severity, and concrete fix suggestions.",
+            Self::Investigator => "[Role: Investigator] Diagnose root causes with concrete file/line and runtime evidence before proposing edits. Rank hypotheses by evidence; ask via `orch-cli ask` if blocked on ambiguity.",
+            Self::Implementer => "[Role: Implementer] Make minimal, surgical code changes strictly within task scope. Reuse existing abstractions; offload slow builds or cross-OS checks with `orch-cli spawn` and `orch-cli wait` when helpful.",
+            Self::Verifier => "[Role: Verifier] Validate existing changes against acceptance criteria by running focused build/test gates without expanding scope. Report exact pass/fail proof.",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,8 +87,14 @@ pub enum TaskPayload {
     AgentDispatch {
         agent: AgentKind,
         prompt: String,
+        #[serde(default)]
         extra_args: Vec<String>,
+        #[serde(default)]
         inject_mcp_url: Option<String>,
+        #[serde(default)]
+        session_mode: AgentSessionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role_template: Option<AgentRoleTemplate>,
     },
     /// Notify or invoke a controlled local application (Loom, Beaver, or Generic App).
     AppAction {
@@ -197,6 +113,17 @@ pub enum AccountProvider {
     GenericOAuth,
 }
 
+impl AccountProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::GoogleDrive => "google_drive",
+            Self::Cloudflare => "cloudflare",
+            Self::GenericOAuth => "generic_o_auth",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLeaseRequirement {
     pub provider: AccountProvider,
@@ -207,6 +134,8 @@ pub struct ResourceLeaseRequirement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitTaskRequest {
     pub title: String,
+    #[serde(default)]
+    pub target_kind: TaskTargetKind,
     #[serde(default)]
     pub project_id: Option<String>,
     #[serde(default)]
@@ -223,19 +152,30 @@ pub struct SubmitTaskRequest {
     /// Upstream `task_id`s that must reach `Succeeded` before this task can be routed & dispatched.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Optional parent `task_id` when spawned as a sub-agent / helper task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
     /// Optional human-in-the-loop gate (LangGraph-style interrupt before dispatch).
     #[serde(default)]
     pub requires_approval: bool,
-    /// Maximum automatic retry attempts upon transient failure or node disconnect (`0..=5`).
+    /// Maximum automatic retries on worker failure, capped at five.
     #[serde(default)]
     pub max_retries: u32,
+    /// Also spend retries on unknown outcomes after a disconnect. Legacy
+    /// requests and persisted records allowed this when max_retries > 0.
+    #[serde(default = "legacy_disconnect_retry")]
+    pub retry_on_disconnect: bool,
     /// Optional execution timeout on the worker node in seconds (`10..=7200`).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
 
-/// Submits a multi-step Directed Acyclic Graph (DAG) in one request. Invalid
-/// references are rejected before dispatch; execution is not a storage transaction.
+fn legacy_disconnect_retry() -> bool {
+    true
+}
+
+/// Submits a multi-step Directed Acyclic Graph (DAG) in one request. The Hub
+/// commits all tasks and edges before dispatch; execution is not transactional.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitWorkflowDagRequest {
     pub workflow_name: String,
@@ -269,7 +209,20 @@ pub struct ApproveTaskRequest {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestTaskInputRequest {
+    pub question: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinueTaskRequest {
+    pub message: String,
+}
+
 pub const STAGED_SNAPSHOT_PREFIX: &str = "orch-staging/";
+/// Before Welcome: invalid credentials or incompatible node. After Welcome:
+/// a rejected node frame. Older nodes already stop reconnecting on 4001.
+pub const NODE_FRAME_REJECTED: u16 = 4001;
 pub const NODE_SESSION_REPLACED: u16 = 4002;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +261,8 @@ pub enum TaskState {
     BlockedByDependencies,
     /// Paused at human-in-the-loop gate awaiting explicit approval.
     AwaitingApproval,
+    /// Paused mid-session awaiting operator reply / clarification in the Inbox.
+    AwaitingInput,
     /// Ready to run, waiting for a capable online node slot.
     Queued,
     /// Assigned and pushed down a worker's WebSocket channel.
@@ -329,6 +284,7 @@ impl TaskState {
         match self {
             Self::BlockedByDependencies => "blocked_by_dependencies",
             Self::AwaitingApproval => "awaiting_approval",
+            Self::AwaitingInput => "awaiting_input",
             Self::Queued => "queued",
             Self::Dispatched => "dispatched",
             Self::Running => "running",
@@ -343,6 +299,7 @@ impl TaskState {
         match s {
             "blocked_by_dependencies" => Some(Self::BlockedByDependencies),
             "awaiting_approval" => Some(Self::AwaitingApproval),
+            "awaiting_input" => Some(Self::AwaitingInput),
             "queued" => Some(Self::Queued),
             "dispatched" => Some(Self::Dispatched),
             "running" => Some(Self::Running),
@@ -352,6 +309,36 @@ impl TaskState {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSessionHandle {
+    pub mode: AgentSessionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_release: Option<ResidentRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub node_id: String,
+    #[serde(default)]
+    pub turn_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_screen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_screen_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildTaskSummary {
+    pub task_id: String,
+    pub title: String,
+    pub state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_node_id: Option<String>,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,6 +354,8 @@ pub struct TaskRecord {
     pub granted_leases: Vec<ShortLivedLeaseGrant>,
     #[serde(default)]
     pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<AgentSessionHandle>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub exit_code: Option<i32>,
@@ -416,181 +405,7 @@ impl EventStreamKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisterAccountRequest {
-    pub account_id: String,
-    pub label: String,
-    pub provider: AccountProvider,
-    pub scopes: Vec<String>,
-    /// Root secret payload (e.g. OAuth refresh_token JSON or Cloudflare API token).
-    /// Encrypted immediately via Envelope Encryption; never persisted or returned in plaintext.
-    pub secret_payload: String,
-    /// Quota units per window (`0` = unlimited).
-    pub quota_limit: u64,
-    /// Optional rolling reset interval in seconds (e.g. `86400` for daily quota reset).
-    #[serde(default)]
-    pub quota_window_secs: Option<u64>,
-    pub priority: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccountSummary {
-    pub account_id: String,
-    pub label: String,
-    pub provider: AccountProvider,
-    pub scopes: Vec<String>,
-    pub quota_used: u64,
-    pub quota_limit: u64,
-    pub quota_reset_at_ms: Option<u64>,
-    pub priority: u32,
-    pub cooldown_until_ms: Option<u64>,
-    pub healthy: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReportAccountCooldownRequest {
-    pub account_id: String,
-    /// Cooldown duration in seconds (e.g. `60` on HTTP 429 rate limit).
-    pub cooldown_secs: u64,
-    /// If true (e.g. HTTP 401/403 revoked token), marks the account unhealthy until re-registered.
-    #[serde(default)]
-    pub mark_unhealthy: bool,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AcquireLeaseRequest {
-    pub provider: AccountProvider,
-    pub scopes: Vec<String>,
-    pub task_id: Option<String>,
-    pub object_key: Option<String>,
-    pub ttl_secs: u64,
-    pub preferred_account_label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShortLivedLeaseGrant {
-    pub lease_id: String,
-    pub account_id: String,
-    pub provider: AccountProvider,
-    pub scopes: Vec<String>,
-    /// Short-lived access token or presigned URL; root credential is NEVER included.
-    pub credential_kind: IssuedCredentialKind,
-    pub credential_value: String,
-    pub expires_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IssuedCredentialKind {
-    OAuthAccessToken,
-    PresignedUploadUrl,
-    PresignedDownloadUrl,
-    ScopedBearerToken,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum McpTokenScope {
-    NodesRead,
-    TasksRead,
-    TasksWrite,
-    TasksApprove,
-    AccountsRead,
-    AccountsLease,
-    Admin,
-}
-
-impl McpTokenScope {
-    pub fn allows(&self, required: &McpTokenScope) -> bool {
-        *self == McpTokenScope::Admin || self == required
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateMcpShareTokenRequest {
-    pub label: String,
-    pub scopes: Vec<McpTokenScope>,
-    pub ttl_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateMcpShareTokenResponse {
-    pub token_id: String,
-    pub label: String,
-    pub mcp_token: String,
-    pub scopes: Vec<McpTokenScope>,
-    pub expires_at_ms: u64,
-}
-
-/// Bidirectional WebSocket frames exchanged between Control Plane and `orch-node`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HubToNodeFrame {
-    Welcome {
-        node_id: String,
-        server_time_ms: u64,
-    },
-    DispatchTask {
-        task: Box<TaskRecord>,
-    },
-    CancelTask {
-        task_id: String,
-    },
-    /// Instructs the primary workspace owner node to upload a fresh delta/full snapshot to R2/Hub for a WAN peer.
-    StageWorkspaceSnapshot {
-        project_id: String,
-        object_key: String,
-        upload_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        latest_upload_url: Option<String>,
-    },
-    Ping {
-        ts_ms: u64,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogBatchEntry {
-    pub stream: EventStreamKind,
-    pub message: String,
-    pub ts_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum NodeToHubFrame {
-    Authenticate {
-        node_id: String,
-        node_token: String,
-        profile: Box<NodeProfile>,
-    },
-    Heartbeat {
-        node_id: String,
-        metrics: NodeMetrics,
-        workspaces: Vec<WorkspaceDescriptor>,
-        ts_ms: u64,
-    },
-    TaskStateUpdate {
-        task_id: String,
-        state: TaskState,
-        exit_code: Option<i32>,
-        summary: Option<String>,
-        ts_ms: u64,
-    },
-    TaskLog {
-        task_id: String,
-        stream: EventStreamKind,
-        message: String,
-        ts_ms: u64,
-    },
-    /// Coalesced micro-batch of task logs cutting WebSocket frame & SQLite transaction overhead up to 64x.
-    TaskLogBatch {
-        task_id: String,
-        entries: Vec<LogBatchEntry>,
-    },
-    Pong {
-        ts_ms: u64,
-    },
-}
+mod grants;
+pub use grants::*;
+mod frames;
+pub use frames::*;

@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { executeSbaRequest } from './deployer.mjs';
@@ -27,9 +28,15 @@ function parseCliArgs(argv) {
 }
 
 function writeResultAtomically(resultPath, payload) {
-  const tmpPath = `${resultPath}.tmp-${process.pid}`;
-  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8' });
-  renameSync(tmpPath, resultPath);
+  mkdirSync(dirname(resultPath), { recursive: true });
+  const tmpPath = `${resultPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8' });
+    renameSync(tmpPath, resultPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }
 
 async function main() {

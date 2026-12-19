@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildWorker, prepareWrangler, toolEnvironment, workerConfig } from './worker-package.mjs';
+import { buildWorker, prepareWrangler, releaseIdFor, toolEnvironment, trustedSource, workerConfig } from './worker-package.mjs';
+import { cleanupPreview, deleteAndConfirm, inventoryContains, matchesPreviewInventory } from './preview-cleanup.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { effectivePrefix, stagingPlan } from './staging-lifecycle.mjs';
 import { recoveryId, matchesFirstPublish, sameEmptyBucket } from './first-publish-recovery.mjs';
@@ -42,12 +43,19 @@ function isHttpsOrigin(urlText) {
   }
 }
 
-function validatePublicConfiguration(cfg) {
+function aliasOriginFor(cfg) {
+  return `https://${cfg.workerName}.${cfg.workersSubdomain}.workers.dev`;
+}
+
+function validatePublicConfiguration(cfg, browserOrigin) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
     throw new SbaExecutionAbort('failed', 'ORCH_CONFIG_INVALID', 'validate-config');
   }
   if (!ACCT_ID_RE.test(cfg.accountId ?? '')) {
     throw new SbaExecutionAbort('failed', 'ORCH_ACCOUNT_ID_INVALID', 'validate-config');
+  }
+  if (!/^[A-Za-z0-9_-]{1,160}$/.test(cfg.naccountClientId ?? '')) {
+    throw new SbaExecutionAbort('failed', 'ORCH_NACCOUNT_CLIENT_MISSING', 'validate-config');
   }
   if (!IDENT_RE.test(cfg.workerName ?? '')) {
     throw new SbaExecutionAbort('failed', 'ORCH_WORKER_NAME_INVALID', 'validate-config');
@@ -55,14 +63,15 @@ function validatePublicConfiguration(cfg) {
   if (!IDENT_RE.test(cfg.snapshotsBucket ?? '')) {
     throw new SbaExecutionAbort('failed', 'ORCH_BUCKET_NAME_INVALID', 'validate-config');
   }
+  const aliasOrigin = aliasOriginFor(cfg);
   if (!isHttpsOrigin(cfg.workerOrigin ?? '') ||
       !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(cfg.workersSubdomain ?? '') ||
-      cfg.workerOrigin !== `https://${cfg.workerName}.${cfg.workersSubdomain}.workers.dev`) {
+      (cfg.workerOrigin !== aliasOrigin && cfg.workerOrigin !== browserOrigin)) {
     throw new SbaExecutionAbort('failed', 'ORCH_ORIGIN_INVALID', 'validate-config');
   }
 }
 
-function validateIncomingRequest(request, manifest) {
+function validateIncomingRequest(request, manifest, browserOrigin) {
   if (!request || typeof request !== 'object') {
     throw new SbaExecutionAbort('failed', 'ORCH_REQUEST_INVALID', 'validate-request');
   }
@@ -98,7 +107,7 @@ function validateIncomingRequest(request, manifest) {
       }
     }
   }
-  validatePublicConfiguration(request.configuration);
+  validatePublicConfiguration(request.configuration, browserOrigin);
   if (request.action === 'deploy' &&
       (request.configuration.snapshotsBucket !== `orch-${request.environment}-snapshots` ||
        request.configuration.workerName !== `orch-${request.environment}-hub`)) {
@@ -108,16 +117,14 @@ function validateIncomingRequest(request, manifest) {
 
 function requireWriteSecrets(env) {
   const cfToken = env.ORCH_CLOUDFLARE_API_TOKEN;
-  const adminToken = env.ORCH_ADMIN_TOKEN;
   const masterSecret = env.ORCH_MASTER_SECRET;
   if (
     typeof cfToken !== 'string' || !cfToken.trim() || cfToken === 'verification-not-applicable' ||
-    typeof adminToken !== 'string' || adminToken.trim().length < 12 || adminToken === 'verification-not-applicable' ||
     typeof masterSecret !== 'string' || masterSecret.trim().length < 12 || masterSecret === 'verification-not-applicable'
   ) {
     throw new SbaExecutionAbort('failed', 'ORCH_SECRETS_MISSING_OR_WEAK', 'validate-secrets');
   }
-  return { cfToken, adminToken, masterSecret };
+  return { cfToken, masterSecret };
 }
 
 /**
@@ -131,30 +138,47 @@ function safeFetch(url, options = {}, timeoutMs = 30_000) {
   });
 }
 
+async function drainBody(resp) {
+  try {
+    await resp?.body?.cancel();
+  } catch {
+    // Ignore stream cancellation errors when closing unread responses.
+  }
+}
+
+async function readJsonOrNull(resp) {
+  if (!resp?.ok) {
+    await drainBody(resp);
+    return null;
+  }
+  try {
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Default real production adapter using Cloudflare REST API, Wrangler/worker-build, and HTTPS fetch.
  * Tests inject a deterministic mock adapter explicitly without touching live cloud resources.
  */
-export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
+export function createProductionOps({ repoRoot, env, transport = safeFetch, retryDelayMs = 1500 }) {
   return {
     sameEmptyBucket: (request, token) => sameEmptyBucket(request, token, transport),
     async initialWorkerExists({ accountId, workerName, cfToken }) {
       const resp = await transport(`${CF_API_BASE}/accounts/${accountId}/workers/scripts`, {
         headers: { Authorization: `Bearer ${cfToken}` },
       });
-      const body = resp.ok ? await resp.json() : null;
-      if (body?.success !== true || !Array.isArray(body.result) ||
-          body.result.some(w => typeof w?.id !== 'string') ||
-          (body.result_info && ((body.result_info.total_pages ?? 1) > 1 ||
-            (body.result_info.total_count ?? body.result.length) !== body.result.length))) {
+      try {
+        return await inventoryContains(resp,'worker',workerName);
+      } catch {
         throw new SbaExecutionAbort('failed', 'ORCH_WORKER_INVENTORY_UNVERIFIED', 'verify-new-target', resp.status);
       }
-      return body.result.some(w => w.id === workerName);
     },
     async verifyAccountSubdomain({ accountId, workersSubdomain, cfToken }) {
       const resp = await transport(`${CF_API_BASE}/accounts/${accountId}/workers/subdomain`,
         { headers: { Authorization: `Bearer ${cfToken}` } });
-      const body = resp.ok ? await resp.json() : null;
+      const body = await readJsonOrNull(resp);
       if (body?.success !== true || body.result?.subdomain !== workersSubdomain) {
         throw new SbaExecutionAbort('failed', 'ORCH_SUBDOMAIN_UNVERIFIED', 'verify-account-origin', resp.status);
       }
@@ -164,7 +188,7 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
       const headers = { Authorization: `Bearer ${cfToken}`, 'Content-Type': 'application/json' };
       const read = async () => {
         const resp = await transport(url, { headers });
-        const value = resp.ok ? await resp.json() : null;
+        const value = await readJsonOrNull(resp);
         if (value?.success !== true || !Array.isArray(value.result?.rules)) {
           throw new SbaExecutionAbort('failed', 'ORCH_R2_LIFECYCLE_UNVERIFIED', 'read-r2-lifecycle', resp.status);
         }
@@ -178,7 +202,8 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
         // on PUT and compare equivalently on readback; retain every other field.
         const comparable = r => ({ ...r, conditions: { prefix: effectivePrefix(r) } });
         const resp = await transport(url, { method: 'PUT', headers, body: JSON.stringify({ rules: plan.map(comparable) }) });
-        if (!resp.ok || (await resp.json()).success !== true) throw new Error();
+        const putBody = await readJsonOrNull(resp);
+        if (putBody?.success !== true) throw new Error();
         const actual = await read();
         if (stagingPlan(actual) !== 'ready' || actual.length !== plan.length || !plan.every(r =>
           actual.some(a => isDeepStrictEqual(comparable(r), comparable(a))))) throw new Error();
@@ -186,7 +211,9 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
         throw new SbaExecutionAbort('unknown', 'ORCH_R2_LIFECYCLE_UNCERTAIN', 'set-r2-lifecycle');
       }
     },
-    async buildAndPublishWorker({ configuration, cfToken, secretsMap, beforePublish }) {
+    async buildAndPublishWorker({ configuration, cfToken, secretsMap, beforePublish, releaseId }) {
+      if (typeof releaseId!=='string' || !/^[a-f0-9]{64}$/.test(releaseId))
+        throw new SbaExecutionAbort('failed','ORCH_IDENTITY_MISMATCH','build-worker');
       const tempDir = mkdtempSync(join(tmpdir(), 'orch-sba-deploy-'));
       const buildEnv = toolEnvironment(env);
       const options = { cwd: repoRoot, env: buildEnv, stdio: 'ignore', timeout: 600_000 };
@@ -197,7 +224,7 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
         try {
           buildWorker(repoRoot, buildEnv);
           wrangler = prepareWrangler(repoRoot, buildEnv);
-          writeFileSync(generatedWranglerPath, JSON.stringify(workerConfig(repoRoot, configuration)));
+          writeFileSync(generatedWranglerPath, JSON.stringify(workerConfig(repoRoot, configuration, releaseId)));
           execFileSync(process.execPath, [wrangler, ...args, '--dry-run', '--outdir', join(tempDir, 'dry-run')], options);
         } catch {
           throw new SbaExecutionAbort('failed', 'ORCH_WASM_BUILD_FAILED', 'build-worker');
@@ -217,55 +244,57 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
       }
     },
 
-    async verifyPublicAndMcpGate({ originUrl, adminToken = null }) {
-      const maxAttempts = adminToken && adminToken !== 'verification-not-applicable' ? 5 : 2;
+    async verifyPublicAndMcpGate({ originUrl, browserOrigin, releaseId, published = false }) {
+      if (typeof releaseId!=='string' || !/^[a-f0-9]{64}$/.test(releaseId) ||
+          (!isHttpsOrigin(browserOrigin) && !/^http:\/\/127\.0\.0\.1:\d+$/.test(browserOrigin)) ||
+          (originUrl===browserOrigin && isHttpsOrigin(originUrl))) {
+        throw new SbaExecutionAbort('failed','ORCH_IDENTITY_MISMATCH','verify-target');
+      }
+      async function probe(origin, browser) {
+        const prefix = browser ? 'verify-browser-' : 'verify-';
+        const get = async (path, step, method = 'GET', status = 200) => {
+          const options = method === 'POST'
+            ? { method, headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }) }
+            : { method };
+          const code = step === 'mcp-gate' && !browser ? 'ORCH_MCP_AUTH_NOT_ENFORCED' : 'ORCH_POSTCHECK_FAILED';
+          let res;
+          try { res = await transport(`${origin}${path}`, options, 15_000); }
+          catch { throw new SbaExecutionAbort('failed', code, prefix + step); }
+          if (res.status !== status) {
+            await drainBody(res);
+            throw new SbaExecutionAbort('failed', code, prefix + step, res.status);
+          }
+          return res;
+        };
+        const health = await (await get('/v1/health', 'health')).json().catch(() => null);
+        if (health?.status !== 'ok' || health.edition !== 'cloudflare_edge' || health.auth !== 'naccount' ||
+            health.login_configured !== true || 'nodes_total' in health || 'nodes_online' in health) {
+          throw new SbaExecutionAbort('failed', 'ORCH_POSTCHECK_FAILED', prefix + 'health');
+        }
+        if (health.releaseId !== releaseId) {
+          throw new SbaExecutionAbort('failed', 'ORCH_RELEASE_MISMATCH', prefix + 'release');
+        }
+        await drainBody(await get('/mcp', 'mcp-gate', 'POST', 401));
+        if (browser) {
+          const state = await (await get('/auth/session', 'session')).json().catch(() => null);
+          if (state?.mode !== 'naccount' || state.configured !== true || state.session !== null) {
+            throw new SbaExecutionAbort('failed', 'ORCH_POSTCHECK_FAILED', prefix + 'session');
+          }
+        }
+        // Alias must refuse the browser origin; the registered host must refuse the missing session.
+        await drainBody(await get('/v1/task-inbox', 'inbox-gate', 'GET', browser ? 401 : 421));
+      }
+      const maxAttempts = published ? 12 : 3;
       let lastAbort = null;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        if (attempt > 0) {
-          await new Promise(r => setTimeout(r, 1500));
+        if (attempt > 0 && retryDelayMs > 0) {
+          await new Promise(r => setTimeout(r, retryDelayMs));
         }
         try {
-          const healthResp = await transport(`${originUrl}/v1/health`, { method: 'GET' }, 15_000);
-          if (healthResp.status !== 200) {
-            throw new SbaExecutionAbort('failed', 'ORCH_POSTCHECK_FAILED', 'verify-health', healthResp.status);
-          }
-          const health = await healthResp.json();
-          if (health?.status !== 'ok' || health.edition !== 'cloudflare_edge' || health.mcp_endpoint !== '/mcp' ||
-              !Number.isSafeInteger(health.nodes_total) || !Number.isSafeInteger(health.nodes_online) ||
-              health.nodes_online < 0 || health.nodes_online > health.nodes_total) {
-            throw new SbaExecutionAbort('failed', 'ORCH_POSTCHECK_FAILED', 'verify-health');
-          }
-
-          // Unauthenticated MCP call MUST be rejected with 401 (fail-closed auth check)
-          const unauthResp = await transport(`${originUrl}/mcp`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
-          }, 15_000);
-          if (unauthResp.status !== 401) {
-            throw new SbaExecutionAbort('failed', 'ORCH_MCP_AUTH_NOT_ENFORCED', 'verify-mcp-gate', unauthResp.status);
-          }
-
-          // When real adminToken is available (deploy / update / preview / repair), verify authenticated MCP tools/list!
-          if (adminToken && adminToken !== 'verification-not-applicable') {
-            const mcpResp = await transport(`${originUrl}/mcp`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${adminToken}`,
-              },
-              body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-            }, 15_000);
-            if (mcpResp.status !== 200) {
-              throw new SbaExecutionAbort('failed', 'ORCH_POSTCHECK_FAILED', 'verify-mcp-tools', mcpResp.status);
-            }
-            const rpc = await mcpResp.json();
-            if (rpc?.jsonrpc !== '2.0' || rpc.id !== 2 || !Array.isArray(rpc.result?.tools) ||
-                !rpc.result.tools.some(tool => tool?.name === 'nodes_list')) {
-              throw new SbaExecutionAbort('failed', 'ORCH_POSTCHECK_FAILED', 'verify-mcp-tools');
-            }
-          }
-          return health;
+          if (originUrl !== browserOrigin) await probe(originUrl, false);
+          await probe(browserOrigin, true);
+          return;
         } catch (err) {
           lastAbort = err instanceof SbaExecutionAbort
             ? err
@@ -276,29 +305,7 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch }) {
     },
 
     async deletePreviewResource({ row, cfToken }) {
-      if (row.kind === 'worker') {
-        const resp = await transport(
-          `${CF_API_BASE}/accounts/${row.accountId}/workers/scripts/${row.remoteId}`,
-          { method: 'DELETE', headers: { Authorization: `Bearer ${cfToken}` } }
-        );
-        if (resp.status === 404) return 'absent';
-        if (resp.ok) return 'removed';
-        return 'failed';
-      }
-      if (row.kind === 'r2') {
-        const resp = await transport(
-          `${CF_API_BASE}/accounts/${row.accountId}/r2/buckets/${row.remoteId}`,
-          { method: 'DELETE', headers: { Authorization: `Bearer ${cfToken}` } }
-        );
-        if (resp.status === 404) return 'absent';
-        if (resp.ok) return 'removed';
-        return 'failed';
-      }
-      if (row.kind === 'domain') {
-        // workers.dev preview origin disappears automatically when the preview Worker script is removed
-        return 'removed';
-      }
-      return 'unknown';
+      return deleteAndConfirm(row,cfToken,CF_API_BASE,transport);
     },
   };
 }
@@ -326,7 +333,8 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
 
   try {
     let t0 = Date.now();
-    validateIncomingRequest(request, manifest);
+    const browserOrigin = workerConfig(repoRoot, {}).vars.ORCH_APP_ORIGIN;
+    validateIncomingRequest(request, manifest, browserOrigin);
     recordCheck('request-validated', true, t0);
 
     // Inventory and health checks are not a restorable backup, a verified migration,
@@ -343,12 +351,19 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
     }
 
     const cfg = request.configuration;
+    const releaseId = releaseIdFor(request);
+    const originUrl = aliasOriginFor(cfg);
+    const verifyService = published => driver.verifyPublicAndMcpGate({
+      originUrl, browserOrigin, published, releaseId,
+    });
 
     if (request.action === 'verify') {
       t0 = Date.now();
-      await driver.verifyPublicAndMcpGate({ originUrl: cfg.workerOrigin, adminToken: null });
+      await verifyService(false);
+      recordCheck('release-identity-matched', true, t0);
       recordCheck('health-endpoint-ready', true, t0);
       recordCheck('mcp-auth-enforced', true, t0);
+      recordCheck('browser-origin-ready', true, t0);
       return {
         ...baseResult(),
         status: 'succeeded',
@@ -356,7 +371,10 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
       };
     }
 
-    const { cfToken, adminToken, masterSecret } = requireWriteSecrets(env);
+    const { cfToken, masterSecret } = requireWriteSecrets(env);
+    if (!ops && !trustedSource(repoRoot, env, request)) {
+      throw new SbaExecutionAbort('failed','ORCH_SOURCE_UNVERIFIED','verify-checkout');
+    }
 
     if (request.action === 'deploy' || recovery) {
       t0 = Date.now();
@@ -380,6 +398,7 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
       t0 = Date.now();
       await driver.buildAndPublishWorker({
         configuration: cfg,
+        releaseId,
         cfToken,
         beforePublish: async () => {
           await verifyNewTarget();
@@ -387,7 +406,6 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
           await driver.ensureStagingLifecycle({ ...cfg, cfToken });
         },
         secretsMap: {
-          ORCH_ADMIN_TOKEN: adminToken,
           ORCH_MASTER_SECRET: masterSecret,
         },
       });
@@ -395,11 +413,12 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
 
       t0 = Date.now();
       try {
-        await driver.verifyPublicAndMcpGate({ originUrl: cfg.workerOrigin, adminToken });
+        await verifyService(true);
       } catch (err) {
         recordCheck('service-ready', false, t0);
         throw new SbaExecutionAbort(recovery ? 'unknown' : 'deployed-unverified', 'ORCH_POSTCHECK_FAILED', err.failedStep ?? 'verify-service', err.providerStatus);
       }
+      recordCheck('release-identity-matched', true, t0);
       recordCheck('service-ready', true, t0);
       if (recovery) {
         t0 = Date.now();
@@ -418,24 +437,11 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
 
     if (request.action === 'destroy-preview') {
       const ctx = request.context;
-      if (!Array.isArray(ctx?.resources) || ctx.resources.length === 0) {
+      if (!matchesPreviewInventory(request)) {
         throw new SbaExecutionAbort('failed', 'ORCH_DESTROY_CONTEXT_INVALID', 'validate-destroy');
       }
       t0 = Date.now();
-      // Remove ingress/domain & Worker first, then R2 storage
-      const ordered = [...ctx.resources].sort((a, b) => {
-        const order = { domain: 0, worker: 1, r2: 2, kv: 3, d1: 4 };
-        return (order[a.kind] ?? 9) - (order[b.kind] ?? 9);
-      });
-      const statusByKey = new Map();
-      for (const row of ordered) {
-        const st = await driver.deletePreviewResource({ row, cfToken });
-        statusByKey.set(row.key, st);
-      }
-      const lifecycleResources = ctx.resources.map(r => ({
-        key: r.key,
-        status: statusByKey.get(r.key) ?? 'unknown',
-      }));
+      const lifecycleResources = await cleanupPreview(ctx.resources, driver, cfToken);
       const allClean = lifecycleResources.every(r => r.status === 'removed' || r.status === 'absent');
       recordCheck('preview-resources-cleaned', allClean, t0);
 

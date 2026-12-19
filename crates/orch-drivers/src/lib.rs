@@ -1,36 +1,99 @@
 //! Execution Drivers, Live Subprocess Cancellation, LAN Peer Probing,
 //! and Workspace Snapshot Sync for `orch-node`.
 
+mod agents;
+mod applications;
+mod endpoint;
+mod environment;
+#[cfg(test)]
+mod execution_tests;
+#[cfg(windows)]
+pub mod herdr;
+mod ipc;
+mod manifests;
+mod output;
 mod paths;
 pub mod snapshot;
+mod subprocess;
 mod workspace;
-pub use workspace::{prepare_workspace_sync, PreparedWorkspace};
+pub use agents::{
+    build_agent_command, build_agent_session_command, extract_agent_session_id,
+    extract_awaiting_input_question,
+};
+pub use applications::builtin_base;
+use applications::invoke_local_application;
+pub use endpoint::control_endpoint;
+pub use manifests::{app_endpoint, load_generic_app_manifests, try_load_generic_app_manifests};
+pub use output::{log_preview, TaskLogSink, LOG_LINE_BYTES};
+pub use paths::{checked_directory, metadata_without_link, validate_lan_git_source};
+use subprocess::{run_streaming_subprocess, run_streaming_subprocess_with_interrupt};
+pub use workspace::{
+    cleanup_cancelled_workspace, cleanup_retained_workspace, inspect_scratch,
+    prepare_workspace_cancellable, prepare_workspace_sync, quarantine_scratch, PreparedWorkspace,
+    ScratchInventory, ScratchQuarantineReceipt,
+};
 
 use anyhow::{Context, Result};
 use orch_protocol::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 
-pub(crate) fn shared_http_client() -> &'static reqwest::Client {
+/// Compatibility only. A local process exit cannot close a Hub conversation.
+#[deprecated(note = "age cannot authorize session removal; this no longer deletes files")]
+pub fn prune_aged_session_workspaces(_: &Path, _: Duration) -> usize {
+    0
+}
+
+#[deprecated(note = "age cannot authorize session removal; this no longer deletes files")]
+pub fn prune_hub_sessions(_: &Path, _: Duration, _: &str) -> usize {
+    0
+}
+
+pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("initialize bounded HTTP client")?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+async fn task_deadline(timeout: Option<Duration>) {
+    match timeout {
+        Some(duration) => tokio::time::sleep(duration).await,
+        None => std::future::pending().await,
+    }
+}
+
+// Losing the job owner cancels its work. A dropped optional interrupt
+// channel, by contrast, must never manufacture a request for operator input.
+async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+    let _ = cancel.wait_for(|requested| *requested).await;
+}
+
+async fn interrupted(interrupt: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = interrupt {
+        if rx.wait_for(|requested| *requested).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenericAppManifest {
     pub app_id: String,
     pub display_name: String,
@@ -38,7 +101,7 @@ pub struct GenericAppManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GenericTriggerSpec {
     HttpWebhook {
         base_url: String,
@@ -58,6 +121,7 @@ pub enum GenericTriggerSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionOutcomeKind {
     Completed,
+    AwaitingInput,
     Cancelled,
     TimedOut,
 }
@@ -67,7 +131,38 @@ pub struct ExecutionOutcome {
     pub kind: ExecutionOutcomeKind,
     pub exit_code: i32,
     pub summary: String,
+    pub session_id: Option<String>,
 }
+
+#[derive(Clone, Default)]
+pub struct DelegatedMcpContext<'a> {
+    pub hub_http_url: &'a str,
+    pub delegated_mcp_token: Option<&'a str>,
+    pub interrupt_rx: Option<watch::Receiver<bool>>,
+}
+
+impl std::fmt::Debug for DelegatedMcpContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DelegatedMcpContext")
+            .finish_non_exhaustive()
+    }
+}
+
+// A task name, even paired with a wire handle, is not proof of local ownership.
+#[deprecated(note = "use the owning resident pool")]
+pub async fn read_herdr_terminal_screen(
+    _: &str,
+    _: Option<&str>,
+    _: u32,
+) -> Option<(String, Option<String>)> {
+    None
+}
+#[deprecated(note = "interrupt via the active turn owner")]
+pub async fn interrupt_herdr_terminal(_: &str, _: Option<&str>) -> bool {
+    false
+}
+#[deprecated(note = "close via the owning resident pool")]
+pub async fn cleanup_herdr_terminal(_: &str, _: Option<&str>) {}
 
 pub fn detect_installed_agents() -> Vec<AgentKind> {
     let mut found = Vec::new();
@@ -105,31 +200,73 @@ pub fn detect_toolchain_tags() -> Vec<String> {
     tags
 }
 
-fn command_exists(bin: &str) -> bool {
-    let checker = if cfg!(target_os = "windows") {
-        std::process::Command::new("where").arg(bin).output()
-    } else {
-        std::process::Command::new("which").arg(bin).output()
-    };
-    checker.map(|o| o.status.success()).unwrap_or(false)
-}
-
-pub fn load_generic_app_manifests(dir: &Path) -> Vec<GenericAppManifest> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("toml") {
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                if let Ok(m) = toml::from_str::<GenericAppManifest>(&raw) {
-                    out.push(m);
-                }
-            }
-        }
+pub(crate) fn command_exists(bin: &str) -> bool {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
     }
-    out
+    let candidate = Path::new(trimmed);
+    let is_exec = |p: &Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            return (meta.permissions().mode() & 0o111) != 0;
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    #[cfg(windows)]
+    let matches_win = |base: &Path, exts: &[String]| -> bool {
+        if base.extension().is_some() && is_exec(base) {
+            return true;
+        }
+        let Some(os) = base.as_os_str().to_str() else {
+            return is_exec(base);
+        };
+        exts.iter()
+            .any(|ext| is_exec(Path::new(&format!("{os}{ext}"))))
+            || (base.extension().is_none() && is_exec(base))
+    };
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var_os("PATHEXT")
+        .and_then(|v| v.into_string().ok())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_owned()
+            } else {
+                format!(".{s}")
+            }
+        })
+        .collect();
+
+    if trimmed.contains(['/', '\\']) || candidate.components().count() > 1 {
+        #[cfg(windows)]
+        return matches_win(candidate, &exts);
+        #[cfg(not(windows))]
+        return is_exec(candidate);
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_os).any(|dir| {
+        let joined = dir.join(candidate);
+        #[cfg(windows)]
+        return matches_win(&joined, &exts);
+        #[cfg(not(windows))]
+        return is_exec(&joined);
+    })
 }
 
 /// Performs a bounded TCP reachability probe to verify co-located LAN peer connectivity.
@@ -143,21 +280,17 @@ pub async fn probe_lan_peer(addr: &str, timeout_ms: u64) -> bool {
     .unwrap_or(false)
 }
 
-pub async fn execute_task_payload(
-    task: &TaskRecord,
-    working_dir: &Path,
-    generic_apps: &[GenericAppManifest],
-    cancel_rx: watch::Receiver<bool>,
-    log_tx: mpsc::UnboundedSender<(EventStreamKind, String)>,
-) -> Result<ExecutionOutcome> {
+fn lease_environment(grants: &[ShortLivedLeaseGrant]) -> BTreeMap<String, String> {
     let mut lease_env = BTreeMap::new();
-    for (idx, grant) in task.granted_leases.iter().enumerate() {
+    for (idx, grant) in grants.iter().enumerate() {
         lease_env.insert(
             format!("ORCH_LEASE_{idx}_TOKEN"),
             grant.credential_value.clone(),
         );
         match grant.provider {
-            AccountProvider::Google | AccountProvider::GoogleDrive => {
+            AccountProvider::Google | AccountProvider::GoogleDrive
+                if grant.credential_kind == IssuedCredentialKind::OAuthAccessToken =>
+            {
                 lease_env.insert(
                     "ORCH_GOOGLE_ACCESS_TOKEN".into(),
                     grant.credential_value.clone(),
@@ -169,10 +302,51 @@ pub async fn execute_task_payload(
                     grant.credential_value.clone(),
                 );
             }
-            AccountProvider::GenericOAuth => {}
+            AccountProvider::GenericOAuth
+            | AccountProvider::Google
+            | AccountProvider::GoogleDrive => {}
         }
     }
 
+    lease_env
+}
+
+pub async fn execute_task_payload(
+    task: &TaskRecord,
+    working_dir: &Path,
+    generic_apps: &[GenericAppManifest],
+    mcp_ctx: DelegatedMcpContext<'_>,
+    cancel_rx: watch::Receiver<bool>,
+    log_tx: impl TaskLogSink,
+) -> Result<ExecutionOutcome> {
+    anyhow::ensure!(
+        !task.req.is_resident()
+            && !task
+                .session
+                .as_ref()
+                .is_some_and(|s| s.mode == AgentSessionMode::HerdrInteractive),
+        "Herdr dispatch requires a configured resident pool"
+    );
+    // Auto grants after the explicit request list belong to workspace setup,
+    // not to the child process (in particular, not to an arbitrary build).
+    let explicit = task
+        .granted_leases
+        .get(..task.req.resource_leases.len())
+        .context("missing task leases")?;
+    anyhow::ensure!(
+        explicit
+            .iter()
+            .zip(&task.req.resource_leases)
+            .all(|(g, r)| !g.credential_value.is_empty()
+                && g.provider == r.provider
+                && g.scopes == r.scopes),
+        "invalid task lease delivery"
+    );
+    let mut lease_env = lease_environment(explicit);
+    let attempt = task.attempt();
+    lease_env.insert("ORCH_TASK_ID".into(), task.task_id.clone());
+    lease_env.insert("ORCH_TURN_COUNT".into(), attempt.turn_count.to_string());
+    lease_env.insert("ORCH_RETRY_COUNT".into(), attempt.retry_count.to_string());
     let timeout_opt = task
         .req
         .timeout_secs
@@ -182,6 +356,13 @@ pub async fn execute_task_payload(
         TaskPayload::BuildTest { command, args, env } => {
             let mut merged_env = lease_env;
             for (k, v) in env {
+                anyhow::ensure!(
+                    !matches!(
+                        k.to_ascii_uppercase().as_str(),
+                        "ORCH_TASK_ID" | "ORCH_TURN_COUNT" | "ORCH_RETRY_COUNT"
+                    ),
+                    "reserved task identity variable: {k}"
+                );
                 merged_env.insert(k.clone(), v.clone());
             }
             run_streaming_subprocess(
@@ -201,20 +382,67 @@ pub async fn execute_task_payload(
             prompt,
             extra_args,
             inject_mcp_url,
+            role_template,
+            ..
         } => {
             let mut env_map = lease_env;
-            if let Some(mcp_url) = inject_mcp_url {
-                env_map.insert("ORCH_MCP_URL".into(), mcp_url.clone());
+            env_map.insert("ORCH_PARENT_TASK_ID".into(), task.task_id.clone());
+            environment::inject_mcp(&mut env_map, &mcp_ctx, inject_mcp_url.as_deref())?;
+            env_map.insert(
+                "ORCH_AGENT_INSTRUCTIONS".into(),
+                "Sub-agent & Inbox helpers available via `orch-cli`: `orch-cli ask \"<question>\"`, `orch-cli spawn --title \"<title>\" -- <cmd...>`, `orch-cli wait <task_id>`, `orch-cli children`.".into(),
+            );
+            if let Some(exe_dir) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+            {
+                let sep = if cfg!(windows) { ";" } else { ":" };
+                let cur_path = std::env::var("PATH").unwrap_or_default();
+                env_map.insert(
+                    "PATH".into(),
+                    format!("{}{sep}{cur_path}", exe_dir.display()),
+                );
             }
-            let (bin, cli_args) = build_agent_command(agent, prompt, extra_args);
-            let _ = log_tx.send((
+
+            let turn_count = attempt.turn_count;
+            let existing_sid = task
+                .session
+                .as_ref()
+                .and_then(|s| s.session_id.as_deref())
+                .filter(|s| !s.trim().is_empty());
+            let initial_prompt = match role_template {
+                Some(role) => format!("{}\n\nTask:\n{}", role.instructions(), prompt),
+                None => prompt.clone(),
+            };
+            let effective_prompt = if turn_count > 0 {
+                task.session
+                    .as_ref()
+                    .and_then(|s| s.follow_up_prompt.as_deref())
+                    .unwrap_or(prompt.as_str())
+            } else {
+                initial_prompt.as_str()
+            };
+
+            let (bin, cli_args) = build_agent_session_command(
+                agent,
+                prompt,
+                effective_prompt,
+                extra_args,
+                existing_sid,
+                turn_count > 0,
+                &mut env_map,
+            );
+            log_tx.emit((
                 EventStreamKind::AgentEvent,
-                format!("Invoking coding agent {:?} (`{}`)", agent, bin),
+                format!(
+                    "Invoking coding agent {:?} (`{}`, turn #{})",
+                    agent, bin, turn_count
+                ),
             ));
             if !command_exists(&bin) {
                 anyhow::bail!("coding agent CLI '{}' is not installed on this node", bin);
             }
-            run_streaming_subprocess(
+            run_streaming_subprocess_with_interrupt(
                 &bin,
                 &cli_args,
                 working_dir,
@@ -222,6 +450,7 @@ pub async fn execute_task_payload(
                 EventStreamKind::AgentEvent,
                 timeout_opt,
                 cancel_rx,
+                mcp_ctx.interrupt_rx,
                 log_tx,
             )
             .await
@@ -243,334 +472,5 @@ pub async fn execute_task_payload(
             )
             .await
         }
-    }
-}
-
-pub fn build_agent_command(
-    agent: &AgentKind,
-    prompt: &str,
-    extra_args: &[String],
-) -> (String, Vec<String>) {
-    match agent {
-        AgentKind::Codex => {
-            let mut args = vec!["exec".to_string(), prompt.to_string()];
-            args.extend_from_slice(extra_args);
-            ("codex".to_string(), args)
-        }
-        AgentKind::ClaudeCode => {
-            let mut args = vec![
-                "-p".to_string(),
-                prompt.to_string(),
-                "--output-format".to_string(),
-                "stream-json".to_string(),
-                "--verbose".to_string(),
-            ];
-            args.extend_from_slice(extra_args);
-            ("claude".to_string(), args)
-        }
-        AgentKind::GeminiCli => {
-            let mut args = vec!["-p".to_string(), prompt.to_string()];
-            args.extend_from_slice(extra_args);
-            ("gemini".to_string(), args)
-        }
-        AgentKind::CustomCli => {
-            let bin = extra_args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "echo".to_string());
-            let mut args: Vec<String> = extra_args.iter().skip(1).cloned().collect();
-            args.push(prompt.to_string());
-            (bin, args)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn invoke_local_application(
-    app_id: &str,
-    action: &str,
-    params: &Value,
-    generic_apps: &[GenericAppManifest],
-    lease_env: &BTreeMap<String, String>,
-    timeout_opt: Option<Duration>,
-    cancel_rx: watch::Receiver<bool>,
-    log_tx: mpsc::UnboundedSender<(EventStreamKind, String)>,
-) -> Result<ExecutionOutcome> {
-    let client = shared_http_client();
-
-    if app_id.eq_ignore_ascii_case("loom") {
-        let base_url = std::env::var("LOOM_DAEMON_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
-        let token = std::env::var("LOOM_DAEMON_TOKEN").ok();
-        let endpoint = match action {
-            "status" => format!("{base_url}/status"),
-            "invoke" => format!("{base_url}/v1/invoke"),
-            custom => format!("{base_url}/{}", custom.trim_start_matches('/')),
-        };
-        let mut req = if action == "status" {
-            client.get(&endpoint)
-        } else {
-            client.post(&endpoint).json(params)
-        };
-        if let Some(t) = token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req
-            .send()
-            .await
-            .context("failed to reach local Loom daemon")?;
-        let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        let _ = log_tx.send((
-            EventStreamKind::Stdout,
-            format!("Loom [{}] -> HTTP {}: {}", action, code, text),
-        ));
-        return Ok(ExecutionOutcome {
-            kind: ExecutionOutcomeKind::Completed,
-            exit_code: if (200..300).contains(&code) { 0 } else { 1 },
-            summary: format!("Loom action '{action}' HTTP {code}"),
-        });
-    }
-
-    if app_id.eq_ignore_ascii_case("beaver") {
-        let base_url =
-            std::env::var("BEAVER_API_URL").unwrap_or_else(|_| "http://127.0.0.1:4780".to_string());
-        let endpoint = format!("{base_url}/{}", action.trim_start_matches('/'));
-        let resp = client
-            .post(&endpoint)
-            .json(params)
-            .send()
-            .await
-            .context("failed to reach local Beaver API")?;
-        let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        let _ = log_tx.send((
-            EventStreamKind::Stdout,
-            format!("Beaver [{}] -> HTTP {}: {}", action, code, text),
-        ));
-        return Ok(ExecutionOutcome {
-            kind: ExecutionOutcomeKind::Completed,
-            exit_code: if (200..300).contains(&code) { 0 } else { 1 },
-            summary: format!("Beaver action '{action}' HTTP {code}"),
-        });
-    }
-
-    let Some(manifest) = generic_apps
-        .iter()
-        .find(|m| m.app_id.eq_ignore_ascii_case(app_id))
-    else {
-        anyhow::bail!("local app '{app_id}' is not registered on this node");
-    };
-
-    match &manifest.trigger {
-        GenericTriggerSpec::HttpWebhook {
-            base_url,
-            bearer_env,
-            ..
-        } => {
-            let url = format!(
-                "{}/{}",
-                base_url.trim_end_matches('/'),
-                action.trim_start_matches('/')
-            );
-            let mut req = client.post(&url).json(params);
-            if let Some(env_name) = bearer_env {
-                if let Ok(tok) = std::env::var(env_name) {
-                    req = req.bearer_auth(tok);
-                }
-            }
-            let resp = req.send().await?;
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            let _ = log_tx.send((EventStreamKind::Stdout, body));
-            Ok(ExecutionOutcome {
-                kind: ExecutionOutcomeKind::Completed,
-                exit_code: if (200..300).contains(&status) { 0 } else { 1 },
-                summary: format!("Generic webhook '{}' HTTP {status}", manifest.display_name),
-            })
-        }
-        GenericTriggerSpec::LocalIpc {
-            pipe_or_socket_path,
-        } => {
-            let envelope = json!({ "action": action, "params": params }).to_string();
-            std::fs::write(pipe_or_socket_path, format!("{envelope}\n"))
-                .context("failed writing to local IPC endpoint")?;
-            let _ = log_tx.send((
-                EventStreamKind::Stdout,
-                format!("Delivered IPC payload to {pipe_or_socket_path}"),
-            ));
-            Ok(ExecutionOutcome {
-                kind: ExecutionOutcomeKind::Completed,
-                exit_code: 0,
-                summary: format!("IPC delivered to '{}'", manifest.display_name),
-            })
-        }
-        GenericTriggerSpec::ManagedCli {
-            executable,
-            default_args,
-            working_dir,
-        } => {
-            let mut args = default_args.clone();
-            args.push(action.to_string());
-            if !params.is_null() {
-                args.push(params.to_string());
-            }
-            let cwd = working_dir
-                .as_ref()
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            run_streaming_subprocess(
-                executable,
-                &args,
-                &cwd,
-                lease_env,
-                EventStreamKind::Stdout,
-                timeout_opt,
-                cancel_rx,
-                log_tx,
-            )
-            .await
-        }
-    }
-}
-
-async fn terminate_child_process_tree(child: &mut tokio::process::Child) {
-    #[cfg(target_os = "windows")]
-    if let Some(pid) = child.id() {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
-    let _ = child.kill().await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_streaming_subprocess(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    env_vars: &BTreeMap<String, String>,
-    stdout_kind: EventStreamKind,
-    timeout_opt: Option<Duration>,
-    mut cancel_rx: watch::Receiver<bool>,
-    log_tx: mpsc::UnboundedSender<(EventStreamKind, String)>,
-) -> Result<ExecutionOutcome> {
-    if *cancel_rx.borrow() {
-        return Ok(ExecutionOutcome {
-            kind: ExecutionOutcomeKind::Cancelled,
-            exit_code: -1,
-            summary: "Cancelled before subprocess spawn".into(),
-        });
-    }
-
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .envs(env_vars)
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn '{}'", program))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let tx_out = log_tx.clone();
-    let out_task = tokio::spawn(async move {
-        if let Some(out) = stdout {
-            let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tx_out.send((stdout_kind, line));
-            }
-        }
-    });
-
-    let tx_err = log_tx.clone();
-    let err_task = tokio::spawn(async move {
-        if let Some(err) = stderr {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tx_err.send((EventStreamKind::Stderr, line));
-            }
-        }
-    });
-
-    let timeout_sleep = async {
-        match timeout_opt {
-            Some(dur) => tokio::time::sleep(dur).await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-
-    let outcome = tokio::select! {
-        wait_res = child.wait() => {
-            let status = wait_res?;
-            let code = status.code().unwrap_or(-1);
-            ExecutionOutcome {
-                kind: ExecutionOutcomeKind::Completed,
-                exit_code: code,
-                summary: format!("Process '{}' exited with code {code}", program),
-            }
-        }
-        _ = async {
-            while cancel_rx.changed().await.is_ok() {
-                if *cancel_rx.borrow() {
-                    break;
-                }
-            }
-        } => {
-            terminate_child_process_tree(&mut child).await;
-            let _ = log_tx.send((
-                EventStreamKind::System,
-                format!("Killed running subprocess '{}' upon CancelTask signal", program),
-            ));
-            ExecutionOutcome {
-                kind: ExecutionOutcomeKind::Cancelled,
-                exit_code: -1,
-                summary: format!("Process '{}' killed by CancelTask", program),
-            }
-        }
-        _ = timeout_sleep => {
-            terminate_child_process_tree(&mut child).await;
-            let _ = log_tx.send((
-                EventStreamKind::System,
-                format!("Killed subprocess '{}' after exceeding timeout", program),
-            ));
-            ExecutionOutcome {
-                kind: ExecutionOutcomeKind::TimedOut,
-                exit_code: -1,
-                summary: format!("Process '{}' timed out and was terminated", program),
-            }
-        }
-    };
-
-    let _ = out_task.await;
-    let _ = err_task.await;
-    Ok(outcome)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn builds_expected_agent_cli_invocations() {
-        let (bin, args) = build_agent_command(&AgentKind::Codex, "Fix unit tests", &[]);
-        assert_eq!(bin, "codex");
-        assert_eq!(args, vec!["exec", "Fix unit tests"]);
-
-        let (bin2, args2) = build_agent_command(&AgentKind::ClaudeCode, "Refactor module", &[]);
-        assert_eq!(bin2, "claude");
-        assert!(args2.contains(&"stream-json".to_string()));
-
-        let (bin3, args3) = build_agent_command(&AgentKind::GeminiCli, "Audit docs", &[]);
-        assert_eq!(bin3, "gemini");
-        assert_eq!(args3, vec!["-p", "Audit docs"]);
     }
 }

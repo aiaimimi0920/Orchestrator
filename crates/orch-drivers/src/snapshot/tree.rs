@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 const EXCLUDED_DIRS: &[&str] = &[
     ".git",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".azure",
+    ".kube",
     "target",
     "build",
     "dist",
@@ -27,15 +32,46 @@ fn excluded(name: &str, directory: bool) -> bool {
     let name = name.to_ascii_lowercase();
     // A linked Git worktree uses a .git file instead of a directory.
     name == ".git"
+        || name == ".env"
+        || (name.starts_with(".env.") && name != ".env.example")
+        || name == ".dev.vars"
+        || name.starts_with(".dev.vars.")
+        || matches!(
+            name.as_str(),
+            ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | "_netrc"
+                | "orch-node-credentials.json"
+                | "id_ed25519"
+                | "id_rsa"
+                | "id_ecdsa"
+                | "id_dsa"
+        )
         || if directory {
             EXCLUDED_DIRS.contains(&name.as_str())
                 || ["target-", "target_", ".tmp-", "tmp-"]
                     .iter()
                     .any(|s| name.starts_with(s))
         } else {
-            [".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".pyc", ".tmp"]
-                .iter()
-                .any(|s| name.ends_with(s))
+            [
+                ".sqlite3",
+                ".sqlite3-wal",
+                ".sqlite3-shm",
+                ".sqlite3-journal",
+                ".sqlite",
+                ".sqlite-wal",
+                ".sqlite-shm",
+                ".sqlite-journal",
+                ".pem",
+                ".key",
+                ".p12",
+                ".pfx",
+                ".pyc",
+                ".tmp",
+            ]
+            .iter()
+            .any(|s| name.ends_with(s))
         }
 }
 
@@ -80,15 +116,28 @@ pub(super) fn walk(
 }
 
 pub(super) fn check_root(root: &Path) -> Result<()> {
-    for ancestor in std::path::absolute(root)?.ancestors() {
-        if let Some(meta) = metadata_without_link(ancestor)? {
-            ensure!(
-                meta.is_dir(),
-                "snapshot root must be a directory: {}",
-                ancestor.display()
-            );
-        }
+    crate::paths::scratch_directory(root)?;
+    Ok(())
+}
+
+pub(super) fn require_empty(root: &Path) -> Result<()> {
+    if metadata_without_link(root)?.is_some() {
+        ensure!(
+            std::fs::read_dir(root)?.next().transpose()?.is_none(),
+            "snapshot-pull requires a new or empty destination; existing files were not changed"
+        );
     }
+    Ok(())
+}
+
+pub(super) fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().context("missing snapshot parent")?;
+    check_root(parent)?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = std::fs::File::create_new(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -152,5 +201,63 @@ pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
             return Err(e.into());
         }
         return Ok(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{pack_workspace_snapshot, restore_new_workspace, unpack_workspace_snapshot};
+    use std::fs;
+
+    #[test]
+    fn sensitive_files_are_neither_transferred_nor_pruned_and_restore_never_overwrites() {
+        let root =
+            std::env::temp_dir().join(format!("snapshot-local-state-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dest = root.join("restore");
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let empty = pack_workspace_snapshot(&source, "test").unwrap();
+        let excluded = [
+            ".env",
+            ".env.local",
+            ".ENV.Production",
+            ".dev.vars",
+            ".dev.vars.preview",
+            "assets/auth.key",
+            "test.pem",
+            "config/.npmrc",
+            ".ssh/config",
+            ".aws/credentials",
+            "orch-node-credentials.json",
+            "store.sqlite-wal",
+        ];
+        for name in excluded {
+            let file = source.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "fixture-only").unwrap();
+            assert!(super::target(&source, name).is_err());
+        }
+        fs::write(source.join(".env.example"), "sample").unwrap();
+        let bundle = pack_workspace_snapshot(&source, "test").unwrap();
+        assert_eq!(bundle.files.len(), 1);
+        assert_eq!(bundle.files[0].rel_path, ".env.example");
+        assert_eq!(restore_new_workspace(&bundle, &dest).unwrap(), 1);
+        fs::write(dest.join(".env.example"), "draft").unwrap();
+        assert!(restore_new_workspace(&bundle, &dest).is_err());
+        assert!(restore_new_workspace(&empty, &dest).is_err());
+        assert!(super::create_file(&dest.join(".env.example"), b"other").is_err());
+        assert_eq!(
+            fs::read_to_string(dest.join(".env.example")).unwrap(),
+            "draft"
+        );
+        unpack_workspace_snapshot(&empty, &source).unwrap();
+        for name in excluded {
+            assert_eq!(
+                fs::read_to_string(source.join(name)).unwrap(),
+                "fixture-only"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

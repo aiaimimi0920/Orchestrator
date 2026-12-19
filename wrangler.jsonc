@@ -1,39 +1,43 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "orchestrator-hub",
-  "main": "apps/orch-cf-worker/build/worker/shim.mjs",
+  "main": "apps/orch-cf-worker/account/entry.mjs",
   "compatibility_date": "2025-04-01",
   "vars": {
-    "ORCH_DEFAULT_HUB_ID": "default"
+    "ORCH_APP_ORIGIN": "https://orch.yamiyu.com",
+    "NACCOUNT_CLIENT_ID": ""
   },
   "build": {
     "command": "cargo install --locked --version 0.7.5 --bin worker-build worker-build && worker-build --release --no-opt -- --locked",
     "cwd": "apps/orch-cf-worker"
   },
   "observability": {
-    "enabled": true,
+    "enabled": false,
     "traces": {
-      "enabled": true,
-      "head_sampling_rate": 1.0
+      "enabled": false
     }
   },
   "assets": {
     "directory": "./apps/web/dist",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    "run_worker_first": true
   },
   "durable_objects": {
     "bindings": [
       {
         "name": "HUB_COORDINATOR",
         "class_name": "HubCoordinatorDo"
-      }
+      },
+      {"name":"ACCOUNT_HUB","class_name":"AccountHub"},
+      {"name":"BROWSER_GRANT","class_name":"BrowserGrant"}
     ]
   },
   "migrations": [
     {
       "tag": "v1",
       "new_sqlite_classes": ["HubCoordinatorDo"]
-    }
+    },
+    {"tag":"v2-naccount","new_sqlite_classes":["AccountHub","BrowserGrant"]}
   ],
   "r2_buckets": [
     {
