@@ -198,3 +198,30 @@ test('copied task shows inherited links and retries; new tasks do not replay',()
   assert.equal(r.retry_on_disconnect,false);
   assert.equal(record.req.depends_on.length,1);
 });
+
+test('easyemail app_action parses JSON params and settings send-approval switch persists cleanly',async()=>{
+  const requests=[];
+  const {page,element}=compose(async(url,init)=>{
+    requests.push({url,method:init.method,body:init.body?JSON.parse(init.body):null});
+    return Response.json({require_send_approval:true});
+  });
+  element('task-kind').value='app_easyemail';
+  element('task-action').value='send_email';
+  element('task-app-params').value='bad json';
+  page.changeKind();
+  assert.throws(()=>page.composeRequest(),/JSON 对象/);
+  element('task-app-params').value='{"sourceKind":"normal_account","sourceId":"acc_1","to":["u@example.com"],"subject":"Hi"}';
+  const spec=page.composeRequest();
+  assert.equal(spec.payload.kind,'app_action');
+  assert.equal(spec.payload.app_id,'easyemail');
+  assert.equal(spec.payload.action,'send_email');
+  assert.deepEqual([...spec.payload.params.to],['u@example.com']);
+  assert.equal(spec.requires_approval,false);
+
+  element('require-send-approval').checked=true;
+  await page.saveSendApproval();
+  assert.equal(requests[0].url,'/v1/settings');
+  assert.equal(requests[0].method,'PUT');
+  assert.deepEqual(requests[0].body,{require_send_approval:true});
+  assert.equal(element('require-send-approval').checked,true);
+});

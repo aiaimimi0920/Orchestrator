@@ -84,6 +84,9 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         if record.req.target_kind != TaskTargetKind::DirectNode {
             return Err("cannot dispatch a Loom target to a direct node".into());
         }
+        if crate::settings::is_cloud_delegated_payload(&record.req.payload) {
+            return Ok(None);
+        }
         let decision = self
             .router
             .select_node_excluding(nodes, &record.req, &record.task_id, excluded_nodes)
@@ -290,16 +293,24 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
 
     fn park_in_pending_queue(&self, record: &mut TaskRecord, now: u64) -> Result<(), String> {
         let first_park = record.score_breakdown.is_none() || record.state != TaskState::Queued;
+        let cloud_delegated = crate::settings::is_cloud_delegated_payload(&record.req.payload);
         record.state = TaskState::Queued;
         record.assigned_node_id = None;
-        record.score_breakdown =
-            Some("Queued: waiting for a matching worker with an available slot".into());
+        record.score_breakdown = Some(if cloud_delegated {
+            "Queued: awaiting NAccount first-party cloud execution".into()
+        } else {
+            "Queued: waiting for a matching worker with an available slot".into()
+        });
         record.updated_at_ms = now;
         self.storage.upsert_task(record)?;
         if first_park {
             self.log_committed(
                 &record.task_id,
-                "No matching worker available; parked in elastic FIFO queue",
+                if cloud_delegated {
+                    "Queued for NAccount first-party cloud delegation"
+                } else {
+                    "No matching worker available; parked in elastic FIFO queue"
+                },
                 now,
             );
         }

@@ -448,4 +448,16 @@ impl HubStorage for SqliteHubStorage {
     ) -> std::result::Result<bool, String> {
         self.compare_account_change_impl(change)
     }
+
+    fn get_workspace_settings(&self) -> std::result::Result<WorkspaceSettings, String> {
+        self.get_workspace_settings_impl()
+    }
+
+    fn set_workspace_settings(
+        &self,
+        settings: &WorkspaceSettings,
+        updated_at_ms: u64,
+    ) -> std::result::Result<(), String> {
+        self.set_workspace_settings_impl(settings, updated_at_ms)
+    }
 }

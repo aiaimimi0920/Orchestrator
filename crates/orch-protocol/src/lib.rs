@@ -131,6 +131,21 @@ pub struct ResourceLeaseRequirement {
     pub preferred_account_label: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSettings {
+    #[serde(default)]
+    pub require_send_approval: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudAppCompletionRequest {
+    pub task_id: String,
+    pub succeeded: bool,
+    pub summary: String,
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmitTaskRequest {
     pub title: String,

@@ -15,6 +15,7 @@ function changeKind() {
   }
   for (const [wrap,id,yes] of [['command-fields','task-cmd',k==='build_test'],['agent-fields','task-prompt',k.startsWith('agent_')],
     ['app-fields','task-action',k.startsWith('app_')]]) { show(wrap,yes); $(id).required=yes; }
+  if (k==='app_easyemail') show('dispatch-note',false);
 }
 function resetComposer() {
   state.clone=null; $('task-form').reset();
@@ -41,7 +42,9 @@ function fillClone(t) {
   $('task-cmd').value=p.command||''; $('task-args').value=(p.args||[]).join('\n');
   $('task-prompt').value=p.prompt||''; $('task-role-template').value=p.role_template||'';
   $('task-session-mode').value=p.session_mode||'headless_resume';
-  $('task-action').value=p.action||''; changeKind();
+  $('task-action').value=p.action||'';
+  $('task-app-params').value=p.params && Object.keys(p.params).length ? JSON.stringify(p.params) : '';
+  changeKind();
   const notes=[`副本源：${t.task_id}`];
   if (r.parent_task_id) notes.push(`原父任务：${r.parent_task_id}`);
   if (r.depends_on?.length) notes.push(`原上游：${r.depends_on.join('、')}`);
@@ -69,8 +72,18 @@ function composeRequest() {
     payload={...(payload||{kind:'agent_dispatch',agent:agents[k],extra_args:[],inject_mcp_url:null}),
       prompt:val('task-prompt'),session_mode:val('task-session-mode')||'headless_resume',...(role?{role_template:role}:{})};
     if (!role) delete payload.role_template;
+  } else {
+    const rawParams=val('task-app-params');
+    let parsedParams=payload?.params||{};
+    if (rawParams) {
+      try {
+        const v=JSON.parse(rawParams);
+        if (!v || typeof v!=='object' || Array.isArray(v)) throw Error();
+        parsedParams=v;
+      } catch { validation('应用参数必须是有效的 JSON 对象。'); }
+    } else if (!old || kindOf(old)!==k) parsedParams={};
+    payload={...(payload||{kind:'app_action',app_id:k.slice(4),params:{}}),action:val('task-action'),params:parsedParams};
   }
-  else payload={...(payload||{kind:'app_action',app_id:k.slice(4),params:{}}),action:val('task-action')};
   if (!val('task-title') || !(payload.command || payload.prompt || payload.action)) validation('请填写任务标题与执行内容。');
   const retry=original?.max_retries>0 && $('keep-retries').checked;
   const resident=payload.session_mode==='herdr_interactive';
@@ -83,7 +96,7 @@ function composeRequest() {
     parent_task_id:original && $('keep-parent').checked ? original.parent_task_id : null,
     depends_on:original && $('keep-deps').checked ? original.depends_on : [],
     max_retries:retry?original.max_retries:0,retry_on_disconnect:retry && original.retry_on_disconnect!==false,
-    affinity:val('task-affinity'),pinned_node_id:val('task-pinned-node')||null,requires_approval:resident||$('task-approval').checked,payload};
+    affinity:val('task-affinity'),pinned_node_id:val('task-pinned-node')||null,requires_approval:resident||!!$('task-approval').checked,payload};
 }
 function composerStamp() {
   return JSON.stringify(Array.from($('task-form').elements,el=>[el.value,el.checked]));

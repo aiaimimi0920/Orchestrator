@@ -191,6 +191,11 @@ export class LoomRegistry {
     this.ready=true;
     return res;
   }
+  enableDirectCatalog(loomId) {
+    this.schema();
+    this.ready=true;
+    this.storage.sql.exec('INSERT OR REPLACE INTO orch_loom_catalog_access VALUES (?,1)',loomId);
+  }
   setAccess(loomId,generation,enabled) {
     const res=this.storage.transactionSync(()=>{
       if(this.hasTombstone(loomId)) return error('该 Loom 绑定已在 NAccount 撤销。',403);

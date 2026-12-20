@@ -232,3 +232,34 @@ pub(super) async fn handle_report_cooldown(
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
+
+pub(super) async fn handle_get_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_admin_authorized(&headers, &state.admin_token) {
+        return unauthorized_response();
+    }
+    match state.engine.get_settings() {
+        Ok(settings) => Json(settings).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn handle_put_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkspaceSettings>,
+) -> Response {
+    if !is_admin_authorized(&headers, &state.admin_token) {
+        return unauthorized_response();
+    }
+    match state.engine.update_settings(req) {
+        Ok(settings) => Json(settings).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}

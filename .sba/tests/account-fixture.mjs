@@ -23,7 +23,7 @@ export async function localFixture(port,{dryRun,catalogReceipts=false,localhost=
       if(await enrollment.consume(req,res,u)) return;
       if(u.pathname==='/login' && q.get('redirect_uri')===origin+'/auth/callback' &&
           q.get('client_id')===cfg.vars.NACCOUNT_CLIENT_ID && q.get('code_challenge_method')==='S256' &&
-          q.get('scope')==='openid profile' && q.get('response_type')==='code') {
+          ['openid profile','openid profile offline_access'].includes(q.get('scope')) && q.get('response_type')==='code') {
         if(!q.has('subject')) {
           res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Referrer-Policy':'no-referrer',
             'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"});
@@ -48,8 +48,12 @@ export async function localFixture(port,{dryRun,catalogReceipts=false,localhost=
       }
       const access=req.headers.authorization?.slice(7), sub=tokens.get(access);
       if(u.pathname==='/oauth2/v1/userinfo' && sub) {
-        tokens.delete(access);res.setHeader('Content-Type','application/json');
+        res.setHeader('Content-Type','application/json');
         return res.end(JSON.stringify({sub,authId:sub,nickname:`演示账号 ${sub}`}));
+      }
+      if(u.pathname==='/api/orch/v1/directory' && sub) {
+        res.setHeader('Content-Type','application/json');
+        return res.end(JSON.stringify({protocol:'naccount.directory.v1',issuer:issuerOrigin,sub,checkedAtMs:Date.now(),apps:[],looms:[]}));
       }
     } catch { /* Return a generic fixture error; do not log credentials. */ }
     res.writeHead(400);res.end('invalid local fixture request');

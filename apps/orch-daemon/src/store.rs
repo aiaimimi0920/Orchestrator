@@ -25,6 +25,7 @@ mod health;
 pub mod inspect;
 mod mcp_clients;
 mod recovery;
+mod settings;
 mod sql_accounts;
 mod submissions;
 pub use health::HealthMetrics;

@@ -9,6 +9,7 @@ mod chain;
 mod looms;
 mod scheduling;
 mod sessions;
+mod settings;
 mod staging;
 mod workflows;
 
@@ -48,6 +49,7 @@ struct IndexedMemInner {
     clients: BTreeMap<String, McpClient>,
     submissions: BTreeMap<String, submission::Binding>,
     workflows: BTreeMap<String, workflow_submission::Binding>,
+    settings: WorkspaceSettings,
 }
 
 #[derive(Default)]
@@ -396,5 +398,16 @@ impl HubStorage for IndexedMemStore {
             return Ok(false);
         }
         self.write_account(&change.replacement, change.now, false)
+    }
+    fn get_workspace_settings(&self) -> Result<WorkspaceSettings, String> {
+        Ok(self.0.borrow().settings.clone())
+    }
+    fn set_workspace_settings(
+        &self,
+        settings: &WorkspaceSettings,
+        _: u64,
+    ) -> Result<(), String> {
+        self.0.borrow_mut().settings = settings.clone();
+        Ok(())
     }
 }

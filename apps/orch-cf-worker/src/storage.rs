@@ -6,6 +6,7 @@ mod accounts_events;
 mod looms;
 mod mcp_clients;
 mod nodes;
+mod settings;
 mod submissions;
 
 pub(super) struct DoSqlStorage<'a> {
@@ -68,6 +69,18 @@ impl<'a> HubStorage for DoSqlStorage<'a> {
 
     fn list_loom_domains(&self) -> std::result::Result<Vec<LoomDomainEntry>, String> {
         looms::list(self.state, EdgeClock.now_ms())
+    }
+
+    fn get_workspace_settings(&self) -> std::result::Result<WorkspaceSettings, String> {
+        self.get_workspace_settings_impl()
+    }
+
+    fn set_workspace_settings(
+        &self,
+        settings: &WorkspaceSettings,
+        updated_at_ms: u64,
+    ) -> std::result::Result<(), String> {
+        self.set_workspace_settings_impl(settings, updated_at_ms)
     }
 
     fn get_task(&self, task_id: &str) -> std::result::Result<Option<TaskRecord>, String> {

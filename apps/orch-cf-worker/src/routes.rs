@@ -383,6 +383,24 @@ impl HubCoordinatorDo {
                     Err(e) => Response::error(e, 400),
                 }
             }
+            (Method::Get, "/v1/settings") => match engine.get_settings() {
+                Ok(s) => Response::from_json(&s),
+                Err(e) => Response::error(e, 500),
+            },
+            (Method::Put, "/v1/settings") => {
+                let body: WorkspaceSettings = request_json!(req);
+                match engine.update_settings(body) {
+                    Ok(s) => Response::from_json(&s),
+                    Err(e) => Response::error(e, 400),
+                }
+            }
+            (Method::Post, "/v1/internal/cloud-app-complete") => {
+                let body: CloudAppCompletionRequest = request_json!(req);
+                match engine.complete_cloud_app_task(body) {
+                    Ok(rec) => Response::from_json(&rec),
+                    Err(e) => Response::error(e, 422),
+                }
+            }
             _ => Response::error("not found", 404),
         }
     }

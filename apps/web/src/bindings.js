@@ -55,6 +55,7 @@ $('task-search').addEventListener('input',()=>{
 $('task-kind').addEventListener('change',changeKind);
 $('task-session-mode').addEventListener('change',changeKind);
 bindThemePicker();
+$('require-send-approval').addEventListener('change',()=>void guarded($('require-send-approval'),saveSendApproval));
 $('auto-refresh').addEventListener('change',toggleAutoRefresh);
 window.addEventListener('hashchange',()=>{ if(location.hash==='#main-content') { $('main-content').focus(); return; } renderRoute(true); });
 text('hub-label',location.host);

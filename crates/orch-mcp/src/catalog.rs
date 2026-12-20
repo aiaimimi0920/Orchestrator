@@ -29,7 +29,7 @@ pub(super) fn build_tool_catalog(
             let first = tools.len();
             tools.push(json!({
                 "name": "tasks_dispatch",
-                "description": "Legacy dispatch without deduplication. Agents require nodes_read and tasks_read for delegation. Explicit resource_leases require accounts_lease. Without tasks_read the receipt has only task_id and state. Experimental herdr_interactive requires read-only Codex, an enabled project_id, requires_approval:true, max_retries:0, no extra_args or leases; no headless fallback.",
+                "description": "Legacy dispatch without deduplication. Agents require nodes_read and tasks_read for delegation. Explicit resource_leases require accounts_lease. Without tasks_read the receipt has only task_id and state. Supports app_action payloads for EasyEmail (app_id:\"easyemail\", actions: list_mailboxes|sync|list_messages|read_message|send_email|reply_email) and NAccount-connected Loom nodes (app_id:\"loom\", actions: status|devices|hosted_accounts|invoke). Outbound send actions execute directly by default unless workspace require_send_approval is enabled. Experimental herdr_interactive requires read-only Codex, an enabled project_id, requires_approval:true, max_retries:0, no extra_args or leases; no headless fallback.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["title", "payload"],

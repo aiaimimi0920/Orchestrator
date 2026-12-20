@@ -72,7 +72,7 @@ test('idle AccountHub retains only live rows and never delays a nearer repair',a
     host:'127.0.0.1',port:0,compatibilityDate:'2025-04-01',modulesRoot:dir,
     modules:[js('test-entry.mjs',harness),js('build/worker/shim.mjs',"export {HubCoordinatorDo} from '../index.js'"),
       js('build/index.js'),{type:'CompiledWasm',path:join(dir,'build/index_bg.wasm')},
-      ...['workspace','workspace-binding','identity','catalog-sync','enrollment','bounded-body','loom-registry']
+      ...['workspace','workspace-binding','identity','catalog-sync','enrollment','bounded-body','loom-registry','naccount-bridge']
         .map(n=>js('account/'+n+'.mjs'))],
     durableObjects:{TEST_HUB:{className:'Fixture',useSQLite:true}},
     bindings:{ORCH_MASTER_SECRET:randomUUID()},outboundService:async req=>{

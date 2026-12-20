@@ -168,6 +168,10 @@ pub fn build_router_for_hub(cfg: DaemonConfig, expected: Option<&str>) -> Result
             get(|| async { Json(json!({"mode":"local-admin"})) }),
         )
         .route("/v1/health", get(handle_health))
+        .route(
+            "/v1/settings",
+            get(handle_get_settings).put(handle_put_settings),
+        )
         .route("/v1/pairing/codes", post(handle_create_pairing))
         .route("/v1/pairing/complete", post(handle_complete_pairing))
         .route(

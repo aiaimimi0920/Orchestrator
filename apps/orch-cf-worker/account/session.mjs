@@ -1,4 +1,5 @@
 import {cookie,digest,error,json,random,readCookie,redirect,redeem,validHandle} from './identity.mjs';
+import {encryptSessionToken,NACCOUNT_STORE_TOKENS_URL} from './naccount-bridge.mjs';
 
 // One object per random browser credential, not one global auth bottleneck.
 // Transactional TAKE is atomic even for simultaneous callbacks. No upstream tokens
@@ -62,7 +63,7 @@ export async function authRoute(req,env,cfg) {
     await grant(env,'flow',flow,'create',{expires:Date.now()+600000,data:{realm:realm(cfg),state,verifier}});
     const url=new URL('/login',cfg.issuer);
     url.search=new URLSearchParams({client_id:cfg.client,redirect_uri:cfg.redirect,response_type:'code',
-      scope:'openid profile',state,code_challenge:await digest(verifier),code_challenge_method:'S256'});
+      scope:'openid profile offline_access',state,code_challenge:await digest(verifier),code_challenge_method:'S256'});
     return redirect(url.href,[cookie(cfg,'flow',flow,600)]);
   }
   if (path==='/auth/callback' && req.method==='GET') {
@@ -75,11 +76,16 @@ export async function authRoute(req,env,cfg) {
       const reason=['token_unavailable','userinfo_unavailable','token_rejected','userinfo_rejected'].includes(e.message)?e.message:'invalid_identity';
       return redirect(`/?login=${reason}`,[cookie(cfg,'flow','',0)]);
     }
-    const sid=random(), oldSid=readCookie(req,cfg,'session'), workspace=env.ACCOUNT_HUB.idFromName(account.owner).toString();
+    const sid=random(), oldSid=readCookie(req,cfg,'session'), targetId=env.ACCOUNT_HUB.idFromName(account.owner), workspace=targetId.toString();
+    const vault=await encryptSessionToken(env.ORCH_MASTER_SECRET,workspace,account.sub,account.accessToken,account.expires);
     await Promise.all([
       oldSid && oldSid!==sid ? grant(env,'session',oldSid,'clear') : null,
       grant(env,'session',sid,'create',{expires:account.expires,
-        data:{workspace,realm:realm(cfg),guard:random(),label:account.label}}),
+        data:{workspace,realm:realm(cfg),guard:random(),label:account.label,...(vault?{vault}:{})}}),
+      account.sub && account.accessToken && account.refreshToken ? env.ACCOUNT_HUB.get(targetId).fetch(new Request(NACCOUNT_STORE_TOKENS_URL,{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({sub:account.sub,accessToken:account.accessToken,refreshToken:account.refreshToken,expiresAt:account.expires}),
+      })).catch(()=>null) : null,
     ]);
     const ttl=Math.floor((account.expires-Date.now())/1000);
     if(ttl<=0) return fail();

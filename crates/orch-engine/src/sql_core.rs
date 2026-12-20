@@ -70,8 +70,21 @@ pub const CORE_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_lease_audit_created ON lease_audit(created_at_ms)",
     crate::account_change::VIEW,
     crate::account_change::TRIGGER,
+    "CREATE TABLE IF NOT EXISTS workspace_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        require_send_approval INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
+    )",
 ];
 
+pub const GET_WORKSPACE_SETTINGS: &str =
+    "SELECT require_send_approval FROM workspace_settings WHERE id = 1";
+pub const UPSERT_WORKSPACE_SETTINGS: &str =
+    "INSERT INTO workspace_settings (id, require_send_approval, updated_at_ms)
+     VALUES (1, ?1, ?2)
+     ON CONFLICT(id) DO UPDATE SET
+       require_send_approval = excluded.require_send_approval,
+       updated_at_ms = excluded.updated_at_ms";
 pub const INSERT_PAIRING_CODE: &str =
     "INSERT INTO pairing_codes (code, label, expires_at_ms) VALUES (?1, ?2, ?3)";
 pub const CONSUME_PAIRING_CODE: &str =

@@ -59,10 +59,13 @@ async function refreshLooms(current) {
     if(!current()) return;
     html('looms-list',data.looms.length?data.looms.map((loom,idx)=>{
       const entry=catalogs[idx]||{catalog:null,error:false};
-      const uplink=entry.catalog?.uplinkConnected===true?'上行已连接':'未建立在线连接';
-      const exec=entry.catalog?.canExecute===true?'已授权执行':'未授权执行';
+      const liveNode=Array.isArray(state.nodes)?state.nodes.find(n=>n.node_id===loom.loomId):null;
+      const execReady=!!liveNode || loom.canExecute===true || entry.catalog?.canExecute===true;
+      const uplink=liveNode?.online || entry.catalog?.uplinkConnected===true?'上行已连接':'未建立在线连接';
+      const exec=execReady?'已授权执行':'未授权执行';
+      const badge=liveNode?.online?'<span class="pill success">在线可执行</span>':execReady?'<span class="pill signal">已授权执行</span>':'<span class="pill muted">仅登记</span>';
       return `<article class="resource-row">
-      <div class="spread"><strong>${esc(loom.label||loom.loomId)}</strong><span class="pill muted">仅登记</span></div>
+      <div class="spread"><strong>${esc(loom.label||loom.loomId)}</strong>${badge}</div>
       <p>${esc(loom.loomId)}</p><p>登记时间：${esc(dateTime(loom.lastEnrolledAt))} · ${uplink} · ${exec}</p>${catalogAccessControls(entry.catalog)}${renderLoomCatalog(loom,entry.catalog,entry.error)}</article>`;
     }).join(''):
       '<div class="empty"><strong>还没有登记的 Loom</strong></div>');
@@ -85,13 +88,41 @@ function nodeTelemetry(m) {
   if(Number.isFinite(m.free_disk_gib)) parts.push(`可用磁盘 ${m.free_disk_gib} GiB`);
   return parts.length?' · '+parts.join(' · '):'';
 }
+async function refreshConnectedApps(current) {
+  const workspace=state.account?.workspace;
+  if(state.mode!=='naccount' || !workspace) {show('connected-apps-section',false);html('connected-apps-list','');return;}
+  try {
+    const res=await request('/v1/connected-apps');
+    if(!current()) return;
+    if(res?.connected!==true || !Array.isArray(res.apps)) {show('connected-apps-section',false);return;}
+    show('connected-apps-section',true);
+    const boxes=Array.isArray(res.easyemail?.mailboxes)?res.easyemail.mailboxes:[];
+    const rows=res.apps.map(app=>{
+      const isMail=app.appKey==='easyemail';
+      const mailSummary=isMail?(boxes.length?boxes.map(m=>`${esc(m.email)}（${esc(m.sourceKind)}:${esc(m.sourceId)}）`).join('、'):
+        res.easyemail?.error?`状态异常：${esc(res.easyemail.error)}`:'暂无已配置邮箱'):'';
+      return `<article class="resource-row"><div class="spread"><strong>${esc(app.displayName||app.appKey)}</strong><span class="pill ${app.schedulable?'success':'muted'}">${app.schedulable?'可直接调度':'已登录'}</span></div>
+        <p>${esc(app.appKey)}${app.appBaseUrl?` · ${esc(app.appBaseUrl)}`:''}</p>${mailSummary?`<p>${mailSummary}</p>`:''}</article>`;
+    });
+    html('connected-apps-list',rows.length?rows.join(''):'<div class="empty"><strong>暂无关联应用</strong></div>');
+  } catch(e) {
+    if(e.status===401 || e.status===403) throw e;
+    if(current()) show('connected-apps-section',false);
+  }
+}
 async function refreshResources(current) {
   const tab=state.tab, page=state.page;
   if (page==='compose' || tab==='nodes') {
     let loomError;
-    const [nodes]=await Promise.all([request('/v1/nodes'),page==='compose'?null:
-      refreshLooms(current).catch(e=>{loomError=e;})]);
+    const nodes=await request('/v1/nodes');
     if (!current()) return; state.nodes=nodes;
+    if (page!=='compose') {
+      await Promise.all([
+        refreshLooms(current).catch(e=>{loomError=e;}),
+        refreshConnectedApps(current),
+      ]);
+      if (!current()) return;
+    }
     if (page==='compose') {
       const select=$('task-pinned-node'), value=select.value;
       // Never silently re-route a saved draft when a pinned device disappears.
@@ -99,7 +130,8 @@ async function refreshResources(current) {
         `<option value="${esc(n.node_id)}">${esc(n.display_name)} · ${n.online?'在线':'离线'}${Number.isFinite(n.metrics?.free_disk_gib)&&n.metrics.free_disk_gib<1?' · 磁盘不足':''}</option>`).join('')+
         (value && !nodes.some(n=>n.node_id===value)?`<option value="${esc(value)}">${esc(value)} · 未登记</option>`:'');
       html('task-pinned-node',options); select.value=value;
-      const hasOnline=nodes.some(n=>n.online);
+      const cloudApp=$('task-kind')?.value==='app_easyemail';
+      const hasOnline=cloudApp || nodes.some(n=>n.online);
       text('dispatch-note',hasOnline?'':'当前无在线设备，立即调度可能失败。');
       show('dispatch-note',!hasOnline);
     } else html('nodes-list',nodes.length?nodes.map(n=>`<article class="resource-row"><div class="spread"><strong>${esc(n.display_name)}</strong><span><span class="pill ${n.online?'success':'muted'}">${n.online?'在线':'离线'}</span>${nodeDiskBadge(n.metrics)}</span></div>

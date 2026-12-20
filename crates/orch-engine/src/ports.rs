@@ -71,6 +71,16 @@ pub trait HubStorage:
     fn list_loom_domains(&self) -> Result<Vec<LoomDomainEntry>, String> {
         Ok(Vec::new())
     }
+    fn get_workspace_settings(&self) -> Result<WorkspaceSettings, String> {
+        Ok(WorkspaceSettings::default())
+    }
+    fn set_workspace_settings(
+        &self,
+        _settings: &WorkspaceSettings,
+        _updated_at_ms: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, String>;
     fn task_assigned_to(

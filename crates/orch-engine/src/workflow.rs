@@ -42,6 +42,12 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                     .into(),
             );
         }
+        if !req.requires_approval
+            && crate::settings::is_outbound_send_payload(&req.payload)
+            && self.storage.get_workspace_settings()?.require_send_approval
+        {
+            req.requires_approval = true;
+        }
         req.validate_resident()?;
         if req.is_resident() {
             let nodes = match workers {
@@ -187,7 +193,10 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
             }
             // Only check hard constraints here. Capacity must be read again
             // after each dispatch. Gated and blocked steps may gain workers.
-            if matches!(deps, DepEval::Ready) && !step.task.requires_approval {
+            if matches!(deps, DepEval::Ready)
+                && !step.task.requires_approval
+                && !crate::settings::is_cloud_delegated_payload(&step.task.payload)
+            {
                 let nodes = match &workers {
                     Some(nodes) => nodes,
                     None => workers.insert(self.storage.list_nodes(false)?),

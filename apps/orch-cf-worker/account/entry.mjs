@@ -2,6 +2,7 @@ import {authHeaders,bindingStatusEnabled,catalogPreview,configuration,error,json
 import {authRoute,session} from './session.mjs';
 import {workspaceRequest} from './workspace.mjs';
 import {enroll,queryBindingStatus,reconcileWorkspaceBindings} from './enrollment.mjs';
+import {connectLoomDirect} from './naccount-bridge.mjs';
 import {readBoundedBytes} from './bounded-body.mjs';
 import {CATALOG_LIMIT,RECEIPT_LIMIT} from './catalog-sync.mjs';
 export {BrowserGrant} from './session.mjs';
@@ -31,10 +32,14 @@ async function route(req,env) {
     return cfg?error('请使用已登记的工作区域名。',421):error('NAccount 登录未配置。',503);
   }
   if(path.startsWith('/auth/')) return authRoute(req,env,cfg);
-  if(req.headers.has('X-Orch-Hub-Id') || req.headers.has('X-Orch-Owner')) return error('不接受客户端指定资源归属。',403);
+  if(req.headers.has('X-Orch-Hub-Id') || req.headers.has('X-Orch-Owner') || req.headers.has('X-Orch-Naccount-Vault')) return error('不接受客户端指定资源归属。',403);
   if(path==='/v1/loom/enroll') {
     if(req.method!=='POST' || url.search) return error('未知的 Loom 登记请求。',404);
     return enroll(req,env,cfg);
+  }
+  if(path==='/v1/loom/connect') {
+    if(req.method!=='POST' || url.search) return error('未知的 Loom 直连请求。',404);
+    return connectLoomDirect(req,env,cfg);
   }
   if(path.startsWith('/v1/')) {
     const s=await session(req,env,cfg);
@@ -63,7 +68,7 @@ async function route(req,env) {
         }
       }
     }
-    return workspaceRequest(req,env,s.workspace,path,true);
+    return workspaceRequest(req,env,s.workspace,path,true,s.vault||null);
   }
   const machine=/^\/w\/([a-f0-9]{64})(\/.*)$/.exec(path);
   if(machine) {
@@ -71,7 +76,7 @@ async function route(req,env) {
     const syncMatch=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt)$/.exec(rest);
     const publish=req.method==='PUT' && syncMatch?.[2]==='publish';
     const receipt=receiptPreview(cfg,env) && req.method==='POST' && syncMatch?.[2]==='receipt';
-    if(catalogPreview(cfg) && !url.search && (publish || receipt)) {
+    if(!url.search && (publish || (catalogPreview(cfg) && receipt))) {
       // Finish bounded ingress before DO forwarding: a DO returning 413
       // mid-stream can otherwise truncate the outer Worker's error response.
       const {data,status}=await readBoundedBytes(req,AbortSignal.timeout(10000),receipt?RECEIPT_LIMIT:CATALOG_LIMIT,true);

@@ -110,6 +110,8 @@ export async function redeem(cfg, code, verifier) {
       (info.authId!==undefined && info.authId!==info.sub)) throw Error('invalid subject');
   const label=[info.nickname,info.preferred_username,info.name].find(v=>typeof v==='string'&&v.trim());
   const owner=await digest(JSON.stringify([cfg.issuer,info.sub]));
+  const refreshToken=typeof tokens.refresh_token==='string' && tokens.refresh_token.length<=8192 &&
+    /^[A-Za-z0-9._~+/-]+=*$/.test(tokens.refresh_token) ? tokens.refresh_token : null;
   if(expires<=Date.now()) throw Error('expired token');
-  return {owner,label:label?.slice(0,100)||'个人工作区',expires};
+  return {owner,sub:info.sub,label:label?.slice(0,100)||'个人工作区',expires,accessToken:tokens.access_token,refreshToken};
 }

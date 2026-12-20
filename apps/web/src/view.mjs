@@ -99,6 +99,7 @@ export function renderConsole(h, ui) {
         h(Button, { type: 'submit', variant: 'primary' }, '连接并查看任务'))));
   const settings = section('settings', title('设置'),
     h(Panel, { className: 'form-panel' }, stack(select('theme-mode', '外观', [['dark', '深色'], ['light', '浅色']]),
+      h(Switch, { id: 'require-send-approval', defaultChecked: false, label: '发送前审批' }),
       h(Switch, { id: 'auto-refresh', defaultChecked: true, label: '自动更新当前视图' }),
       h('div', { className: 'spread' }, h('span', { id: 'session-label' }), btn('disconnect', '退出当前工作区')))));
   return h('div', { className: 'shell', id: 'workspace-shell' },

@@ -20,6 +20,7 @@ pub mod oauth;
 mod ports;
 mod resources;
 pub mod retention;
+pub mod settings;
 pub mod sql_core;
 mod staging;
 pub mod submission;

@@ -85,7 +85,8 @@ function resetSession() {
   state.rows=[]; state.nodes=[]; state.accounts=[]; state.clients=null; state.filter='attention'; state.query=''; state.offset=0;
   state.page=''; $('task-search').value=''; $('token').value=''; authValue(''); clearSecrets();
   clearDetail(); resetComposer(); $('account-form').reset(); $('mcp-form').reset();
-  for (const id of ['nodes-list','looms-list','accounts-list','mcp-clients','tasks-list','detail-facts','detail-meta','detail-relations']) html(id,'');
+  $('require-send-approval').checked=false;
+  for (const id of ['nodes-list','looms-list','connected-apps-list','accounts-list','mcp-clients','tasks-list','detail-facts','detail-meta','detail-relations']) html(id,'');
   for (const id of ['count-input','count-approval','count-failed','count-active']) text(id,'—');
   $('task-pinned-node').replaceChildren(new Option('自动选择',''));
   delete $('task-pinned-node')._markup;
@@ -183,6 +184,7 @@ async function refreshAll({ poll = false } = {}) {
   try {
     if (page==='inbox') await refreshInbox(current);
     else if (page==='resources' || page==='compose') await refreshResources(current);
+    else if (page==='settings') await refreshSettings(current);
     if (current()) { state.synced=true; message('sync-error'); text('sync-time',`已更新 ${clockTime(Date.now())}`); }
   } catch (e) { if (current() && e?.name !== 'AbortError') { state.synced=false; failed(e); } }
   finally {
@@ -194,6 +196,22 @@ async function refreshAll({ poll = false } = {}) {
 function toggleAutoRefresh() {
   clearInterval(timer);
   if ($('auto-refresh').checked) timer=setInterval(()=>void refreshAll({poll:true}),5000);
+}
+async function refreshSettings(current) {
+  const s=await request('/v1/settings');
+  if (current() && typeof s?.require_send_approval==='boolean')
+    $('require-send-approval').checked=s.require_send_approval;
+}
+async function saveSendApproval() {
+  const want=$('require-send-approval').checked;
+  try {
+    const saved=await request('/v1/settings',{method:'PUT',body:{require_send_approval:want}});
+    $('require-send-approval').checked=!!saved?.require_send_approval;
+    message('notice',saved?.require_send_approval?'已开启发送前审批。':'已设为默认自动发送。');
+  } catch (e) {
+    $('require-send-approval').checked=!want;
+    throw e;
+  }
 }
 function confirmAction(title,prompt,reason=false) {
   actionTrigger=document.activeElement;

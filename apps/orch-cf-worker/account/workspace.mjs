@@ -2,6 +2,7 @@ import {HubCoordinatorDo} from '../build/worker/shim.mjs';
 import {base64url,catalogPreview,configuration,error,random,receiptPreview} from './identity.mjs';
 import {receiveCatalog,receiveReceiptQuery} from './catalog-sync.mjs';
 import {BINDING_SUSPEND_URL,BINDING_TOMBSTONE_URL,ENROLLED_LOOMS_URL,ENROLLMENT_URL} from './enrollment.mjs';
+import {drainQueuedCloudAppTasks,handleConnectedApps,handleInternalLoomConnect,LOOM_CONNECT_INTERNAL_URL,NACCOUNT_STORE_TOKENS_URL,storeNaccountTokens} from './naccount-bridge.mjs';
 import {readBoundedBytes,readBoundedJson} from './bounded-body.mjs';
 import {LoomRegistry} from './loom-registry.mjs';
 import {verifyWorkspaceBinding} from './workspace-binding.mjs';
@@ -12,8 +13,11 @@ import {verifyWorkspaceBinding} from './workspace-binding.mjs';
 export class AccountHub {
   constructor(ctx,env) {
     this.looms=new LoomRegistry(ctx.storage);
+    this.storage=ctx.storage;
+    this.env=env;
     this.workspace=ctx.id.toString();
     const cfg=configuration(env);
+    this.cfg=cfg;
     this.preview=catalogPreview(cfg);
     this.receipts=receiptPreview(cfg,env);
     ctx.blockConcurrencyWhile(async()=>{
@@ -45,9 +49,10 @@ export class AccountHub {
     if(!this.hub) return error('工作区校验未通过，请联系管理员检查恢复点与密钥。',503);
     const parsedUrl=new URL(req.url), path=parsedUrl.pathname;
     const owner=req.headers.get('X-Orch-Owner')==='verified';
+    const sessionVault=owner?req.headers.get('X-Orch-Naccount-Vault'):null;
     const sync=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|access\/([1-9]\d{0,15}))$/.exec(path);
     if(sync) {
-      if(!this.preview || parsedUrl.search) return error('not found',404);
+      if(parsedUrl.search || (sync[3] && !this.preview)) return error('not found',404);
       if(!owner && sync[2]==='publish' && req.method==='PUT')
         return receiveCatalog(req,this.looms,this.workspace,sync[1]);
       if(!owner && this.receipts && sync[2]==='receipt' && req.method==='POST')
@@ -86,6 +91,24 @@ export class AccountHub {
       if(status || typeof value?.loomId!=='string') return error('暂停请求无效。',status||400);
       return this.looms.suspendDenied(value.loomId);
     }
+    if(path==='/internal/naccount/store-tokens') {
+      if(req.url!==NACCOUNT_STORE_TOKENS_URL || req.method!=='POST' || req.headers.has('X-Orch-Owner'))
+        return error('not found',404);
+      const {value,status}=await readBoundedJson(req,AbortSignal.timeout(10000),16*1024);
+      if(status) return error('委托凭据无效。',status);
+      return storeNaccountTokens(this.storage,this.env.ORCH_MASTER_SECRET,this.workspace,value);
+    }
+    if(path==='/internal/loom/connect') {
+      if(req.url!==LOOM_CONNECT_INTERNAL_URL || req.method!=='POST' || req.headers.has('X-Orch-Owner'))
+        return error('not found',404);
+      const {value,status}=await readBoundedJson(req,AbortSignal.timeout(10000),16*1024);
+      if(status || !value) return error('Loom 直连元数据无效。',status||400);
+      return handleInternalLoomConnect(this.storage,this.looms,this.hub,this.internal,this.workspace,value);
+    }
+    if(path==='/v1/connected-apps') {
+      if(req.method!=='GET' || !owner) return error('not found',404);
+      return handleConnectedApps(this.storage,this.env,this.cfg,this.workspace,sessionVault);
+    }
     if(path==='/v1/looms') {
       if(req.method!=='GET' || !owner) return error('not found',404);
       return this.looms.list();
@@ -100,8 +123,28 @@ export class AccountHub {
     if (owner) {
       req=new Request(req);
       req.headers.set('Authorization',`Bearer ${this.internal}`);
+      req.headers.delete('X-Orch-Naccount-Vault');
     }
-    return this.hub.fetch(req);
+    const res=await this.hub.fetch(req);
+    if(req.method==='POST' && (path.startsWith('/v1/task') || path.startsWith('/v1/workflow') || path==='/mcp')) {
+      const drained=await drainQueuedCloudAppTasks(this.hub,this.storage,this.internal,this.env,this.cfg,this.workspace,sessionVault);
+      if(drained>0 && (path==='/v1/tasks' || path==='/v1/task-submissions') && [200,201].includes(res.status)) {
+        try {
+          const original=await res.clone().json();
+          const taskId=path==='/v1/tasks'?original?.task_id:original?.task?.task_id;
+          if(typeof taskId==='string') {
+            const fresh=await this.hub.fetch(new Request(`https://hub.internal/v1/tasks/${encodeURIComponent(taskId)}`,{
+              headers:{Authorization:`Bearer ${this.internal}`},
+            }));
+            if(fresh.ok) {
+              const updated=await fresh.json();
+              return Response.json(path==='/v1/tasks'?updated:{...original,task:updated},{status:res.status,headers:res.headers});
+            }
+          }
+        } catch { /* return original response */ }
+      }
+    }
+    return res;
   }
   alarm(){
     if(!this.hub) throw Error('workspace binding unavailable');
@@ -115,7 +158,7 @@ export class AccountHub {
   webSocketError(ws,error){ return this.hub?.webSocketError(ws,error); }
 }
 
-export async function workspaceRequest(req,env,id,path,owner) {
+export async function workspaceRequest(req,env,id,path,owner,vault=null) {
   // Avoid forwarding an already oversized upload to a DO. An inner 413
   // racing the ingress stream can reset the client connection instead.
   // Keep the storage-side length check and FixedLengthStream authoritative.
@@ -133,12 +176,15 @@ export async function workspaceRequest(req,env,id,path,owner) {
   for (const k of ['Content-Type','Upgrade','Sec-WebSocket-Protocol']) {
     const value=req.headers.get(k); if(value) headers.set(k,value);
   }
-  if(owner) headers.set('X-Orch-Owner','verified');
+  if(owner) {
+    headers.set('X-Orch-Owner','verified');
+    if(vault) headers.set('X-Orch-Naccount-Vault',vault);
+  }
   else if(path==='/mcp') headers.set('Authorization',req.headers.get('Authorization')||'');
   // Bound control requests before DO forwarding. Keep raw JSON bytes: MCP
   // cursors can be valid u64 values outside JS Number's exact integer range.
   let body=req.body;
-  if(req.method==='POST' && body && !path.startsWith('/v1/looms/')) {
+  if(['POST','PUT'].includes(req.method) && body && !path.startsWith('/v1/looms/') && !path.startsWith('/v1/snapshots/')) {
     const signal=AbortSignal.timeout(10000);
     try {
       const result=await readBoundedBytes(req,signal,2*1024*1024);
