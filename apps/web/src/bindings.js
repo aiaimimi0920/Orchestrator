@@ -8,6 +8,23 @@ document.addEventListener('click',e=>{
   const {action,id,value}=b.dataset;
   switch(action) {
   case 'refresh': void refreshAll(); return;
+  case 'toggle-rail': toggleRailCollapsed(); return;
+  case 'toggle-theme': chooseTheme(document.documentElement.dataset.neuroMode==='light'?'dark':'light'); return;
+  case 'clear-search':
+    $('task-search').value=''; show('task-search-clear',false);
+    if (state.page==='inbox' && state.query) { state.query=''; switchFilter(state.filter); }
+    $('task-search').focus(); return;
+  case 'copy-text': {
+    const raw=$(value)?.textContent?.trim()||'';
+    if (!raw || raw==='—') return;
+    if (!navigator.clipboard) { message('notice','剪贴板不可用，请手动复制。','error'); return; }
+    navigator.clipboard.writeText(raw).then(()=>{
+      b.dataset.copied='true';
+      clearTimeout(b._copyTimer);
+      b._copyTimer=setTimeout(()=>{ delete b.dataset.copied; },1400);
+    },()=>message('notice','未获得剪贴板权限，请手动复制。','error'));
+    return;
+  }
   case 'filter': switchFilter(value); return;
   case 'next-task': {
     const next=state.rows.find(r=>r.id!==id && !r.reviewed && ['awaiting_input','awaiting_approval','failed'].includes(r.state));
@@ -47,6 +64,7 @@ $('decision').addEventListener('close',()=>{
   $('decision-reason').value=''; if (actionTrigger?.isConnected) actionTrigger.focus({preventScroll:true});
 });
 $('task-search').addEventListener('input',()=>{
+  show('task-search-clear',$('task-search').value.length>0);
   clearTimeout(searchTimer); searchTimer=setTimeout(()=>{
     if (state.page!=='inbox' || state.query===val('task-search')) return;
     state.query=val('task-search'); switchFilter(state.filter);

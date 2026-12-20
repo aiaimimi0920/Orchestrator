@@ -30,7 +30,7 @@ function drawRows() {
 function switchFilter(filter, keepQuery=true) {
   if (!(filter in views)) return;
   state.filter=filter; state.offset=0;
-  if (!keepQuery) { state.query=''; $('task-search').value=''; }
+  if (!keepQuery) { state.query=''; $('task-search').value=''; show('task-search-clear',false); }
   state.rows=[]; clearDetail(); html('tasks-list','<div class="empty">正在读取队列…</div>');
   text('list-title',listLabel(filter)); show('pager',false);
   if (location.hash.startsWith('#task/')) location.hash='inbox'; else renderRoute();
@@ -42,8 +42,15 @@ async function refreshInbox(current) {
   if (!current()) return;
   if (state.offset && !result.tasks.length) { state.offset=0; return refreshInbox(current); }
   const counts=Object.fromEntries(result.counts.map(c=>[c.state,c.n]));
-  for (const [key,v] of Object.entries({input:counts.awaiting_input||0,approval:counts.awaiting_approval||0,failed:counts.failed||0,
-    active:activeStates.reduce((n,s)=>n+(counts[s]||0),0)})) text(`count-${key}`,String(v));
+  const summary={input:counts.awaiting_input||0,approval:counts.awaiting_approval||0,failed:counts.failed||0,
+    active:activeStates.reduce((n,s)=>n+(counts[s]||0),0)};
+  for (const [key,v] of Object.entries(summary)) {
+    text(`count-${key}`,String(v));
+    const el=$(`count-${key}`); if (el?.dataset) el.dataset.nonzero=v>0?'true':'false';
+  }
+  const attn=summary.input+summary.approval+summary.failed;
+  text('nav-attention-badge',attn>99?'99+':String(attn));
+  show('nav-attention-badge',attn>0);
   state.rows=result.tasks;
   // Never replace the task under review simply because a new one arrived.
   const id=state.opened || detailId || state.rows[0]?.id;

@@ -159,7 +159,7 @@ async function refreshResources(current) {
   } else if (tab==='accounts') {
     const data=await request('/v1/accounts'); if (!current()) return; state.accounts=data;
     html('accounts-list',data.length?data.map(a=>`<article class="resource-row"><div class="spread"><strong>${esc(a.label)}</strong>
-      <span class="pill">${!a.healthy?'标记为异常':a.cooldown_until_ms>Date.now()?'冷却至 '+esc(dateTime(a.cooldown_until_ms)):'已托管'}</span></div>
+      <span class="pill ${!a.healthy?'danger':a.cooldown_until_ms>Date.now()?'signal':'success'}">${!a.healthy?'标记为异常':a.cooldown_until_ms>Date.now()?'冷却至 '+esc(dateTime(a.cooldown_until_ms)):'已托管'}</span></div>
       <p>${esc(a.account_id)} · ${esc(a.provider)} · 凭据版本 ${esc(a.credential_revision?.slice(0,8)||'未知')} · 租约配额 ${esc(a.quota_used)} / ${esc(a.quota_limit||'∞')}</p>
       <div class="n-row">${rowButton('cooldown',a.account_id)}${rowButton('remove-account',a.account_id)}</div></article>`).join(''):
       '<div class="empty"><strong>暂无托管账号</strong></div>');

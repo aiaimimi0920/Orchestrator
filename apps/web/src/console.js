@@ -123,6 +123,20 @@ function routeInfo() {
   return { root:['compose','resources','settings','task'].includes(root) ? root : 'inbox',
     param: (()=>{ try { return decodeURIComponent(param || ''); } catch { return ''; } })() };
 }
+const pageTitles={inbox:'任务收件箱',compose:'新建任务',resources:'资源与接入',settings:'设置'};
+function avatarInitial(label,authed) {
+  if (!authed || !label) return 'O';
+  const clean=String(label).trim();
+  return clean ? [...clean][0].toUpperCase() : 'O';
+}
+function syncSettingPills() {
+  const appr=!!$('require-send-approval')?.checked;
+  text('send-approval-state',appr?'需人工审批':'默认自动发送');
+  const ap=$('send-approval-pill'); if (ap?.dataset) ap.dataset.tone=appr?'warn':'ok';
+  const auto=$('auto-refresh')?.checked!==false;
+  text('auto-refresh-state',auto?'5s 轮询':'已暂停');
+  const rp=$('auto-refresh-pill'); if (rp?.dataset) rp.dataset.tone=auto?'ok':'';
+}
 function renderRoute(focus = false) {
   const {root,param} = routeInfo();
   const authed = connected();
@@ -146,10 +160,23 @@ function renderRoute(focus = false) {
   all('[data-resource]').filter(el=>el.tagName==='SECTION').forEach(el=>{ el.hidden=el.dataset.resource!==tab; });
   $('workbench').classList.toggle('opened',!!id);
   $('page-inbox').classList.toggle('drilldown',!!id);
-  document.querySelector('[data-action="refresh"]').hidden=!authed || page==='settings';
+  text('topbar-title',pageTitles[page]||'Orchestrator');
+  show('topbar-resource-tabs',authed && page==='resources');
+  show('hub-label',authed && page!=='resources');
+  show('topbar-compose-cta',authed && page==='inbox');
+  document.querySelector('[data-action="refresh"]').hidden=!authed;
   const current=state.account?.label || (state.token?'单机管理员':'未登录');
+  const initial=avatarInitial(current,authed);
   text('connection-state',current); $('session-dot').classList.toggle('success',authed);
+  text('rail-avatar-char',initial); text('settings-avatar-char',initial);
   text('session-label',state.account?`NAccount · ${current}`:current);
+  text('settings-session-sub',state.account?`工作区 ${state.account.workspace.slice(0,12)}… · ${location.host||''}`:(location.host||''));
+  show('account-portal-link',authed && state.mode==='naccount');
+  text('settings-auth-mode',state.account?'NAccount OAuth':'单机 Admin Token');
+  text('settings-proto-pill',location.protocol==='https:'?'HTTPS':'回环开发');
+  show('settings-apps-row',authed && state.mode==='naccount' && !!state.account?.workspace);
+  show('settings-workspace-row',!!state.account?.workspace);
+  text('settings-workspace-id',state.account?.workspace||'—');
   document.querySelector('[data-action="disconnect"]').hidden=!authed;
   const localLogin = !authed && state.mode === 'local-admin';
   const naccountLogin = !authed && state.mode === 'naccount';
@@ -157,9 +184,13 @@ function renderRoute(focus = false) {
   show('naccount-landing', naccountLogin); show('naccount-form', naccountLogin);
   show('auth-wait', !authed && !localLogin && !naccountLogin);
   const base=location.origin+(state.account?`/w/${state.account.workspace}`:'');
+  text('settings-hub-url',base);
+  text('settings-mcp-url',`${base}/mcp`);
   text('pair-command',`orch-node --hub ${base} --pair-code <配对码> --projects-root <项目目录>`);
   text('mcp-url',`${base}/mcp`);
   text('sync-time',''); show('pager',false);
+  syncSettingPills();
+  if (!authed) { text('nav-attention-badge',''); show('nav-attention-badge',false); }
   if (focus) {
     const heading = page === 'login'
       ? document.querySelector(naccountLogin ? '#naccount-form h1' : localLogin ? '#login-card h1' : '#auth-wait')
@@ -181,6 +212,8 @@ async function refreshAll({ poll = false } = {}) {
   activeRefresh=rev;
   const prevSignal = activeRefreshSignal;
   activeRefreshSignal = ctrl?.signal || null;
+  const refreshBtn = document.querySelector?.('[data-action="refresh"]');
+  if (refreshBtn && !poll) refreshBtn.dataset.busy = 'true';
   try {
     if (page==='inbox') await refreshInbox(current);
     else if (page==='resources' || page==='compose') await refreshResources(current);
@@ -190,26 +223,52 @@ async function refreshAll({ poll = false } = {}) {
   finally {
     activeRefreshSignal = prevSignal;
     if (state.refreshAbort === ctrl) state.refreshAbort = null;
-    if (seq===refreshSeq) activeRefresh=null;
+    if (seq===refreshSeq) {
+      activeRefresh=null;
+      if (refreshBtn) delete refreshBtn.dataset.busy;
+    }
   }
 }
 function toggleAutoRefresh() {
   clearInterval(timer);
   if ($('auto-refresh').checked) timer=setInterval(()=>void refreshAll({poll:true}),5000);
+  syncSettingPills();
 }
 async function refreshSettings(current) {
-  const s=await request('/v1/settings');
-  if (current() && typeof s?.require_send_approval==='boolean')
+  const appsTask = state.mode === 'naccount' && state.account?.workspace
+    ? request('/v1/connected-apps').catch(e => { if (e.status === 401 || e.status === 403) throw e; return null; })
+    : Promise.resolve(null);
+  const [s, appsRes] = await Promise.all([request('/v1/settings'), appsTask]);
+  if (!current()) return;
+  if (typeof s?.require_send_approval==='boolean') {
     $('require-send-approval').checked=s.require_send_approval;
+    syncSettingPills();
+  }
+  if (state.mode === 'naccount' && state.account?.workspace) {
+    const ap = $('settings-apps-pill');
+    if (appsRes?.connected === true && Array.isArray(appsRes.apps)) {
+      const list = appsRes.apps;
+      const boxes = Array.isArray(appsRes.easyemail?.mailboxes) ? appsRes.easyemail.mailboxes.length : 0;
+      text('settings-apps-state', list.length ? `${list.length} 项已连通` : '未发现应用');
+      if (ap?.dataset) ap.dataset.tone = list.length ? 'ok' : '';
+      text('settings-apps-summary', list.map(a => (a.displayName || a.appKey) + (a.appKey === 'easyemail' && boxes ? ` (${boxes} 邮箱)` : '')).join(' · '));
+    } else {
+      text('settings-apps-state', '未关联');
+      if (ap?.dataset) ap.dataset.tone = '';
+      text('settings-apps-summary', '');
+    }
+  }
 }
 async function saveSendApproval() {
   const want=$('require-send-approval').checked;
   try {
     const saved=await request('/v1/settings',{method:'PUT',body:{require_send_approval:want}});
     $('require-send-approval').checked=!!saved?.require_send_approval;
+    syncSettingPills();
     message('notice',saved?.require_send_approval?'已开启发送前审批。':'已设为默认自动发送。');
   } catch (e) {
     $('require-send-approval').checked=!want;
+    syncSettingPills();
     throw e;
   }
 }

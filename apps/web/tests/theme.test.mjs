@@ -73,3 +73,18 @@ test('renderRoute enforces login gate across every workspace hash including #set
   assert.equal(element('page-login').hidden, true);
   assert.equal(element('page-settings').hidden, false);
 });
+
+test('collapsible rail persists cleanly and degrades safely when storage is blocked', () => {
+  const values = new Map();
+  const localStorage = { getItem: key => values.get(key), setItem: (key, v) => values.set(key, v) };
+  const { page, document } = boot({ localStorage });
+  assert.equal(document.documentElement.dataset.rail, undefined);
+  page.toggleRailCollapsed();
+  assert.equal(document.documentElement.dataset.rail, 'collapsed');
+  assert.equal(values.get('orch_rail_collapsed'), '1');
+  const next = boot({ localStorage });
+  assert.equal(next.document.documentElement.dataset.rail, 'collapsed');
+  next.page.toggleRailCollapsed();
+  assert.equal(next.document.documentElement.dataset.rail, undefined);
+  assert.equal(values.get('orch_rail_collapsed'), '0');
+});

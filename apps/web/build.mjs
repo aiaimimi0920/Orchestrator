@@ -32,8 +32,8 @@ const pwaManifest = encodeURIComponent(JSON.stringify({
   description: '分布式多设备 AI 编排与审批回复收件箱',
   start_url: './#inbox',
   display: 'standalone',
-  background_color: '#06080d',
-  theme_color: '#06080d',
+  background_color: '#0b0e14',
+  theme_color: '#0b0e14',
   icons: [{ src: `data:image/svg+xml,${iconSvg}`, sizes: 'any', type: 'image/svg+xml', purpose: 'any' }]
 }));
 // The console is a single static asset shared by both hosts. Authorize
@@ -53,7 +53,7 @@ const html = `<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="${policy}">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#06080d">
+<meta name="theme-color" content="#0b0e14">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
