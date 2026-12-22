@@ -11,3 +11,9 @@
 ## 代码体量与验证纪律
 - 生产 Rust 源码单文件保持 `< 500` 行，模块职责单一；所有文本文件使用 UTF-8 无 BOM。
 - 涉及边缘 Worker / SBA 改动时，执行 `cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo clippy -p orch-cf-worker --target wasm32-unknown-unknown --locked -- -D warnings` 及 `node --test .sba/tests/*.test.mjs`。
+
+
+## 本地开发提速（不改变门禁）
+
+- 先定位 orch worker、daemon、node、CLI 或 web 的所有者与直连消费者；成批读取、修改、验证。常规独立 Rust 修改先在对应 `cargo test -p <package> --locked` / `cargo check -p <package> --locked` 范围迭代，复用现有缓存；无关模块不需重复构建。Web 源码改动必须保留前述单文件产物及 CSP 校验契约。
+- 需要本地 Worker/节点手测时优先使用 README 的隔离预览与开发构建，不默认执行发行版打包。边缘 Worker / SBA 改动仍必须在收口完成上述所有 workspace Clippy、Wasm 和合同测试，未知影响扩大验证，绝不降低安全与生产边界。
