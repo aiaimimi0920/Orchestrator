@@ -67,10 +67,13 @@ function deviceUnits(nodes,sources) {
     const u=localUnit(n),loom=registered.get(n.node_id),c=cloud.get(n.node_id);
     if(c && Object.hasOwn(buildProviders,c.provider)) {
       const live=c.joined===true && ['ready','busy'].includes(c.status) && n.online && n.workspaces?.length;
-      return {...u,type:'cloud',direct:true,provider:c.provider,env:c.environment,usage:'orch 直连',
+      const control=state.builds?.control?.find(row=>row.id===n.node_id);
+      const phase=control?.intent==='sleep'?'正在休眠':control?.intent==='wake'?'正在唤醒':
+        !n.online && (control?.recovering?'等待恢复':({standby:'休眠',reauth:'需重新授权',reclaimed:'环境已回收',active:'等待回连'})[control?.mode]);
+      return {...u,type:'cloud',direct:true,control,provider:c.provider,env:c.environment,usage:'orch 直连',
         name:u.name===n.node_id?`${poolVendors[c.provider][1]} · ${n.node_id.split('-')[3].slice(0,6)}`:u.name,
-        verified:!!live,status:live?c.status:c.status==='pending'?'pending':'error',
-        health:live?'在线':c.status==='low_disk'?'磁盘不足':c.status==='pending'?'工作区未就绪':'离线'};
+        verified:!!live&&!phase,status:phase?control.intent||control.recovering?'pending':control.mode==='standby'?'off':'error':live?c.status:c.status==='pending'?'pending':'error',
+        health:phase || (live?'在线':c.status==='low_disk'?'磁盘不足':c.status==='pending'?'工作区未就绪':'离线')};
     }
     return loom?{...u,loom,provider:'loom',type:'loom',usage:'Loom 直连',env:`${loom.label||loom.loomId} · 主机`,system:u.system+' · '+n.node_id}:u;
   });
@@ -108,13 +111,24 @@ function loomPoolHint(type,looms,sources,devices) {
 }
 function localPoolRow(u) {
   const n=u.raw;
-  let reconnect='';
-  if(u.direct && !n.online && state.mode==='naccount' && state.account?.cloudLaunch && poolView().details.has(u.key)) {
+  const enabled=u.direct && state.mode==='naccount' && state.account?.cloudLaunch;
+  const control=(value,label)=>`<button type="button" class="n-button n-compact" data-action="pool-power" data-id="${esc(n.node_id)}" data-value="${value}">${label}</button>`;
+  let reconnect='',power='';
+  const restore=`<button type="button" class="n-button n-compact" data-action="pool-recover" data-id="${esc(n.node_id)}">${u.control?.recovering?'继续恢复':'恢复设备'}</button>`;
+  if(enabled && !n.online && u.control?.recovering) power=restore;
+  if(enabled && !u.control?.intent && !u.control?.recovering) {
+    if(u.control?.mode==='active' && u.status==='ready' && !n.metrics.active_tasks) power=control('sleep','休眠');
+    if(!n.online && (u.control?.mode==='standby' || (u.control?.resumable && ['offline','reauth'].includes(u.control.mode)))) power=control('wake','唤醒');
+    if(!power && !n.online && ['offline','reauth','reclaimed'].includes(u.control?.mode)) power=restore;
+  }
+  if(enabled && !n.online && !u.control?.intent && !u.control?.recovering && !['standby','active'].includes(u.control?.mode) && poolView().details.has(u.key)) {
     const cmd=cloudLaunchCommand(cloudEndpoint().base,n.node_id,state.account.cloudLaunch,true);
     reconnect=`<button type="button" class="n-button n-compact" data-action="copy-text" data-value="rejoin-${esc(n.node_id)}">复制重连命令</button>
       <code hidden id="rejoin-${esc(n.node_id)}">${esc(cmd)}</code>`;
+    if(power && power!==restore) reconnect+=restore;
+    reconnect+=`<div class="n-row">标记为 ${control('reclaimed','环境已回收')}${control('reauth','需重新授权')}${control('offline','离线')}</div>`;
   }
-  return poolUnitRow(u,'<a class="n-button n-compact" href="#resources/nodes">设备管理</a>',
+  return poolUnitRow(u,power||'<a class="n-button n-compact" href="#resources/nodes">设备管理</a>',
     `<p>${esc(n.node_id)} · ${esc(n.os)}${esc(nodeTelemetry(n.metrics))}</p>
     <p>工作区：${esc((n.workspaces||[]).map(w=>w.project_id).join('、')||'无')} · 标签：${esc((n.tags||[]).join('、')||'无')}</p>${reconnect}
     ${u.status!=='ready'?'':isRestrictedNode(n.node_id)?`<button type="button" class="n-button n-compact" data-action="pool-compose" data-id="${esc(n.node_id)}">新建任务 →</button>`:'<a href="#compose">新建任务 →</a>'}`);
@@ -368,6 +382,23 @@ function closeEnrollment() {
 function poolAction(b) {
   const {action,id,value}=b.dataset,view=poolView();
   if(!connected()||state.busy) return;
+  if(action==='pool-bind-session') return guarded(b,bindRecoverySession);
+  if(action==='pool-recover') {
+    const node=state.builds.cloud_nodes.find(n=>n.node_id===id),profile=cloudProfile(node?.provider);
+    if(state.cloudJoining) return;
+    if(!profile || node.joined) return message('notice','设备或服务商配置已更新，请刷新后重试。','error');
+    $('build-provider').value=node.provider;syncEnrollmentProvider();$('build-provider').disabled=true;
+    $('pool-enroll').showModal();
+    return guarded(b,async()=>{
+      try {await startCloudJoin(node.provider,profile.key,node);}
+      finally {if(!state.cloudJoining) $('build-provider').disabled=false;}
+    });
+  }
+  if(action==='pool-power') return guarded(b,async()=>{
+    if(value==='sleep' && !await confirmAction('休眠设备',`保留前台终端，最多待命 ${cloudAdapters[state.builds.cloud_nodes.find(n=>n.node_id===id).provider].standby} 分钟。期间服务商可能继续计费。`)) return;
+    const result=await cloudControl({action:value,node_id:id});
+    if(result.accepted) message('notice','已发送请求，等待设备确认。');
+  });
   if(action==='pool-import') return importCloud(b,id,value);
   if(action==='pool-cloud-mode') {
     if(!state.cloudJoining) {message('pool-enroll-error'); syncCloudMode(val('build-provider'),value==='manual',value);} return;

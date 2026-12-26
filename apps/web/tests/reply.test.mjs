@@ -17,7 +17,7 @@ test('dist/index.html embeds mobile PWA manifest, current src bundle, and matchi
   assert.match(html, /id="workspace-bar" hidden/);
   assert.doesNotMatch(html, /OPERATIONS\s*\/\s*01|DISPATCH\s*\/\s*02|INFRASTRUCTURE\s*\/\s*03|CONFIRM ACTION|WORKSPACE/);
   const theme = read('../src/theme.js');
-  const app = '\n' + ['console.js','turn.js','inbox.js','events.js','operations.js','resources.js','builds.js','compute-pool.js','identity.js','bindings.js']
+  const app = '\n' + ['console.js','turn.js','inbox.js','events.js','operations.js','cloud-ops.js','resources.js','builds.js','compute-pool.js','identity.js','bindings.js']
     .map(name => read(`../src/${name}`)).join('\n') + '\n';
   const layoutCss = read('../src/layout.css');
   assert.equal(html.match(/<script id="theme-init">([\s\S]*?)<\/script>/)?.[1], theme);

@@ -7,6 +7,7 @@ import {readBoundedBytes,readBoundedJson} from './bounded-body.mjs';
 import {LoomRegistry} from './loom-registry.mjs';
 import {verifyWorkspaceBinding} from './workspace-binding.mjs';
 import {cloudAssets,CloudJoins} from './cloud-join.mjs';
+import {CloudControl} from './cloud-control.mjs';
 
 // A distinct SQLite DO class prevents address collisions with old, caller-
 // selected HubCoordinatorDo names. The native engine still owns all mutations,
@@ -34,6 +35,7 @@ export class AccountHub {
       this.internal=random(); // never transmitted outside this object
       this.hub=new HubCoordinatorDo(ctx,{ORCH_MASTER_SECRET:base64url(scoped),ORCH_WORKSPACE:ctx.id.toString(),
         ORCH_ADMIN_TOKEN:this.internal,SNAPSHOT_BUCKET:env.SNAPSHOT_BUCKET});
+      if(cloudAssets) this.cloudControl=new CloudControl(ctx.storage,env,this.workspace);
       // Restoring SQLite does not restore live sockets or necessarily the alarm.
       // Reconcile before publishing stale online state to the first reader.
       if(!ctx.getWebSockets().length) {
@@ -54,6 +56,7 @@ export class AccountHub {
     if(!this.hub) return error('工作区校验未通过，请联系管理员检查恢复点与密钥。',503);
     const parsedUrl=new URL(req.url), path=parsedUrl.pathname;
     const owner=req.headers.get('X-Orch-Owner')==='verified';
+    if(path==='/v1/cloud-control') return this.cloudControl?.handle(req,owner)??error('not found',404);
     if(path==='/v1/cloud-joins') return this.cloudJoins?.handle(req,owner,this.hub,this.internal)??error('not found',404);
     const sessionVault=owner?req.headers.get('X-Orch-Naccount-Vault'):null;
     const sync=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|access\/([1-9]\d{0,15}))$/.exec(path);
@@ -152,10 +155,12 @@ export class AccountHub {
     }
     return res;
   }
-  alarm(){
+  async alarm(){
     if(!this.hub) throw Error('workspace binding unavailable');
     this.cloudJoins?.expire();
-    return this.hub.alarm();
+    this.cloudControl?.expire();
+    await this.hub.alarm();
+    await this.cloudControl?.scheduleExpiry();
   }
   webSocketMessage(ws,message){
     if(!this.hub) return ws.close(1011,'workspace unavailable');

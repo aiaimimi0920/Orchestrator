@@ -98,6 +98,7 @@ function drawDetail(t, children=[]) {
   html('detail-facts',attrPairs([['项目',req.project_id||'无关联项目'],['执行设备',t.assigned_node_id||req.pinned_node_id||'尚未分配'],
     ['更新时间',dateTime(t.updated_at_ms)]]));
   const rels=[];
+  if(canReturnOutput(t)) rels.push(outputControl(t));
   if (req.parent_task_id) rels.push(`<div>父任务：<a href="${esc(taskLink(req.parent_task_id))}">${esc(req.parent_task_id)}</a></div>`);
   if (children.length) rels.push(`<div>派生子任务（${children.length}）：${children.map(c=>`<a href="${esc(taskLink(c.task_id))}">${esc(c.title||c.task_id)}（${esc(labels[c.state]||c.state)}）</a>`).join(' · ')}</div>`);
   html('detail-relations',rels.join(''));

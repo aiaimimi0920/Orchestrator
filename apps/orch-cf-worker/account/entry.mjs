@@ -102,7 +102,7 @@ async function route(req,env) {
     }
     const allowed=(rest==='/v1/nodes/ws' && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket') ||
       (rest==='/v1/pairing/complete' && req.method==='POST') ||
-      (cloudAssets && rest==='/v1/cloud-joins' && req.method==='POST' && !url.search) ||
+      (cloudAssets && ['/v1/cloud-joins','/v1/cloud-control'].includes(rest) && req.method==='POST' && !url.search) ||
       (rest.startsWith('/v1/snapshots/') && ['GET','PUT'].includes(req.method)) ||
       (rest==='/mcp' && req.method==='POST' && req.headers.get('Authorization')?.startsWith('Bearer orch_mcp_'));
     if(!allowed) return error('此地址只接受已授权的设备、快照票据或 MCP 客户端。',401);

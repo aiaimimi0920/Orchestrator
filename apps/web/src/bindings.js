@@ -5,6 +5,7 @@ $('build-provider').addEventListener('change',()=>{
 });
 $('pool-ssh-target').addEventListener('change',showSshTarget);
 $('task-pinned-node').addEventListener('change',()=>{
+  text('capacity-result','');
   const node=state.nodes.find(n=>n.node_id===val('task-pinned-node'));
   if(isRestrictedNode(node?.node_id)) {
     $('task-proj').value=node.workspaces[0]?.project_id||'';
@@ -24,6 +25,8 @@ document.addEventListener('click',e=>{
   const {action,id,value}=b.dataset;
   if(action.startsWith('pool-')) return poolAction(b);
   switch(action) {
+  case 'pick-capacity': void guarded(b,pickCapacity); return;
+  case 'output-save': void selectOutput(id); return;
   case 'refresh': void refreshAll(); return;
   case 'toggle-rail': toggleRailCollapsed(); return;
   case 'toggle-theme': chooseTheme(document.documentElement.dataset.neuroMode==='light'?'dark':'light'); return;

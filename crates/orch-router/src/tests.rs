@@ -2,6 +2,28 @@ use super::*;
 use orch_protocol::*;
 use std::collections::BTreeMap;
 
+#[test]
+fn resource_limits_rechecked_at_dispatch_and_cannot_be_spoofed_by_tags() {
+    let mut n = sample_node("pc", OsFamily::Linux, "lan", "10.0.0.1", 70., Some("build"));
+    n.metrics.active_tasks = 2;
+    let mut req = base_req(Some("build"));
+    for (spec, potential, now) in [
+        ("70:16384:200:2", true, true),
+        ("69:1:1:1", true, false),
+        ("100:16385:1:1", true, false),
+        ("100:1:201:1", true, false),
+        ("100:1:1:3", true, false),
+        ("100:1:1:0", false, false),
+        ("101:1:1:1", false, false),
+        ("100:1:1:1:1", false, false),
+    ] {
+        req.required_tags = vec![format!("orch:capacity:{spec}")];
+        n.tags = req.required_tags.clone();
+        assert_eq!(eligible(&n, &req, Availability::Potential, 1), potential);
+        assert_eq!(eligible(&n, &req, Availability::Now, 1), now);
+    }
+}
+
 fn sample_node(
     id: &str,
     os: OsFamily,

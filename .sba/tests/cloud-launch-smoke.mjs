@@ -8,6 +8,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import vm from 'node:vm';
 import {localFixture,LocalUser} from './account-fixture.mjs';
+import {recoveryTunnel} from './cloud-recovery-tunnel.mjs';
 
 const port=4898,fixture=await localFixture(port,{cloudNode:true,rehearsal:true});
 const {origin}=fixture,a=new LocalUser(origin),b=new LocalUser(origin),device=new LocalUser(origin);
@@ -21,7 +22,7 @@ async function api(user,path,body,status=200) {
 const route='/v1/cloud-joins',owner=(body,status)=>api(a,route,body,status);
 const inventory=()=>api(a,'/v1/builds');
 async function until(label,probe) {
-  const end=Date.now()+45000;
+  const end=Date.now()+(tunnel?150000:60000);
   do {if(await probe()) return; await delay(300);} while(Date.now()<end);
   throw Error('Timed out waiting for '+label);
 }
@@ -54,12 +55,12 @@ server.serve_forever()`;
 const proxySetup=`umask 077
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE -keyout /tmp/fixture.key -out /tmp/fixture.crt 2>/dev/null
 export HTTPS_PROXY=http://127.0.0.1:4887 https_proxy=http://127.0.0.1:4887 NO_PROXY= no_proxy= SSL_CERT_FILE=/tmp/fixture.crt CURL_CA_BUNDLE=/tmp/fixture.crt`;
-async function exercise(p,base,config) {
+async function exercise(p,base,config,attempt='',publicOrigin='') {
   const {provider}=p,{node_id,assets}=config;
-  const readOnlyHome=provider==='codex_cloud';
-  const endpoint=readOnlyHome?origin.replace('http:', 'https:'):origin;
+  const readOnlyHome=provider==='codex_cloud' && !publicOrigin;
+  const endpoint=publicOrigin || (readOnlyHome?origin.replace('http:', 'https:'):origin);
   ui.location.origin=endpoint;
-  const cmd=ui.cloudLaunchCommand(endpoint+base,node_id,assets);
+  const cmd=ui.cloudLaunchCommand(endpoint+base,node_id,assets,false,attempt);
   const reconnect=ui.cloudLaunchCommand(endpoint+base,node_id,assets,true);
   const name='orch-fixture-'+randomBytes(6).toString('hex');
   const cli=['run','--rm','--name',name,'-i','--cap-drop=ALL','--security-opt=no-new-privileges',
@@ -71,27 +72,65 @@ async function exercise(p,base,config) {
   const live=()=>{if(child.exitCode!==null) throw Error(`launcher exited ${child.exitCode}: ${err.match(/Orch: [\w :;.-]+/)?.[0]||'startup failed'}`);};
   try {
     child.stdin.end(`${readOnlyHome?proxySetup:''}\npython3 -u -c "${forward}" ${readOnlyHome?'proxy':'direct'} > /tmp/relay-ready &\nfor i in {1..100}; do test -s /tmp/relay-ready && break; sleep .05; done\n${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
-    await until('device confirmation',()=>{live();return /Orch device code: [0-9]{8}/.test(output);});
-    const pin=output.match(/Orch device code: ([0-9]{8})/)[1];
+    const code=attempt?/Orch recovery code: ([0-9]{8})/:/Orch device code: ([0-9]{8})/;
+    await until('device confirmation',()=>{live();return code.test(output);});
+    const pin=output.match(code)[1];
     const find=async()=>(await inventory()).cloud_nodes.find(n=>n.node_id===node_id);
-    assert.equal(await find(),undefined);
-    const approve={action:'approve',node_id,pin};
-    await api(b,route,approve,410);
-    await api(device,base+route,approve,400);
-    await api(device,base+route,{action:'claim',node_id,secret:randomBytes(32).toString('base64url')},409);
-    await owner({...approve,pin:pin==='00000000'?'00000001':'00000000'},409);
-    assert.equal((await owner(approve)).approved,true);
+    let approve;
+    if(attempt) {
+      assert.equal((await find()).status,'offline');
+      const confirm={action:'confirm_recovery',node_id,pin,attempt};
+      await api(b,'/v1/cloud-control',confirm,409);
+      await api(device,base+'/v1/cloud-control',confirm,403);
+      assert.ok((await api(a,'/v1/cloud-control',confirm)).approved);
+    } else {
+      assert.equal(await find(),undefined);
+      approve={action:'approve',node_id,pin};
+      await api(b,route,approve,410);
+      await api(device,base+route,approve,400);
+      await api(device,base+route,{action:'claim',node_id,secret:randomBytes(32).toString('base64url')},409);
+      await owner({...approve,pin:pin==='00000000'?'00000001':'00000000'},409);
+      assert.equal((await owner(approve)).approved,true);
+    }
     await until('heartbeat',async()=>{live();return (await find())?.status==='ready';});
-    await owner(approve,410);
+    if(!attempt) await owner(approve,410);
+    assert.equal((await inventory()).cloud_nodes.filter(n=>n.node_id===node_id).length,1);
+    await api(a,'/v1/cloud-control',{action:'recover',node_id},409);
     const cwd=`${readOnlyHome?'/tmp/orch-home-0':'/root'}/.orch/${node_id}/projects/build`;
     execFileSync('docker',['exec','-i','-w',cwd,name,'tee','probe.rs'],{input:'fn main() {}',stdio:['pipe','ignore','pipe'],windowsHide:true});
+    const control='/v1/cloud-control', act=(action,fields={})=>api(a,control,{action,node_id,...fields});
+    const mode=async()=> (await act('status')).find(v=>v.id===node_id)?.mode;
+    await until('managed launcher',async()=>{live();return await mode()==='active';});
+    await api(b,control,{action:'wake',node_id},409);
+    await api(device,base+control,{action:'wake',node_id},403);
+    await api(device,base+control,{action:'poll',node_id,mode:'active',token:'orch_node_'+'0'.repeat(48)},403);
     const task=await api(a,'/v1/tasks',{title:'isolated Rust',project_id:'build',pinned_node_id:node_id,requires_approval:false,
-      payload:{kind:'build_test',command:'rustc',args:['probe.rs','--emit=metadata','-o','probe.rmeta'],env:{}}},201);
+      required_tags:['orch:capacity:100:1:1:1'],payload:{kind:'build_test',command:'rustc',args:['probe.rs','-o','probe-bin'],env:{}}},201);
     assert.equal(task.state,'awaiting_approval');
     const path='/v1/tasks/'+task.task_id;
+    const ref={task:task.task_id};
+    assert.ok((await act('collect',ref)).pending);
     assert.equal((await api(a,path+'/approve',{approved:true})).assigned_node_id,node_id);
     await until('Rust',async()=>{live();const t=await api(a,path);assert.notEqual(t.state,'failed');return t.state==='succeeded';});
-    execFileSync('docker',['exec','-w',cwd,name,'test','-f','probe.rmeta'],{windowsHide:true});
+    const binary=execFileSync('docker',['exec','-w',cwd,name,'cat','probe-bin'],{windowsHide:true,maxBuffer:16*1024*1024});
+    let receipt;
+    await until('output upload',async()=>{live();receipt=await act('read',ref);return !!receipt.hash;});
+    assert.equal(receipt.hash,createHash('sha256').update(binary).digest('hex'));
+    assert.ok(receipt.parts>1);
+    const parts=[];
+    for(let idx=0;idx<receipt.parts;idx++) parts.push(Buffer.from((await act('read',{...ref,idx})).data,'base64'));
+    assert.ok(binary.equals(Buffer.concat(parts)));
+    await api(b,control,{action:'read',node_id,...ref},409);
+    if(attempt) {
+      assert.ok(!/orch_cloud_|orch_node_/.test(output+err));
+      console.log('PASS',provider,publicOrigin?'public HTTPS/WSS':'local','fresh VM, original identity, approved rustc, verified output',receipt.size,receipt.hash);
+      return;
+    }
+    assert.ok((await act('sleep')).accepted);
+    await until('standby',async()=>{live();return await mode()==='standby' && (await find())?.status==='offline';});
+    assert.ok((await act('wake')).accepted);
+    await until('wake',async()=>{live();return await mode()==='active' && (await find())?.status==='ready';});
+    console.log('PASS',provider,'scoped sleep/wake + verified return',receipt.size,'bytes');
     if(provider==='codex_cloud') {
       execFileSync('docker',['exec',name,'python3','-c',`import os,signal,pathlib
 pids=[int(p.parent.name) for p in pathlib.Path('/proc').glob('[0-9]*/exe') if os.readlink(p).endswith('/orch-node-${assets.node}')]
@@ -113,10 +152,12 @@ os.kill(pids[0],signal.SIGINT)`],{windowsHide:true});
   }
   await until('offline',async()=>(await inventory()).cloud_nodes.find(n=>n.node_id===node_id)?.status==='offline');
 }
+let tunnel;
 try {
   const session=await a.login('A'); await b.login('B'); assert.ok(session.cloudLaunch);
   const base='/w/'+session.workspace;
   const {cloud_imports}=await inventory(); assert.equal(cloud_imports.length,3);
+  const offline=[];
   for(const p of cloud_imports) {
     const {key,provider}=p,environment=provider==='antigravity_remote'?'fixture-project':p.environment;
     const start={action:'start',provider,key,environment};
@@ -147,5 +188,14 @@ try {
       assert.equal(createHash('sha256').update(new Uint8Array(await res.arrayBuffer())).digest('hex'),hash);
     }
     await exercise(p,base,config);
+    offline.push({p,config});
   }
-} finally {await fixture.close();}
+  if(process.env.ORCH_TEST_CLOUDFLARED) tunnel=await recoveryTunnel(process.env.ORCH_TEST_CLOUDFLARED,port,base,session.cloudLaunch);
+  for(const {p,config} of offline) {
+    const {node_id}=config;
+    await until('launcher expiry',async()=> (await api(a,'/v1/cloud-control',{action:'status'})).find(r=>r.id===node_id)?.mode==='offline');
+    const {attempt}=await api(a,'/v1/cloud-control',{action:'recover',node_id});
+    await exercise(p,base,config,attempt,tunnel?.origin);
+  }
+  assert.equal((await inventory()).cloud_nodes.length,3);
+} finally {try {await tunnel?.close();} finally {await fixture.close();}}

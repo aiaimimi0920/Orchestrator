@@ -26,6 +26,8 @@
 #pool-cloud-preview span { white-space: nowrap; }
 #cloud-command { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
 #pool-cloud-join { min-width: 0; }
+#cloud-recovery, #recovery-extra { min-width: 0; }
+#recovery-command { overflow: auto; max-height: 10rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 #build-add .n-field { display: grid; grid-template-columns: 104px minmax(0,1fr); gap: 8px; align-items: center; }
 #build-add .n-field label { padding: 5px 6px; text-align: center; border-radius: 6px; background: var(--u-sub); }
 #build-add .pool-entries { padding-left: 112px; }

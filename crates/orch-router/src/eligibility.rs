@@ -7,6 +7,33 @@ pub(super) enum Availability {
     Now,
 }
 
+/// Reserved request tag, not a capability advertised by a host. Older routers
+/// will not match it. Admission checks syntax; dispatch checks live headroom.
+pub(super) fn matches_tag(node: &NodeProfile, tag: &str, when: Availability) -> bool {
+    let Some(spec) = tag.strip_prefix("orch:capacity:") else {
+        return node.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+    };
+    let mut values = spec.split(':').map(str::parse::<u32>);
+    let (Some(Ok(cpu)), Some(Ok(mem)), Some(Ok(disk)), Some(Ok(slots)), None) = (
+        values.next(),
+        values.next(),
+        values.next(),
+        values.next(),
+        values.next(),
+    ) else {
+        return false;
+    };
+    let m = &node.metrics;
+    cpu <= 100
+        && slots > 0
+        && slots <= m.max_concurrency
+        && (matches!(when, Availability::Potential)
+            || (m.cpu_usage_pct <= cpu as f32
+                && m.free_mem_mib >= u64::from(mem)
+                && m.free_disk_gib >= u64::from(disk)
+                && m.max_concurrency.saturating_sub(m.active_tasks) >= slots))
+}
+
 /// Queue admission and dispatch must agree on hard constraints. Only immediate
 /// dispatch also needs a free slot, disk headroom, and a healthy requested app.
 pub(super) fn eligible(
@@ -34,12 +61,10 @@ pub(super) fn eligible(
         }
     }
     if req.required_os.is_some_and(|os| os != node.os)
-        || req.required_tags.iter().any(|required| {
-            !node
-                .tags
-                .iter()
-                .any(|tag| tag.eq_ignore_ascii_case(required))
-        })
+        || req
+            .required_tags
+            .iter()
+            .any(|tag| !matches_tag(node, tag, when))
     {
         return false;
     }

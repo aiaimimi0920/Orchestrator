@@ -30,7 +30,7 @@ export function boot({ localStorage, fetch = async () => ({ ok: false }) } = {})
   // Isolated logic only; the browser suite exercises full DOM startup.
   const theme=html.match(/<script id="theme-init">([\s\S]*?)<\/script>/)[1];
   vm.runInContext(theme, page); vm.runInContext('bindThemePicker()',page);
-  for (const name of ['console.js','turn.js','inbox.js','events.js','operations.js'])
+  for (const name of ['console.js','turn.js','inbox.js','events.js','operations.js','cloud-ops.js'])
     vm.runInContext(readFileSync(new URL(`../src/${name}`,import.meta.url),'utf8'),page);
   return { elements, element, document, page };
 }

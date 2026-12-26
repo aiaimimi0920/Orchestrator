@@ -39,7 +39,7 @@ const pwaManifest = encodeURIComponent(JSON.stringify({
 // The console is a single static asset shared by both hosts. Authorize
 // exact inline content, not every script in markup rendered from API data.
 const theme=src('theme.js');
-const app='\n'+['console.js','turn.js','inbox.js','events.js','operations.js','resources.js','builds.js','compute-pool.js','identity.js','bindings.js'].map(src).join('\n')+'\n';
+const app='\n'+['console.js','turn.js','inbox.js','events.js','operations.js','cloud-ops.js','resources.js','builds.js','compute-pool.js','identity.js','bindings.js'].map(src).join('\n')+'\n';
 const styles=`/* @neuro/ui ${pkg.version}, ${ref}
 ${read(join(checkout, 'LICENSE'))} */
 ${read(cssEntry)}

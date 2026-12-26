@@ -183,6 +183,47 @@ test('packaged edge starts only a public installer, confirms the device separate
   }
 });
 
+test('cold recovery preserves node and project, never treats an offline registration as approval',async()=>{
+  const attempt=crypto.randomUUID(),workspace='e'.repeat(64),cloudLaunch={node:'c'.repeat(64),bootstrap:'b'.repeat(64)};
+  for(const provider of ['codex_cloud','antigravity_remote','muse_vm']) {
+    const environment=provider==='antigravity_remote'?'project-test':'default';
+    const node_id=`orch-cloud-${provider}-${'d'.repeat(32)}-${environment}`;
+    const calls=[],recovering=provider==='muse_vm',action=recovering?'continue_recovery':'recover';
+    const {page,element,state,modal}=importFixture(async(path,options)=>{
+      assert.equal(path,'/v1/cloud-control');
+      const body=JSON.parse(options.body);calls.push(body.action);
+      if(body.action===action) {
+        assert.deepEqual(body,{action,node_id});
+        return Response.json({attempt,expires_at_ms:Date.now()+600000,claimed:recovering,approved:false});
+      }
+      assert.deepEqual(body,{action:'confirm_recovery',node_id,attempt,pin:'00112233'});
+      return Response.json({approved:true});
+    });
+    const c={node_id,provider,environment,status:'offline',joined:false};
+    const n={node_id,online:false,workspaces:[{project_id:'build'}],metrics:{max_concurrency:1,active_tasks:0}};
+    Object.assign(page,{setTimeout:()=>1,clearTimeout:()=>{},confirmAction:async()=>true});
+    Object.assign(state,{mode:'naccount',account:{workspace,guard:'guard-test',cloudLaunch},token:''});
+    Object.assign(state.builds,{control:[{id:node_id,mode:'offline',recovering}],cloud_nodes:[c],nodes:[n]});
+    page.location.origin='https://example.test';
+    element('recovery-open').removeAttribute=()=>{};
+    page.renderPool();assert.match(element('build-resources').innerHTML,recovering?/继续恢复/:/恢复设备/);
+    await page.poolAction({dataset:{action:'pool-recover',id:node_id},setAttribute(){},removeAttribute(){}});
+    page.checkCloudJoin();assert.equal(modal.open,true);assert.equal(element('cloud-pin-wrap').hidden,false);
+    const cmd=element('recovery-command').textContent;
+    assert.ok(cmd.includes(attempt) && cmd.includes(node_id));assert.doesNotMatch(cmd,/guard-test|orch_node_|orch_cloud_/);
+    if(provider==='codex_cloud') assert.match(cmd,/^codex cloud exec --env 'default' --attempts 1 /);
+    if(provider==='antigravity_remote') assert.match(cmd,/^agy --remote-agent --project 'project-test' -p /);
+    if(provider==='muse_vm') assert.match(cmd,/^仅在指定/);
+    assert.throws(()=>page.recoveryInstructions(provider,"a';echo x",'true'),/环境/);
+    assert.throws(()=>page.cloudLaunchCommand('x',node_id,cloudLaunch,false,"';echo x"),/标识/);
+    element('cloud-pin').value='00112233';await page.submitEnrollment();
+    assert.deepEqual(calls,[action,'confirm_recovery']);page.checkCloudJoin();assert.equal(modal.open,true);
+    Object.assign(c,{joined:true,status:'ready'});n.online=true;page.checkCloudJoin();
+    assert.equal(modal.open,false);assert.equal(element('recovery-command').textContent,'');
+    assert.match(element('notice').textContent,/已恢复连接/);
+  }
+});
+
 test('cloud pairing refuses non-TLS internet origins and cross-workspace path injection',()=>{
   const {page,state}=importFixture();
   Object.assign(page.location,{origin:'http://example.test',protocol:'http:'});

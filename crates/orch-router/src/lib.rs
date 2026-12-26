@@ -405,7 +405,7 @@ impl SoftAffinityRouter {
             if let Some(tag) = req
                 .required_tags
                 .iter()
-                .find(|t| !node.tags.iter().any(|nt| nt.eq_ignore_ascii_case(t)))
+                .find(|t| !eligibility::matches_tag(node, t, Availability::Now))
             {
                 reasons.push(format!("{}: missing tag '{tag}'", node.node_id));
                 continue;

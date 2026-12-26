@@ -84,6 +84,7 @@ function resetSession() {
   state.refreshAbort?.abort(); state.refreshAbort=null;
   state.auth++; state.rev++; refreshSeq++; state.token=''; state.account=null; state.busy=false; state.synced=false;
   state.initialInbox=null;
+  state.outputs=null;
   state.rows=[]; state.nodes=[]; state.accounts=[]; state.clients=null; state.filter='attention'; state.query=''; state.offset=0;
   state.page=''; $('task-search').value=''; $('token').value=''; authValue(''); clearSecrets();
   clearDetail(); resetComposer(); $('account-form').reset(); $('mcp-form').reset();

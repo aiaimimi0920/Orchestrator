@@ -17,6 +17,7 @@ const kindOf = p => p.kind==='build_test'?'build_test':p.kind==='app_action'?`ap
   Object.keys(agents).find(k=>agents[k]===p.agent)||'agent_original';
 function changeKind() {
   const k=$('task-kind').value;
+  show('capacity-fields',k==='build_test');
   const resident=k.startsWith('agent_') && $('task-session-mode').value==='herdr_interactive';
   show('resident-note',resident);
   const approval=$('task-approval');
@@ -34,6 +35,7 @@ function changeKind() {
   if (k==='app_easyemail') show('dispatch-note',false);
 }
 function resetComposer() {
+  text('capacity-result','');
   state.clone=null; $('task-form').reset();
   $('task-approval').disabled=false;
   $('task-kind').querySelector('[data-extra]')?.remove(); $('task-form').querySelector('details').open=false;
@@ -51,6 +53,7 @@ function cloneTask(id) {
 }
 function fillClone(t) {
   resetComposer(); const r=structuredClone(t.req); state.clone=r;
+  if(r.payload.kind==='build_test') restoreCapacity(r.required_tags||[]);
   $('task-title').value=`${r.title}（副本）`; $('task-proj').value=r.project_id||'';
   $('task-affinity').value=r.affinity; $('task-approval').checked=r.requires_approval;
   ensureChoice('task-pinned-node',r.pinned_node_id); $('task-pinned-node').value=r.pinned_node_id||'';
@@ -114,7 +117,11 @@ function composeRequest() {
     if(payload.agent!=='codex' || !['reviewer','investigator',''].includes(payload.role_template||'')) validation('驻留模式仅支持 Codex 只读审查或排查。');
     if(retry || payload.extra_args?.length || original?.resource_leases?.length) validation('驻留模式不支持重试、额外参数或租约，请取消继承或新建任务。');
   }
-  return {...(original || {timeout_secs:600}),title:val('task-title'),project_id:val('task-proj')||null,
+  const capacity=k==='build_test'?capacityTags():null;
+  const scope=val('capacity-scope'),pin=val('task-pinned-node');
+  if(k==='build_test' && ['local','cloud'].includes(scope) && (!pin || pin.startsWith('orch-cloud-')!==(scope==='cloud')))
+    validation('请先按资源选机或指定范围内的设备。');
+  return {...(original || {timeout_secs:600}),...(capacity?{required_tags:capacity}:{}),title:val('task-title'),project_id:val('task-proj')||null,
     parent_task_id:original && $('keep-parent').checked ? original.parent_task_id : null,
     depends_on:original && $('keep-deps').checked ? original.depends_on : [],
     max_retries:retry?original.max_retries:0,retry_on_disconnect:retry && original.retry_on_disconnect!==false,
