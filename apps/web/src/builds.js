@@ -94,6 +94,13 @@ function cloudLaunchCommand(base,id,assets,reconnect=false) {
   if(!/^orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(id)) validation('云端设备标识无效。');
   const check=reconnect?`test -f "$HOME/.orch/${id}/node.json" || { echo 'Orch: device state missing' >&2; exit 1; }\n`:'';
   return `(set -eu; umask 077
+if [ ! -w "$HOME" ] && [ ! -d "$HOME/.orch/${id}" ]; then
+  home="/tmp/orch-home-$(id -u)"
+  if ! mkdir -m 700 -- "$home" 2>/dev/null; then
+    [ ! -L "$home" ] && [ -d "$home" ] && [ "$(stat -c '%u:%a' -- "$home")" = "$(id -u):700" ] || { echo 'Orch: unsafe temporary home' >&2; exit 1; }
+  fi
+  export HOME="$home"
+fi
 ${check}tmp=$(mktemp); trap 'rm -f -- "$tmp"' EXIT
 curl -qfsS --max-time 30 --max-filesize 65536 '${location.origin}/orch-launch-${bootstrap}' -o "$tmp"
 printf '%s  %s\\n' '${bootstrap}' "$tmp" | sha256sum -c - >/dev/null

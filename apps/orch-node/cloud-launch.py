@@ -22,6 +22,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 client = urllib.request.build_opener(NoRedirect())
+client.addheaders = [("User-Agent", "Orchestrator-Cloud-Launcher/1.0")]
 
 
 def fetch(url, limit, body=None):
@@ -119,5 +120,7 @@ if __name__ == "__main__":
         launch(*sys.argv[1:])
     except urllib.error.HTTPError as err:
         raise SystemExit(f"Orch: HTTP {err.code}; check Hub and enrollment expiry") from None
-    except (OSError, ValueError, TypeError) as err:
+    except OSError as err:
+        raise SystemExit(f"Orch: startup failed ({type(err).__name__}, errno={err.errno}); check network and device permissions") from None
+    except (ValueError, TypeError) as err:
         raise SystemExit(f"Orch: startup failed ({type(err).__name__}); check network and device permissions") from None

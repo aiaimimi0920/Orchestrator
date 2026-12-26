@@ -2,7 +2,7 @@
 <html lang="zh-CN" class="neuro-root" data-neuro-mode="dark" data-auth-state="gate">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; script-src 'sha256-ykXnt9Xpu5kI63yetZ4tqzNxa+/FLmYaaziLizOSJYs=' 'sha256-+vJgmZSKP179ezqKAeWduh0T5CmrmYeuhBeaIbwfxOQ='; style-src 'sha256-k4lAR6X0soDhzW+yFDp/SHS309v8TQ1nH6jNCsIIRRk='; img-src data:; manifest-src data:; connect-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; script-src 'sha256-ykXnt9Xpu5kI63yetZ4tqzNxa+/FLmYaaziLizOSJYs=' 'sha256-5sa7h3JCYg5C17hGofJynHyU3BIvETZUnoBr4sKYfXw='; style-src 'sha256-k4lAR6X0soDhzW+yFDp/SHS309v8TQ1nH6jNCsIIRRk='; img-src data:; manifest-src data:; connect-src 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0b0e14">
@@ -2978,6 +2978,13 @@ function cloudLaunchCommand(base,id,assets,reconnect=false) {
   if(!/^orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(id)) validation('云端设备标识无效。');
   const check=reconnect?`test -f "$HOME/.orch/${id}/node.json" || { echo 'Orch: device state missing' >&2; exit 1; }\n`:'';
   return `(set -eu; umask 077
+if [ ! -w "$HOME" ] && [ ! -d "$HOME/.orch/${id}" ]; then
+  home="/tmp/orch-home-$(id -u)"
+  if ! mkdir -m 700 -- "$home" 2>/dev/null; then
+    [ ! -L "$home" ] && [ -d "$home" ] && [ "$(stat -c '%u:%a' -- "$home")" = "$(id -u):700" ] || { echo 'Orch: unsafe temporary home' >&2; exit 1; }
+  fi
+  export HOME="$home"
+fi
 ${check}tmp=$(mktemp); trap 'rm -f -- "$tmp"' EXIT
 curl -qfsS --max-time 30 --max-filesize 65536 '${location.origin}/orch-launch-${bootstrap}' -o "$tmp"
 printf '%s  %s\\n' '${bootstrap}' "$tmp" | sha256sum -c - >/dev/null

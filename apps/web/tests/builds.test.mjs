@@ -161,6 +161,7 @@ test('packaged edge starts only a public installer, confirms the device separate
     const cmd=element('cloud-command').textContent;
     assert.ok(cmd.includes('/orch-launch-'+assets.bootstrap) && cmd.includes('/w/'+workspace));
     assert.match(cmd,/sha256sum -c -[\s\S]*python3 -I/);
+    assert.ok(cmd.includes('unsafe temporary home') && cmd.includes('[ ! -L "$home" ]'));
     assert.doesNotMatch(cmd,/orch_cloud_|test-guard|--pair-code|01234567/);
     assert.equal(element('cloud-pair-output').hidden,true);
     assert.equal(element('cloud-pin-wrap').hidden,false);

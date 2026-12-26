@@ -43,7 +43,9 @@ async function exercise(p,base,config) {
   const cmd=ui.cloudLaunchCommand(origin+base,node_id,assets);
   const reconnect=ui.cloudLaunchCommand(origin+base,node_id,assets,true);
   const name='orch-fixture-'+randomBytes(6).toString('hex');
+  const readOnlyHome=provider==='codex_cloud';
   const cli=['run','--rm','--name',name,'-i','--cap-drop=ALL','--security-opt=no-new-privileges',
+    ...(readOnlyHome?['--read-only','--tmpfs','/tmp:rw,exec,nosuid,nodev,mode=1777']:[]),
     '--env','ORCH_NODE_TOKEN=not-a-real-credential','rust:1.98.0-bookworm','bash','-se'];
   const child=spawn('docker',cli,{windowsHide:true,stdio:['pipe','pipe','pipe']});
   const exit=once(child,'exit'); let output='',err='';
@@ -63,7 +65,7 @@ async function exercise(p,base,config) {
     assert.equal((await owner(approve)).approved,true);
     await until('heartbeat',async()=>{live();return (await find())?.status==='ready';});
     await owner(approve,410);
-    const cwd=`/root/.orch/${node_id}/projects/build`;
+    const cwd=`${readOnlyHome?'/tmp/orch-home-0':'/root'}/.orch/${node_id}/projects/build`;
     execFileSync('docker',['exec','-i','-w',cwd,name,'tee','probe.rs'],{input:'fn main() {}',stdio:['pipe','ignore','pipe'],windowsHide:true});
     const task=await api(a,'/v1/tasks',{title:'isolated Rust',project_id:'build',pinned_node_id:node_id,requires_approval:false,
       payload:{kind:'build_test',command:'rustc',args:['probe.rs','--emit=metadata','-o','probe.rmeta'],env:{}}},201);
