@@ -131,7 +131,8 @@ function localPoolRow(u) {
   return poolUnitRow(u,power||'<a class="n-button n-compact" href="#resources/nodes">设备管理</a>',
     `<p>${esc(n.node_id)} · ${esc(n.os)}${esc(nodeTelemetry(n.metrics))}</p>
     <p>工作区：${esc((n.workspaces||[]).map(w=>w.project_id).join('、')||'无')} · 标签：${esc((n.tags||[]).join('、')||'无')}</p>${reconnect}
-    ${u.status!=='ready'?'':isRestrictedNode(n.node_id)?`<button type="button" class="n-button n-compact" data-action="pool-compose" data-id="${esc(n.node_id)}">新建任务 →</button>`:'<a href="#compose">新建任务 →</a>'}`);
+    ${enabled && u.control?cloudDetails(u.control):''}
+    ${u.status!=='ready' && !(enabled && u.control?.mode==='standby')?'':isRestrictedNode(n.node_id)?`<button type="button" class="n-button n-compact" data-action="pool-compose" data-id="${esc(n.node_id)}">新建任务 →</button>`:'<a href="#compose">新建任务 →</a>'}`);
 }
 function poolUnitRow(u,action,details) {
   const open=poolView().details.has(u.key),tone=u.status==='error'?'bad':u.verified?'ok':'idle';
@@ -382,6 +383,7 @@ function closeEnrollment() {
 function poolAction(b) {
   const {action,id,value}=b.dataset,view=poolView();
   if(!connected()||state.busy) return;
+  if(action.startsWith('pool-price')) return priceAction(b,action,id);
   if(action==='pool-bind-session') return guarded(b,bindRecoverySession);
   if(action==='pool-recover') {
     const node=state.builds.cloud_nodes.find(n=>n.node_id===id),profile=cloudProfile(node?.provider);

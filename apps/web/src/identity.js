@@ -1,4 +1,18 @@
 let identitySeq=0;
+async function authorizeCompute() {
+  const code=val('cli-code'),rev=state.rev,account=state.account;
+  if(!account?.cloudLaunch || state.page!=='settings') return;
+  if(!/^\d{13}\.[\w-]{43}$/.test(code) || Number(code.slice(0,13))<=Date.now()) validation('请检查授权码或重新执行 orch login。');
+  const prompt=`${account.label} · ${account.workspace.slice(0,12)}… · ${code.slice(-8)}\n仅确认自己终端生成的码。允许 CLI 查看云端设备、回传产物及日志，分发源码、提交并批准它自己的云端编译任务（可执行代码并产生费用）。最长 1 小时，退出网页即失效。`;
+  const direct=$('cli-direct').checked;
+  const extra=direct?'\n另允许列出直连设备与项目，在已有工作区提交 Cargo 构建，须网页审批。':'';
+  if(!await confirmAction('授权 CLI 计算',prompt+extra) || rev!==state.rev || account!==state.account ||
+      code!==val('cli-code') || direct!==$('cli-direct').checked) return;
+  const r=await request('/auth/compute/authorize',{method:'POST',body:{code,scope:'compute',direct}});
+  if(rev!==state.rev) return;
+  if(r?.authorized!==true || !Number.isSafeInteger(r.expires)) throw Error('授权回执无效');
+  $('cli-code').value='';$('cli-direct').checked=false;message('notice',`已授权 CLI，等待终端领取 · 到期 ${dateTime(r.expires)}`);
+}
 const identityBus=typeof BroadcastChannel!=='undefined'?new BroadcastChannel('orch.identity.v1'):null;
 async function syncIdentity(startup=false) {
   const seq=++identitySeq;

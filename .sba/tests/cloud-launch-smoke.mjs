@@ -9,6 +9,8 @@ import {once} from 'node:events';
 import vm from 'node:vm';
 import {localFixture,LocalUser} from './account-fixture.mjs';
 import {recoveryTunnel} from './cloud-recovery-tunnel.mjs';
+import compute from '../../apps/web/src/compute-plan.cjs';
+import {cliBuild} from './cloud-compute-cli.mjs';
 
 const port=4898,fixture=await localFixture(port,{cloudNode:true,rehearsal:true});
 const {origin}=fixture,a=new LocalUser(origin),b=new LocalUser(origin),device=new LocalUser(origin);
@@ -16,6 +18,10 @@ const ui=vm.createContext({location:{origin}});
 vm.runInContext(readFileSync(new URL('../../apps/web/src/builds.js',import.meta.url),'utf8'),ui);
 async function api(user,path,body,status=200) {
   const r=await user.call(path,body?{method:'POST',body}:{});
+  if(r.status!==status && r.status===400 && path.endsWith('/approve')) {
+    const reason=(await r.text()).replace(/[^a-zA-Z0-9 .,:'_-]/g,' ').slice(0,240);
+    if(!/orch_(node|cloud|mcp)_/i.test(reason)) console.error('Fixture approval rejected:',reason);
+  }
   assert.equal(r.status,status,path+' returned '+r.status);
   if(status<400) return r.json();
 }
@@ -55,7 +61,7 @@ server.serve_forever()`;
 const proxySetup=`umask 077
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE -keyout /tmp/fixture.key -out /tmp/fixture.crt 2>/dev/null
 export HTTPS_PROXY=http://127.0.0.1:4887 https_proxy=http://127.0.0.1:4887 NO_PROXY= no_proxy= SSL_CERT_FILE=/tmp/fixture.crt CURL_CA_BUNDLE=/tmp/fixture.crt`;
-async function exercise(p,base,config,attempt='',publicOrigin='') {
+async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
   const {provider}=p,{node_id,assets}=config;
   const readOnlyHome=provider==='codex_cloud' && !publicOrigin;
   const endpoint=publicOrigin || (readOnlyHome?origin.replace('http:', 'https:'):origin);
@@ -97,15 +103,25 @@ async function exercise(p,base,config,attempt='',publicOrigin='') {
     assert.equal((await inventory()).cloud_nodes.filter(n=>n.node_id===node_id).length,1);
     await api(a,'/v1/cloud-control',{action:'recover',node_id},409);
     const cwd=`${readOnlyHome?'/tmp/orch-home-0':'/root'}/.orch/${node_id}/projects/build`;
-    execFileSync('docker',['exec','-i','-w',cwd,name,'tee','probe.rs'],{input:'fn main() {}',stdio:['pipe','ignore','pipe'],windowsHide:true});
     const control='/v1/cloud-control', act=(action,fields={})=>api(a,control,{action,node_id,...fields});
     const mode=async()=> (await act('status')).find(v=>v.id===node_id)?.mode;
     await until('managed launcher',async()=>{live();return await mode()==='active';});
+    const session=(await act('status')).find(v=>v.id===node_id).session;
+    const files=[['part.rs','pub fn run() {}'],['probe.rs','mod part; fn main(){part::run();}']]
+      .map(([path,text])=>[path,Buffer.from(text).toString('base64')]);
+    const digest=createHash('sha256').update(JSON.stringify(files)).digest('hex');
+    await api(b,control,{action:'stage',node_id,session,digest,files},409);
+    for(const expected of provider==='codex_cloud'&&!attempt?['ready','cached']:['ready']) {
+      await act('stage',{session,digest,files});
+      await until('source '+expected,async()=>{live();const {state}=await act('project_status',{session,digest});
+        if(state==='pending') return false;assert.equal(state,expected);return true;});
+    }
+    if(!attempt && whileOnline) {await whileOnline();return;}
     await api(b,control,{action:'wake',node_id},409);
     await api(device,base+control,{action:'wake',node_id},403);
     await api(device,base+control,{action:'poll',node_id,mode:'active',token:'orch_node_'+'0'.repeat(48)},403);
     const task=await api(a,'/v1/tasks',{title:'isolated Rust',project_id:'build',pinned_node_id:node_id,requires_approval:false,
-      required_tags:['orch:capacity:100:1:1:1'],payload:{kind:'build_test',command:'rustc',args:['probe.rs','-o','probe-bin'],env:{}}},201);
+      required_tags:['orch:capacity:100:1:1:1'],payload:{kind:'build_test',command:'rustc',args:['orch-src-'+digest+'/probe.rs','-Cincremental=orch-inc-'+digest,'-o','probe-bin'],env:{}}},201);
     assert.equal(task.state,'awaiting_approval');
     const path='/v1/tasks/'+task.task_id;
     const ref={task:task.task_id};
@@ -122,14 +138,36 @@ async function exercise(p,base,config,attempt='',publicOrigin='') {
     assert.ok(binary.equals(Buffer.concat(parts)));
     await api(b,control,{action:'read',node_id,...ref},409);
     if(attempt) {
+      if(whileOnline) await whileOnline();
       assert.ok(!/orch_cloud_|orch_node_/.test(output+err));
       console.log('PASS',provider,publicOrigin?'public HTTPS/WSS':'local','fresh VM, original identity, approved rustc, verified output',receipt.size,receipt.hash);
       return;
     }
     assert.ok((await act('sleep')).accepted);
     await until('standby',async()=>{live();return await mode()==='standby' && (await find())?.status==='offline';});
-    assert.ok((await act('wake')).accepted);
+    let queued;
+    if(provider==='antigravity_remote') {
+      const request=compute.planCompute({nodes:await api(a,'/v1/nodes'),cloud:(await inventory()).cloud_nodes,control:await act('status')},
+        {project:'build',pin:node_id,wait:true},{title:'standby queue',command:'python3',args:['-c','assert sum(range(10)) == 45']});
+      const t=await api(a,'/v1/tasks',request,201);
+      queued='/v1/tasks/'+t.task_id;
+      assert.equal(t.state,'awaiting_approval');
+      assert.equal((await api(a,queued+'/approve',{approved:true})).state,'queued');
+    }
+    if(provider==='codex_cloud' && process.argv[2]) {
+      const {browserProject}=await import('./cloud-project-chrome.mjs');
+      const id=await browserProject(fixture,node_id,...process.argv.slice(2));
+      const url='/v1/tasks/'+id;
+      assert.equal((await api(a,url+'/approve',{approved:true})).assigned_node_id,node_id);
+      await until('offline cargo',async()=>{live();const t=await api(a,url);assert.notEqual(t.state,'failed');return t.state==='succeeded';});
+      console.log('PASS Chrome estimate, warm, multi-block UTF-8, incremental upload, approved offline Cargo path dependency');
+    } else assert.ok((await act('warm')).accepted);
     await until('wake',async()=>{live();return await mode()==='active' && (await find())?.status==='ready';});
+    if(queued) {
+      await until('queued Python',async()=>{live();const t=await api(a,queued);assert.notEqual(t.state,'failed');
+        return t.state==='succeeded' && t.assigned_node_id===node_id;});
+      console.log('PASS planCompute, approved standby queue, Python after wake');
+    }
     console.log('PASS',provider,'scoped sleep/wake + verified return',receipt.size,'bytes');
     if(provider==='codex_cloud') {
       execFileSync('docker',['exec',name,'python3','-c',`import os,signal,pathlib
@@ -157,6 +195,16 @@ try {
   const session=await a.login('A'); await b.login('B'); assert.ok(session.cloudLaunch);
   const base='/w/'+session.workspace;
   const {cloud_imports}=await inventory(); assert.equal(cloud_imports.length,3);
+  // Keep these three returns in a fresh workspace, not in the six-return recovery
+  // suite. The production queue must still reject a ninth retained artifact.
+  if(process.argv[2]==='--compute') {
+    const one=cloud_imports.find(p=>p.provider==='codex_cloud'),two=cloud_imports.find(p=>p.provider==='muse_vm');
+    const start=({provider,key,environment})=>owner({action:'start',provider,key,environment});
+    await exercise(one,base,await start(one),'','',async()=>{
+      await cliBuild(a);
+      await exercise(two,base,await start(two),'','',()=>cliBuild(a,true));
+    });
+  } else {
   const offline=[];
   for(const p of cloud_imports) {
     const {key,provider}=p,environment=provider==='antigravity_remote'?'fixture-project':p.environment;
@@ -191,11 +239,29 @@ try {
     offline.push({p,config});
   }
   if(process.env.ORCH_TEST_CLOUDFLARED) tunnel=await recoveryTunnel(process.env.ORCH_TEST_CLOUDFLARED,port,base,session.cloudLaunch);
-  for(const {p,config} of offline) {
+  async function recover({p,config},whileOnline) {
     const {node_id}=config;
     await until('launcher expiry',async()=> (await api(a,'/v1/cloud-control',{action:'status'})).find(r=>r.id===node_id)?.mode==='offline');
     const {attempt}=await api(a,'/v1/cloud-control',{action:'recover',node_id});
-    await exercise(p,base,config,attempt,tunnel?.origin);
+    await exercise(p,base,config,attempt,tunnel?.origin,whileOnline);
   }
+  if(process.argv[2] && !tunnel) {
+    const [first,second]=offline.splice(0,2);
+    await recover(first,()=>recover(second,async()=>{
+      const {browserProject}=await import('./cloud-project-chrome.mjs');
+      const tasks=await browserProject(fixture,first.config.node_id,process.argv[2],process.argv[3],true);
+      assert.deepEqual(new Set(tasks.map(t=>t.req.pinned_node_id)),new Set([first.config.node_id,second.config.node_id]));
+      assert.deepEqual(new Set(tasks.map(t=>t.req.payload.args.at(-1))),new Set(['demo','part']));
+      assert.ok(tasks.every(t=>t.state==='awaiting_approval' && t.req.depends_on.length===0 && t.req.payload.args[0]==='test'));
+      await Promise.all(tasks.map(async t=>{
+        const path='/v1/tasks/'+t.task_id;
+        assert.equal((await api(a,path+'/approve',{approved:true})).assigned_node_id,t.req.pinned_node_id);
+        await until('parallel Cargo',async()=>{const task=await api(a,path);assert.notEqual(task.state,'failed');return task.state==='succeeded';});
+      }));
+      console.log('PASS Chrome parallel Cargo test --frozen on two distinct approved workers');
+    }));
+  }
+  for(const item of offline) await recover(item);
   assert.equal((await inventory()).cloud_nodes.length,3);
+  }
 } finally {try {await tunnel?.close();} finally {await fixture.close();}}

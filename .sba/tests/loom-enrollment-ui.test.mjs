@@ -120,6 +120,8 @@ test('identity reset immediately clears previous account Loom markup', () => {
   runInNewContext(consoleSource.slice(start, end), context);
   context.resetSession();
   assert.ok(cleared.includes('submission'));
+  assert.ok(cleared.includes('artifact-history') && cleared.includes('artifact-live'));
+  assert.equal(context.state.artifacts,null);
   assert.ok(cleared.includes('looms-list'));
   for (const id of ['build-resources','build-jobs','build-details','build-selected']) assert.ok(cleared.includes(id));
 });

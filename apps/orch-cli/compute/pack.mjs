@@ -1,0 +1,15 @@
+// Create a standalone, private Node package without installing dependencies or publishing it.
+import {copyFile,mkdir,writeFile,chmod} from 'node:fs/promises';
+import {resolve,dirname,join} from 'node:path';
+if(process.argv.length!==3) throw Error('usage: node apps/orch-cli/compute/pack.mjs <new directory>');
+const dir=resolve(process.argv[2]);
+await mkdir(dir);
+const files=['apps/orch-cli/compute/sdk.cjs','apps/orch-cli/compute/io.cjs','apps/orch-cli/compute/orch.cjs',
+  'apps/orch-cli/compute/login.cjs','apps/web/src/compute-plan.cjs','apps/web/src/cloud-projects.js'];
+for(const name of files) {
+  await mkdir(dirname(join(dir,name)),{recursive:true});
+  await copyFile(new URL('../../../'+name,import.meta.url),join(dir,name));
+}
+await chmod(join(dir,files[2]),0o755);
+await writeFile(join(dir,'package.json'),JSON.stringify({name:'@orch/compute',version:'0.2.0',private:true,
+  engines:{node:'>=22'},main:files[0],bin:{orch:files[2]},files},null,2)+'\n',{flag:'wx'});

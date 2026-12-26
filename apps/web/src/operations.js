@@ -11,6 +11,7 @@ async function composeRestricted(node) {
   ensureChoice('task-pinned-node',node.node_id); $('task-pinned-node').value=node.node_id;
   $('task-proj').value=node.workspaces[0].project_id; $('task-affinity').value='pin_local_only';
   $('task-kind').value='build_test';
+  $('allow-wake').checked=state.builds?.control?.some(c=>c.id===node.node_id && c.mode==='standby')||false;
   $('task-form').querySelector('details').open=true; changeKind(); location.hash='compose';
 }
 const kindOf = p => p.kind==='build_test'?'build_test':p.kind==='app_action'?`app_${p.app_id}`:
@@ -18,6 +19,12 @@ const kindOf = p => p.kind==='build_test'?'build_test':p.kind==='app_action'?`ap
 function changeKind() {
   const k=$('task-kind').value;
   show('capacity-fields',k==='build_test');
+  const target=val('task-pinned-node');
+  show('cloud-project',!!state.account?.cloudLaunch && k==='build_test' && val('task-proj')==='build' && val('compute-preset')!=='python' &&
+    val('capacity-scope')!=='local' && (target.startsWith('orch-cloud-') || (!target && val('capacity-scope')==='cloud')));
+  $('auto-pick').disabled=!!val('task-pinned-node');
+  if($('auto-pick').disabled) $('auto-pick').checked=false;
+  $('max-cents').disabled=k!=='build_test';
   const resident=k.startsWith('agent_') && $('task-session-mode').value==='herdr_interactive';
   show('resident-note',resident);
   const approval=$('task-approval');
@@ -35,6 +42,7 @@ function changeKind() {
   if (k==='app_easyemail') show('dispatch-note',false);
 }
 function resetComposer() {
+  state.staged=null; text('project-result',''); show('clear-project',false);
   text('capacity-result','');
   state.clone=null; $('task-form').reset();
   $('task-approval').disabled=false;
@@ -165,6 +173,19 @@ async function lookupSubmission() {
   if(pending) await sendSubmission(pending,null,false);
 }
 async function submitTask() {
+  if(!state.pendingSubmission && val('task-kind')==='build_test') {
+    if(!val('task-title') || !val('task-cmd')) validation('请填写任务标题与执行内容。');
+    const staged=state.staged;
+    if($('project-files').files?.length) validation('请先分发所选工程，或清除目录选择。');
+    if(val('parallel-packages')) validation('请使用并行工作流，或清空并行包名。');
+    if(staged && (val('task-pinned-node')!==staged.node_id || val('task-proj')!=='build')) validation('工程与目标设备不匹配，请重新分发或清除工程。');
+    const wait=$('wait-capacity').checked;
+    if(staged || wait || $('auto-pick').checked || $('allow-wake').checked || $('cost-first').checked || val('max-cents')) {
+      const target=await pickCapacity(true,wait);
+      if(!target) return;
+      if(staged && (target.node_id!==staged.node_id || target.session!==staged.session)) validation('设备环境已变化，请重新分发工程。');
+    }
+  }
   await startSubmission(composeRequest());
 }
 async function startSubmission(input,kind) {
@@ -216,6 +237,8 @@ async function submitDag() {
   await startSubmission({workflow_name:'工具链检查',steps},'workflow');
 }
 function finishDag({workflow:r,created},rev,pending) {
+  if(r?.step_task_ids?.pkg1 || pending.signature && JSON.parse(pending.signature).steps?.[0]?.step_key==='pkg1')
+    return finishParallel(r,created,rev,pending);
   const ids=['rustc','cargo'].map(k=>r?.step_task_ids?.[k]);
   if (!validId(r?.workflow_id) || r.workflow_name!=='工具链检查' || !ids.every(validId) || ids[0]===ids[1] ||
       Object.keys(r.step_task_ids).length!==2 || !Array.isArray(r.tasks) || r.tasks.length!==2 ||

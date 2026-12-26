@@ -1,7 +1,9 @@
 """Foreground Linux launcher. No Hub, vendor or pairing credentials in arguments."""
 import base64
+import codecs
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -100,29 +102,195 @@ def recover(base, node_id, attempt, state):
     raise SystemExit('Orch: recovery confirmation expired or invalid')
 
 
-def read_output(root, job):
-    name = job['name']
-    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}', name):
-        raise ValueError('invalid output name')
+def open_build(root):
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in ('projects', 'build'):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-        raw = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def check_cache(parent, name, tree):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if os.fstat(fd).st_uid != os.getuid() or set(os.listdir(fd)) != set(tree):
+            raise ValueError('cache changed')
+        for part, expected in tree.items():
+            if isinstance(expected, dict):
+                check_cache(fd, part, expected)
+                continue
+            raw = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(raw, 'rb') as f:
+                info = os.fstat(raw)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                        or any(f.read(len(block)) != block for block in expected()) or f.read(1)):
+                    raise ValueError('cache changed')
     finally:
         os.close(fd)
-    with os.fdopen(raw, 'rb') as f:
-        info = os.fstat(raw)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
-                or not 0 < info.st_size <= 16*1024*1024
-                or not job['created_at_ms']-5000 <= info.st_mtime_ns//1000000 <= job['updated_at_ms']+5000):
-            raise ValueError('unsafe or stale output')
-        data = f.read(info.st_size+1)
-        if len(data) != info.st_size or info.st_ctime_ns != os.fstat(raw).st_ctime_ns:
-            raise ValueError('output changed')
-        return data
+
+
+def reset_cache(cache):
+    if 'spool' in cache:
+        cache['spool'].close()
+    cache.clear()
+
+
+def pull_blocks(files, digest, read, cache, root, stream):
+    limit, chunk = (2**30, 262144) if stream else (134217728, 131072)
+    hashes = [h for _, parts in files for h in parts]
+    if (not hashes or len(hashes) > (4608 if stream else 1536)
+            or any(not isinstance(parts, list) or len(parts) > limit//chunk for _, parts in files)
+            or not all(re.fullmatch('[0-9a-f]{64}', h) for h in hashes)):
+        raise ValueError('invalid block manifest')
+    needed = dict.fromkeys(hashes)
+    if stream and cache.get('digest') != digest:
+        reset_cache(cache)
+        cache.update(spool=tempfile.TemporaryFile(dir=root), digest=digest, index={})
+    index = cache['index'] if stream else cache
+    for h in list(index):
+        if h not in needed:
+            del index[h]
+    missing = [h for h in needed if h not in index]
+    length = lambda h: index[h][1] if stream else len(index[h])
+    size = sum(map(length, index))
+    while missing:
+        batch = read(digest, missing[:128])['blocks']
+        if not isinstance(batch, list) or not 1 <= len(batch) <= min(128, len(missing)):
+            raise ValueError('invalid block count')
+        for h, encoded in batch:
+            data = base64.b64decode(encoded, validate=True)
+            size += len(data)
+            if (h != missing.pop(0) or not 1 <= len(data) <= chunk or size > limit or
+                    hashlib.sha256(data).hexdigest() != h):
+                raise ValueError('invalid source block')
+            if stream:
+                offset = cache['spool'].seek(0, os.SEEK_END)
+                cache['spool'].write(data)
+                index[h] = (offset, len(data))
+            else:
+                index[h] = data
+    if sum(map(length, hashes)) > limit or any(
+            length(h) != chunk for _, parts in files for h in parts[:-1]):
+        raise ValueError('invalid source size')
+    return sum(map(length, hashes))
+
+
+def source_parts(encoded, cache, version):
+    decoder = codecs.getincrementaldecoder('utf-8')()
+    for h in encoded if version != 1 else [encoded]:
+        if version == 3:
+            offset, size = cache['index'][h]
+            cache['spool'].seek(offset)
+            data = cache['spool'].read(size)
+            if hashlib.sha256(data).hexdigest() != h:
+                raise ValueError('cache changed')
+        else:
+            data = cache[h] if version == 2 else base64.b64decode(h, validate=True)
+        if '\0' in decoder.decode(data):
+            raise ValueError('invalid source')
+        yield data
+    decoder.decode(b'', final=True)
+
+
+def stage_project(root, project, read=None, cache=None):
+    files, digest = project['files'], project['digest']
+    version = project.get('format', 1)
+    if type(version) is not int or version not in (1, 2, 3):
+        raise ValueError('invalid format')
+    chunked = version != 1
+    manifest = {'format': version, 'files': files} if chunked else files
+    if (not isinstance(files, list) or not 1 <= len(files) <= (512 if chunked else 64) or
+            hashlib.sha256(json.dumps(manifest, separators=(',', ':')).encode('ascii')).hexdigest() != digest):
+        raise ValueError('invalid manifest')
+    tree, entries, total, previous = {}, {}, 0, ''
+    if cache is not None and version != 3 and 'spool' in cache:
+        reset_cache(cache)
+    for path, encoded in files:
+        if (len(path) > 180 or path <= previous or not re.fullmatch(
+                r'(?:[a-zA-Z0-9_-]+/){0,8}(?:Cargo\.(?:toml|lock)|[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:rs|c|cpp|h|hpp))', path)):
+            raise ValueError('invalid path')
+        previous = path
+        if not chunked:
+            total += len(base64.b64decode(encoded, validate=True))
+            if total > 262144:
+                raise ValueError('invalid source')
+        parts, branch = path.split('/'), tree
+        for part in parts[:-1]:
+            if part in ('target', 'node_modules'):
+                raise ValueError('excluded directory')
+            branch = branch.setdefault(part, {})
+        branch[parts[-1]] = entries[path] = lambda items=encoded: source_parts(items, cache, version)
+    if chunked:
+        total = pull_blocks(files, digest, read, cache, root, version == 3)
+    fd = open_build(root)
+    try:
+        name = 'orch-src-' + digest
+        snapshots = [p for p in os.listdir(fd) if p.startswith('orch-src-')]
+        if name in snapshots:
+            check_cache(fd, name, tree)
+            return 'cached'
+        if not total or len(snapshots) >= 16:
+            raise ValueError('snapshot limit')
+        with tempfile.TemporaryDirectory(dir=f'/proc/self/fd/{fd}') as tmp:
+            for path, data in entries.items():
+                dest = Path(tmp) / path
+                dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with dest.open('xb') as f:
+                    f.writelines(data())
+            os.rename(tmp, name, dst_dir_fd=fd)
+        return 'ready'
+    finally:
+        os.close(fd)
+
+
+def cargo_link(parent, info):
+    # Cargo normally hardlinks its executable from the same profile's deps/.
+    if info.st_nlink != 2:
+        return False
+    deps = os.open('deps', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        with os.scandir(deps) as entries:
+            for i, entry in enumerate(entries):
+                if i > 8192:
+                    break
+                if entry.inode() == info.st_ino and os.path.samestat(entry.stat(follow_symlinks=False), info):
+                    return True
+        return False
+    finally:
+        os.close(deps)
+
+
+def read_output(root, job):
+    name = job['name']
+    cargo = re.fullmatch(r'orch-out-[a-f0-9]{32}/(?:debug|release)/[A-Za-z0-9_][A-Za-z0-9_-]{0,63}', name)
+    if not cargo and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}', name):
+        raise ValueError('invalid output name')
+    fd = open_build(root)
+    try:
+        *parents, leaf = name.split('/')
+        for parent in parents:
+            child = os.open(parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        raw = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(raw, 'rb') as f:
+            info = os.fstat(raw)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or not 0 < info.st_size <= 16*1024*1024
+                    or not job['created_at_ms']-5000 <= info.st_mtime_ns//1000000 <= job['updated_at_ms']+5000
+                    or (info.st_nlink != 1 and not (cargo and cargo_link(fd, info)))):
+                raise ValueError('unsafe or stale output')
+            data = f.read(info.st_size+1)
+            if len(data) != info.st_size or info.st_ctime_ns != os.fstat(raw).st_ctime_ns:
+                raise ValueError('output changed')
+            return data
+    finally:
+        os.close(fd)
 
 
 def upload(root, job, post):
@@ -150,12 +318,25 @@ def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
 
     def post(action, **fields):
         body = json.dumps(dict(fields, action=action, node_id=node_id, token=token)).encode()
-        return json.loads(fetch(base+'/v1/cloud-control', 4096, body))
+        limit = 400*1024 if action in ('poll', 'project_read') else 4096
+        return json.loads(fetch(base+'/v1/cloud-control', limit, body))
+
+    def read(digest, hashes):
+        try:
+            return post('project_read', session=session, digest=digest, hashes=hashes)
+        except (OSError, http.client.IncompleteRead) as exc:
+            # Preserve verified blocks and let the outer poll retry transport failures.
+            raise InterruptedTransfer from exc
+
+    class InterruptedTransfer(Exception):
+        pass
 
     state = root / 'node.json'
     child = start(args, payload)
     idle_until = 0
     token = None
+    session, retry = secrets.token_hex(16), 1
+    cache = {}
     try:
         while child or time.monotonic() < idle_until:
             if child and child.poll() is not None:
@@ -177,7 +358,8 @@ def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
                     raise SystemExit('Orch: device identity changed')
                 token = saved['node_token']
             try:
-                reply = post('poll', mode='active' if child else 'standby')
+                reply = post('poll', mode='active' if child else 'standby', session=session, sync=2, extended=True, stream=True)
+                retry = 1
                 if reply.get('intent') == 'sleep' and child:
                     child.send_signal(signal.SIGINT)  # orch-node drains active work before exit
                     if child.wait() != 0:
@@ -189,18 +371,32 @@ def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
                     resume = args[:-2] if args[-2:] == ['--pair-code', '-'] else args
                     child = start(resume, payload.split(b'\n', 1)[0]+b'\n')
                     continue
+                if child and reply.get('project'):
+                    project = reply['project']
+                    try:
+                        result = stage_project(root, project, read, cache)
+                    except InterruptedTransfer as err:
+                        raise err.__cause__
+                    except (OSError, ValueError, KeyError, TypeError):
+                        result = 'failed'
+                    post('project_ack', session=session, digest=project['digest'], result=result)
+                    if 'spool' in cache:
+                        reset_cache(cache)
                 if reply.get('output'):
                     upload(root, reply['output'], post)
             except urllib.error.HTTPError as err:
                 if err.code in (401, 403):
                     raise SystemExit('Orch: device authorization required') from None
                 print('Orch: control HTTP', err.code, file=sys.stderr, flush=True)
-            except OSError:
+                retry = 30 if err.code == 429 else min(8, retry*2) if err.code >= 500 else 8
+            except (OSError, http.client.IncompleteRead):
                 print('Orch: control connection interrupted', file=sys.stderr, flush=True)
-            time.sleep(8)
+                retry = min(8, retry*2)
+            time.sleep(8 if retry == 1 else retry)
     except KeyboardInterrupt:
         pass
     finally:
+        reset_cache(cache)
         if child and child.poll() is None:
             child.send_signal(signal.SIGINT)
             child.wait()

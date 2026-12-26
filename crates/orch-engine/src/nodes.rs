@@ -153,6 +153,14 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         _worker_ts_ms: u64,
     ) -> Result<(), String> {
         if let Some((_, mut profile)) = self.storage.get_node_auth_raw(node_id)? {
+            let previous = &profile.metrics;
+            let regained_slots = previous.max_concurrency == 0 && metrics.max_concurrency > 0;
+            let improved = !profile.online
+                || metrics.max_concurrency > previous.max_concurrency
+                || metrics.free_mem_mib > previous.free_mem_mib
+                || metrics.free_disk_gib > previous.free_disk_gib
+                || metrics.cpu_usage_pct < previous.cpu_usage_pct
+                || (!workspaces.is_empty() && workspaces != profile.workspaces);
             profile.online = true;
             // Samples can predate our latest dispatch or observe an exit
             // before its completion frame. Only the Hub owns reservations.
@@ -168,6 +176,14 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
             profile.last_heartbeat_ms = received;
             self.storage
                 .upsert_node(node_id, None, &profile, received)?;
+            // Cloud Welcome deliberately advertises zero slots. The first live
+            // heartbeat, not the handshake, can release work parked during sleep.
+            if regained_slots {
+                self.flush_assigned_queue(node_id)?;
+            }
+            if improved && profile.metrics.max_concurrency > 0 {
+                self.drain_pending_queue()?;
+            }
         }
         Ok(())
     }

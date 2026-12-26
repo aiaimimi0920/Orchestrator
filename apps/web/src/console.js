@@ -16,7 +16,7 @@ const dateTime = ms => ms ? new Date(ms).toLocaleString('zh-CN', { hour12:false 
 const authStore = 'orch_admin_token';
 const state = { token:'', mode:'checking', account:null, auth:0, rev:0, page:'', tab:'nodes', filter:'attention', query:'', offset:0,
   rows:[], detail:null, opened:null, nodes:[], accounts:[], clone:null, busy:false, synced:false };
-let timer, refreshSeq = 0, activeRefresh = null, activeRefreshSignal = null, actionTrigger, resolveDecision;
+let timer, refreshSeq = 0, activeRefresh = null, actionTrigger, resolveDecision;
 const connected=()=>!!(state.account || state.token);
 function message(id, value = '', tone = '') {
   text(id,value); $(id).dataset.tone = tone; show(id,!!value);
@@ -52,7 +52,8 @@ async function request(path, {method='GET', body, token=state.token, signal, onH
   if(location.protocol!=='https:' && !(location.protocol==='http:' && isLoopback()))
     throw Error('远程控制面必须使用 HTTPS，请从可信入口重新打开。');
   const deadline=AbortSignal.timeout(15000);
-  const callerSignal=signal || (method==='GET' ? activeRefreshSignal : null);
+  // A foreground action must never inherit an interrupted page refresh.
+  const callerSignal=signal || (method==='GET' && !state.busy ? state.refreshAbort?.signal : null);
   const resp = await fetch(path, {method, cache:'no-store', mode:'same-origin', redirect:'error',
     signal:callerSignal?AbortSignal.any([callerSignal,deadline]):deadline,
     headers:{ ...(state.account ? {'X-Orch-Session':state.account.guard} : token && state.mode==='local-admin' ? {Authorization:`Bearer ${token}`} : {}),
@@ -85,11 +86,14 @@ function resetSession() {
   state.auth++; state.rev++; refreshSeq++; state.token=''; state.account=null; state.busy=false; state.synced=false;
   state.initialInbox=null;
   state.outputs=null;
+  $('cli-code').value=''; $('cli-direct').checked=false;
   state.rows=[]; state.nodes=[]; state.accounts=[]; state.clients=null; state.filter='attention'; state.query=''; state.offset=0;
   state.page=''; $('task-search').value=''; $('token').value=''; authValue(''); clearSecrets();
   clearDetail(); resetComposer(); $('account-form').reset(); $('mcp-form').reset();
   state.builds=null; state.buildJob=null; state.buildConfig=null;
   state.pool=null; $('pool-search').value='';
+  state.artifacts=null; state.artifactOffset=0; state.artifactQuery=''; $('artifact-search').value='';
+  html('artifact-history',''); html('artifact-live',''); $('artifact-pager').hidden=true;
   if($('pool-enroll').open) closeEnrollment();
   for(const id of ['build-jobs','build-inspector','build-config']) $(id).hidden=true;
   html('pool-states',''); html('pool-types','');
@@ -131,10 +135,10 @@ function failed(e, id='sync-error') {
 function routeInfo() {
   const [root, param] = location.hash.slice(1).split('/');
   if(root==='resources' && param==='builds') return {root:'pool',param:''};
-  return { root:['compose','pool','resources','settings','task'].includes(root) ? root : 'inbox',
+  return { root:['compose','pool','artifacts','resources','settings','task'].includes(root) ? root : 'inbox',
     param: (()=>{ try { return decodeURIComponent(param || ''); } catch { return ''; } })() };
 }
-const pageTitles={inbox:'任务收件箱',compose:'新建任务',pool:'计算单元池',resources:'资源与接入',settings:'设置'};
+const pageTitles={inbox:'任务收件箱',compose:'新建任务',pool:'计算单元池',artifacts:'产物中心',resources:'资源与接入',settings:'设置'};
 function avatarInitial(label,authed) {
   if (!authed || !label) return 'O';
   const clean=String(label).trim();
@@ -156,6 +160,7 @@ function renderRoute(focus = false) {
   if(page==='pool' && location.hash==='#resources/builds') history.replaceState(history.state,'','#pool');
   const tab = page==='resources' && ['nodes','accounts','mcp'].includes(param) ? param : 'nodes';
   if(page!=='pool' && $('pool-enroll').open) closeEnrollment();
+  if(page!=='pool' && $('price-dialog').open) $('price-dialog').close();
   if(state.buildConfig && page!=='pool') {
     state.buildConfig=null; show('build-config',false); html('bp-clients','');
   }
@@ -193,6 +198,8 @@ function renderRoute(focus = false) {
   text('settings-proto-pill',location.protocol==='https:'?'HTTPS':'回环开发');
   show('settings-apps-row',authed && state.mode==='naccount' && !!state.account?.workspace);
   show('settings-workspace-row',!!state.account?.workspace);
+  show('cli-authorize',!!state.account?.cloudLaunch);
+  if(page!=='settings') { $('cli-code').value=''; $('cli-direct').checked=false; }
   text('settings-workspace-id',state.account?.workspace||'—');
   document.querySelector('[data-action="disconnect"]').hidden=!authed;
   const localLogin = !authed && state.mode === 'local-admin';
@@ -227,19 +234,17 @@ async function refreshAll({ poll = false } = {}) {
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   state.refreshAbort = ctrl;
   activeRefresh=rev;
-  const prevSignal = activeRefreshSignal;
-  activeRefreshSignal = ctrl?.signal || null;
   const refreshBtn = document.querySelector?.('[data-action="refresh"]');
   if (refreshBtn && !poll) refreshBtn.dataset.busy = 'true';
   try {
     if (page==='inbox') await refreshInbox(current);
     else if (page==='pool') await refreshBuilds(current);
+    else if (page==='artifacts') await refreshArtifacts(current);
     else if (page==='resources' || page==='compose') await refreshResources(current);
     else if (page==='settings') await refreshSettings(current);
     if (current()) { state.synced=true; message('sync-error'); return true; }
   } catch (e) { if (current() && e?.name !== 'AbortError') { state.synced=false; failed(e); } }
   finally {
-    activeRefreshSignal = prevSignal;
     if (state.refreshAbort === ctrl) state.refreshAbort = null;
     if (seq===refreshSeq) {
       activeRefresh=null;
@@ -300,7 +305,7 @@ function confirmAction(title,prompt,reason=false) {
 async function guarded(trigger, fn) {
   if (state.busy || !connected()) return;
   const auth=state.auth;
-  const notice=()=>$('pool-enroll').open?'pool-enroll-error':'notice';
+  const notice=()=>$('pool-enroll').open?'pool-enroll-error':$('price-dialog').open?'price-error':'notice';
   state.busy=true; state.rev++; trigger?.setAttribute('aria-busy','true'); message(notice());
   try { await fn(); }
   catch(e) {

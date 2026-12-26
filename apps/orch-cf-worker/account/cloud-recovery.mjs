@@ -103,6 +103,10 @@ export class CloudRecovery {
       this.sql.exec('UPDATE nodes SET token_sha256=?,updated_at_ms=? WHERE node_id=?',candidate,now,id);
       this.sql.exec('INSERT INTO orch_origins(id,rotated) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET rotated=excluded.rotated',id,now);
       this.sql.exec('DELETE FROM orch_standby WHERE id=?',id);
+      this.sql.exec('DELETE FROM orch_launchers WHERE id=?',id);
+      this.sql.exec('DELETE FROM orch_projects WHERE id=?',id);
+      this.sql.exec('DELETE FROM orch_sync WHERE id=?',id);
+      this.sql.exec('DELETE FROM orch_blocks WHERE id=?',id);
       this.sql.exec(`UPDATE orch_returns SET failure='unavailable' WHERE node=? AND (size IS NULL OR next*393216<size)`,id);
       this.cancel(id);
     });

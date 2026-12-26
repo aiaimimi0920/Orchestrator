@@ -9,6 +9,35 @@ export class BrowserGrant {
   constructor(ctx) { this.storage=ctx.storage; }
   async fetch(req) {
     const path=new URL(req.url).pathname;
+    if(path.startsWith('/compute/')) {
+      const input=await req.json();
+      return json(await this.storage.transaction(async tx=>{
+        const row=await tx.get('grant'),now=Date.now();
+        if(path==='/compute/offer') {
+          if(row || input.until<=now) return false;
+          await tx.put('grant',{data:input,expires:input.until});
+          await tx.setAlarm(input.until);return true;
+        }
+        if(!row || row.expires<=now) return null;
+        const s=row.data;
+        if(path==='/compute/exchange') {
+          if(s.used || s.realm!==input.realm) return false;
+          s.used=true;s.key=input.key;s.tasks=[];
+          row.expires=s.expires;await tx.setAlarm(s.expires);
+        } else {
+          if(!s.used || !s.key || s.key!==input.key || s.realm!==input.realm) return null;
+          if(path==='/compute/read') return s;
+          if(path==='/compute/revoke') s.key=null;
+          else if(path==='/compute/track' && s.tasks.length+(s.manualCount||0)+input.ids.length<=64) {
+            // Existing workspaces never enter the CLI's approval allowlist.
+            if(input.manual) s.manualCount=(s.manualCount||0)+input.ids.length;
+            else s.tasks.push(...input.ids);
+          }
+          else return false;
+        }
+        await tx.put('grant',row);return s;
+      }));
+    }
     if (path==='/create') {
       const record=await req.json();
       await this.storage.transaction(async tx=>{
@@ -23,12 +52,13 @@ export class BrowserGrant {
     const record=path==='/take'?await this.storage.transaction(async tx=>{
       const found=await tx.get('grant'); if(found) await tx.delete('grant'); return found;
     }):await this.storage.get('grant');
+    if(path==='/parent') return json(record && record.expires>Date.now()?record.data.workspace:null);
     return json(record && record.expires>Date.now()?record.data:null);
   }
   async alarm() { await this.storage.deleteAll(); }
 }
 
-async function grant(env,kind,id,action,data) {
+export async function grant(env,kind,id,action,data) {
   if (!id) return null;
   const ns=env.BROWSER_GRANT, stub=ns.get(ns.idFromName(`${kind}:${id}`));
   const r=await stub.fetch(`https://grant.internal/${action}`,{method:'POST',
@@ -37,7 +67,7 @@ async function grant(env,kind,id,action,data) {
   return r.json();
 }
 const realmCache=new WeakMap();
-function realm(cfg) {
+export function realm(cfg) {
   let cached=realmCache.get(cfg);
   if(!cached) {
     cached=JSON.stringify([cfg.client,cfg.redirect,cfg.issuer]);
@@ -83,7 +113,7 @@ export async function authRoute(req,env,cfg) {
     await Promise.all([
       oldSid && oldSid!==sid ? grant(env,'session',oldSid,'clear') : null,
       grant(env,'session',sid,'create',{expires:account.expires,
-        data:{workspace,realm:realm(cfg),guard:random(),label:account.label,...(vault?{vault}:{})}}),
+        data:{workspace,expires:account.expires,realm:realm(cfg),guard:random(),label:account.label,...(vault?{vault}:{})}}),
       account.sub && account.accessToken && account.refreshToken ? env.ACCOUNT_HUB.get(targetId).fetch(new Request(NACCOUNT_STORE_TOKENS_URL,{
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({sub:account.sub,accessToken:account.accessToken,refreshToken:account.refreshToken,expiresAt:account.expires}),

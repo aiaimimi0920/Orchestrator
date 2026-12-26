@@ -30,6 +30,20 @@ fn inbox_search_and_disposition_are_independent_of_recent_limit_and_task_outcome
     assert_eq!(query("approval", "alpha", 0)["tasks"][0]["id"], "task_001");
     assert_eq!(query("all", "", 30)["tasks"][0]["id"], "task_204");
     assert_eq!(query("all", "", 0)["more"], true);
+    db.writer
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE tasks SET record_json=json_set(record_json,'$.req.payload.kind','build_test',
+         '$.req.pinned_node_id','desk','$.exit_code',1) WHERE task_id='task_002'",
+        )
+        .unwrap();
+    let builds = query("compute", "alpha", 0);
+    assert_eq!(builds["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(builds["tasks"][0]["pinned"], "desk");
+    assert_eq!(builds["tasks"][0]["created"], 2);
+    assert_eq!(builds["tasks"][0]["exit_code"], 1);
+    assert!(!builds.to_string().contains("not-for-list"));
     assert_eq!(query("all", "%' OR 1=1", 0)["tasks"], serde_json::json!([]));
     assert_eq!(db.failure_review("task_001", Some(true)).unwrap(), None);
     assert_eq!(

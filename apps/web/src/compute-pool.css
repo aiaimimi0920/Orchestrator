@@ -64,6 +64,20 @@
   .neuro-root .rail-nav .rail-item { padding-inline: 6px; }
 }
 .pool-table { overflow: hidden; border: 1px solid var(--n-line); border-radius: 12px; background: var(--n-panel); }
+#page-artifacts:not([hidden]), #artifact-live:not([hidden]) { display: grid; gap: 12px; min-width: 0; align-content: start; grid-template-columns: minmax(0,1fr); }
+.artifact-toolbar { flex-wrap: wrap; gap: 8px; }
+#artifact-filter { flex-wrap: nowrap; max-width: 100%; }
+#artifact-search { min-width: 0; width: min(240px, 55vw); }
+.artifact-line { display: grid; grid-template-columns: minmax(0,1fr) minmax(200px,.8fr) 145px; align-items: center; gap: 6px 16px; padding: 10px 14px; }
+.artifact-line + .artifact-line { border-top: 1px solid var(--n-line); }
+.artifact-line:hover { background: var(--n-hover); }
+.artifact-line :is(strong,small) { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.artifact-line small, .artifact-line code { color: var(--n-muted); font-size: 12px; }
+.artifact-line code { grid-column: 1 / -1; overflow-wrap: anywhere; }
+@media (max-width: 860px) {
+  .artifact-line { grid-template-columns: minmax(0,1fr); }
+  .artifact-line .pool-actions { justify-content: flex-start; }
+}
 .pool-line, .pool-job {
   display: grid; align-items: center; gap: 10px; min-width: 0; min-height: 43px;
   grid-template-columns: minmax(240px, 1.75fr) minmax(175px, 1fr) minmax(112px, .68fr) minmax(72px, .48fr) 165px;

@@ -22,6 +22,8 @@ macro_rules! inbox_query {
             "SELECT json_object('id',t.task_id,'title',json_extract(t.record_json,'$.req.title'),
           'project',json_extract(t.record_json,'$.req.project_id'),'state',t.state,
           'node',t.assigned_node_id,'updated',t.updated_at_ms,'reviewed',p.reviewed,
+          'created',t.created_at_ms,'pinned',json_extract(t.record_json,'$.req.pinned_node_id'),
+          'exit_code',json_extract(t.record_json,'$.exit_code'),
           'parent_id',json_extract(t.record_json,'$.req.parent_task_id'),
           'question',json_extract(t.record_json,'$.session.pending_question')) AS json_col
           FROM (
@@ -75,7 +77,7 @@ pub struct Query {
 impl Query {
     pub fn sql(&self) -> Result<&'static str, &'static str> {
         // Bind both ?1 and ?2 even when empty. When q is empty (the common 5s poll),
-        // omit json_extract from WHERE so the inner LIMIT/OFFSET slice is satisfied
+        // ordinary inbox views omit json_extract from WHERE so the inner LIMIT/OFFSET slice is satisfied
         // via covering B-tree indexes, decoding record_json for at most PAGE+1 rows.
         let (empty_q, search_q) = match self.view.as_str() {
             "" | "attention" => inbox_pair!(
@@ -93,6 +95,10 @@ impl Query {
                 "created_at_ms DESC"
             ),
             "all" => inbox_pair!("1", "created_at_ms DESC"),
+            "compute" => inbox_pair!(
+                "json_extract(t.record_json,'$.req.payload.kind')='build_test'",
+                "created_at_ms DESC"
+            ),
             _ => return Err("invalid inbox view"),
         };
         if self.q.chars().count() > 160 {

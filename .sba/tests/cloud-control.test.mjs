@@ -111,6 +111,7 @@ test('cold wake is owner-only, single-flight and not online until the engine acc
   let count=0;
   const {call,db}=fixture(t,{ORCH_CODEX_RESUME:{fetch:async()=>{count++;return new Response(null,{status:202});}}});
   assert.equal((await call('status'))[0].resumable,true);
+  await call('warm',{},true,409);assert.equal(count,0);
   await call('wake',{token},false,403);
   assert.equal((await call('wake')).accepted,true);
   await call('wake',{},true,409);
@@ -145,15 +146,152 @@ test('only approved single-file outputs, ordered immutable chunks and expiring t
   add('out',false);await call('collect',{task},true,400);
   const alarm=await storage.getAlarm();
   add('out');await call('collect',{task});assert.equal(await storage.getAlarm(),alarm);
+  assert.equal((await call('status'))[0].outputs[0].state,'pending');
   await call('part',part,false,409);
   db.exec(`UPDATE tasks SET state='succeeded',assigned_node_id='${node_id}'`);
   await call('part',{...part,idx:1},false,400);
   await call('part',{...part,size:17*1024*1024},false,400);
   await call('part',part,false);
+  const info=(await call('status'))[0].outputs[0];
+  assert.equal(info.state,'ready');assert.equal(info.hash,part.hash);assert.ok(!('data' in info));
   await call('part',part,false,409);
   await call('read',{task,token},false,403);
   assert.equal((await call('read',{task,idx:0})).data,part.data);
   db.exec('UPDATE orch_returns SET expires=0');hub.expire();
   await call('read',{task},true,410);
   assert.equal(db.prepare('SELECT count(*) AS n FROM orch_return_parts').get().n,0);
+});
+
+test('Cargo return requires extended launcher and exact frozen bin argv, never a client path',async t=>{
+  const {call,db}=fixture(t),session='a'.repeat(32),task='t',poll={token,mode:'active',session,sync:2};
+  const dir='orch-out-'+session;
+  const args=['build','--frozen','--manifest-path','orch-src-'+sha('src')+'/Cargo.toml','--target-dir',dir,'--bin','demo','--release'];
+  const add=args=>db.prepare(`INSERT OR REPLACE INTO tasks VALUES('t','succeeded',?,0,0,?)`).run(node_id,
+    JSON.stringify({req:{requires_approval:true,pinned_node_id:node_id,project_id:'build',payload:{kind:'build_test',command:'cargo',args}}}));
+  add(args);await call('poll',poll,false);await call('collect',{task},true,400);
+  await call('poll',{...poll,extended:true},false);
+  for(const bad of [args.with(7,'../../x'),args.with(5,'target'),args.with(1,'--locked'),[...args,'--config','a'],args.with(3,'A/Cargo.toml')]) {
+    add(bad);await call('collect',{task},true,400);
+  }
+  add(args);await call('collect',{task,name:'private'});
+  assert.equal((await call('poll',{...poll,extended:true},false)).output.name,dir+'/release/demo');
+  assert.equal((await call('status'))[0].outputs[0].name,'demo');
+});
+
+test('large projects store verified chunks under tenant staging keys, expire access and fence concurrent rotation',async t=>{
+  const objects=new Map(),session='d'.repeat(32),poll={token,mode:'active',session,sync:2,extended:true};
+  let afterRead=()=>{},afterWrite=()=>{};
+  const bucket={async put(key,data){objects.set(key,data);afterWrite();return {size:data.length};},
+    async get(key){const data=objects.get(key);afterRead();return data && {size:data.length,arrayBuffer:async()=>data.buffer};}};
+  const {call,db}=fixture(t,{SNAPSHOT_BUCKET:bucket});db.exec('UPDATE nodes SET online=1');
+  const bytes=Buffer.alloc(131072,65),hash=sha(bytes),blocks=[[hash,bytes.toString('base64')]];
+  const files=[['main.rs',Array(1024).fill(hash)]],format=2,digest=sha(JSON.stringify({format,files}));
+  const upload={session,large:true,blocks},job={format,digest,files,session,large:true};
+  const read={token,session,digest,hashes:[hash]};
+  await call('poll',{...poll,extended:false},false);await call('project_put',upload,true,409);
+  await call('poll',poll,false);await call('project_put',upload);
+  const key=`orch-staging/compute/${workspace}/${node_id}/${session}/${hash}`;
+  assert.deepEqual([...objects.keys()],[key]);assert.equal(db.prepare('SELECT data FROM orch_blocks').get().data,'');
+  await call('stage',{...job,large:false},true,400);
+  await call('stage',job);assert.deepEqual((await call('project_read',read,false)).blocks,blocks);
+  objects.get(key)[0]++;await call('project_read',read,false,409);objects.get(key)[0]--;
+  afterRead=()=>db.exec('UPDATE orch_projects SET expires=0');await call('project_read',read,false,409);
+  db.exec('DELETE FROM orch_blocks');afterWrite=()=>db.exec('DELETE FROM orch_launchers');
+  await call('project_put',upload,true,409);assert.equal(db.prepare('SELECT COUNT(*) AS n FROM orch_blocks').get().n,0);
+});
+
+test('GiB manifests require stream capability and enforce expanded size, downgrade and V2 fences',async t=>{
+  const session='d'.repeat(32),poll={token,mode:'active',session,sync:2,extended:true};
+  const {call,db}=fixture(t,{SNAPSHOT_BUCKET:{put:async()=>({})}});db.exec('UPDATE nodes SET online=1');
+  const data=Buffer.alloc(262144,65),hash=sha(data),blocks=[[hash,data.toString('base64')]];
+  const packet={session,large:true,format:3,blocks};
+  const job=(files,format=3)=>({session,large:true,files,format,digest:sha(JSON.stringify({format,files}))});
+  await call('poll',poll,false);await call('project_put',packet,true,409);
+  await call('poll',{...poll,stream:true},false);
+  assert.equal((await call('status'))[0].stream,true);
+  await call('project_put',{...packet,format:2},true,400);
+  await call('project_put',packet);
+  const full=[['main.rs',Array(4096).fill(hash)]];
+  await call('stage',job([...full,['z.rs',[hash]]]),true,400);
+  await call('stage',job([['main.rs',[hash]]],2),true,400);
+  await call('stage',job(full));
+  assert.equal((await call('poll',{...poll,stream:true},false)).project.format,3);
+  assert.equal((await call('poll',poll,false)).project,undefined);
+  assert.equal((await call('project_status',{session,digest:job(full).digest})).state,'failed');
+  assert.equal((await call('status'))[0].stream,false);
+});
+
+test('price estimates preserve unknown, reject non-owner and invalid numeric values',async t=>{
+  const {call}=fixture(t);
+  await call('price',{token,cents:0,minutes:0},false,403);
+  for(const cents of ['0',-1,1.5,1000001]) await call('price',{cents,minutes:null},true,400);
+  await call('price',{cents:0,minutes:null});
+  const [row]=await call('status');assert.equal(row.cents,0);assert.equal(row.minutes,null);assert.ok(row.priced>0);
+});
+
+test('sync v2 resumes only verified session blocks and only serves a pending manifest to its node',async t=>{
+  const {call,db,hub}=fixture(t),session='a'.repeat(32),poll={session,token,mode:'active',sync:2};
+  db.exec('UPDATE nodes SET online=1');
+  const part=bytes=>[sha(bytes),bytes.toString('base64')];
+  const first=part(Buffer.alloc(131072,65)),last=part(Buffer.from('tail')),unused=part(Buffer.from('private'));
+  const hashes=[first[0],last[0]],files=[['src/main.rs',hashes]],format=2;
+  const digest=sha(JSON.stringify({format,files})),job={format,session,digest,files},read={session,token,digest,hashes};
+  await call('poll',{...poll,sync:1},false);
+  await call('project_put',{session,blocks:[first]},true,409);
+  await call('poll',poll,false);
+  assert.equal((await call('status'))[0].sync,2);
+  await call('project_put',{session,token,blocks:[first]},false,403);
+  await call('project_put',{session,blocks:[[first[0],last[1]]]},true,400);
+  await call('project_put',{session,blocks:[first,last]},true,400);
+  assert.deepEqual((await call('project_missing',{session,hashes})).missing,hashes);
+  for(let i=0;i<2;i++) await call('project_put',{session,blocks:[first]});
+  assert.deepEqual((await call('project_missing',{session,hashes})).missing,[last[0]]);
+  await call('stage',job,true,409);
+  await call('project_put',{session,blocks:[last,unused]});
+  for(const invalid of [[['../x.rs',hashes]],[['x.rs',hashes.slice().reverse()]],[['x.rs',Array(64).fill(first[0])],['y.rs',[last[0]]]]])
+    await call('stage',{...job,files:invalid,digest:sha(JSON.stringify({format,files:invalid}))},true,400);
+  await call('project_read',read,false,409);
+  await call('stage',job);await call('stage',job);
+  assert.deepEqual((await call('poll',poll,false)).project,{format,files,digest});
+  await call('project_read',{...read,hashes:[unused[0]]},false,409);
+  await call('project_read',{...read,session:'b'.repeat(32)},false,409);
+  assert.deepEqual((await call('project_read',read,false)).blocks,[first]);
+  await call('project_ack',{session,digest,result:'ready',token},false);
+  await call('project_read',read,false,409);
+  assert.deepEqual((await call('project_missing',{session,hashes})).missing,[]);
+  db.exec('UPDATE orch_blocks SET expires=0');hub.expire();
+  assert.deepEqual((await call('project_missing',{session,hashes})).missing,hashes);
+  await call('project_put',{session,blocks:[last]});
+  await call('poll',{...poll,session:'c'.repeat(32)},false);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM orch_blocks').get().n,0);
+});
+
+test('project transfer is scoped to an active launcher, single-flight, expiring and receipt-only on ack',async t=>{
+  const {call,db,hub}=fixture(t);
+  const session='1'.repeat(32),other='2'.repeat(32),poll={session,mode:'active',token};
+  const pack=files=>({session,files,digest:sha(JSON.stringify(files))});
+  const job=pack([['src/main.rs','YWJj']]),ref={session,digest:job.digest};
+  await call('stage',job,true,409);
+  db.exec('UPDATE nodes SET online=1');await call('poll',poll,false);
+  await call('stage',{...job,token},false,403);
+  await call('stage',{...job,session:other},true,409);
+  await call('stage',{...job,digest:'0'.repeat(64)},true,400);
+  for(const path of ['../../main.rs','x\\y.rs','target/x.rs','.cargo/config.rs','node.json','/var/x.rs','a/./b.rs'])
+    await call('stage',pack([[path,'YQ==']]),true,400);
+  for(const files of [[['x.rs','AA==']],[['x.rs','/w==']],[['x.rs','YQ=='],['x.rs','YQ==']],
+    [['x.rs',Buffer.alloc(262145,65).toString('base64')]]]) await call('stage',pack(files),true,400);
+  await call('stage',job);await call('stage',job);
+  await call('sleep',{},true,409);
+  await call('stage',pack([['b.rs','YQ==']]),true,409);
+  assert.deepEqual((await call('poll',poll,false)).project,{files:job.files,digest:job.digest});
+  assert.deepEqual(await call('project_status',ref),{state:'pending',digest:job.digest});
+  await call('project_ack',{...ref,session:other,token,result:'ready'},false,409);
+  for(let i=0;i<2;i++) await call('project_ack',{...ref,token,result:'ready'},false);
+  assert.equal(db.prepare('SELECT files FROM orch_projects').get().files,null);
+  assert.equal((await call('project_status',ref)).state,'ready');
+  await call('stage',job);assert.equal((await call('poll',{...poll,session:other},false)).project,undefined);
+  await call('project_status',ref,true,409);
+  await call('stage',{...job,session:other});db.exec('UPDATE orch_projects SET expires=1');hub.expire();
+  assert.equal(db.prepare('SELECT count(*) AS n FROM orch_projects').get().n,0);
+  await call('sleep');await call('stage',{...job,session:other},true,409);
 });

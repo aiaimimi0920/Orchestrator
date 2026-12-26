@@ -1,6 +1,73 @@
 use super::*;
 
 #[test]
+fn cloud_queue_waits_for_return_channel_and_live_capacity() {
+    let engine = OrchestratorEngine::new(
+        IndexedMemStore::default(),
+        NoopSignals,
+        DeterministicClock(Cell::new(1000)),
+        EnvelopeVault::from_master_secret("heartbeat-test-master-secret").unwrap(),
+    );
+    let id = "orch-cloud-muse_vm-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-test";
+    let profile: NodeProfile = serde_json::from_value(serde_json::json!({
+        "node_id":id,"display_name":"test","os":"linux","tags":[],"agents":[],"apps":[],
+        "workspaces":[{"project_id":"build","root_path":"/build","is_primary_worktree":false}],
+        "lan":{"lan_segment_id":"test","local_ips":[]},"metrics":NodeMetrics::default(),
+        "online":false,"last_heartbeat_ms":1
+    }))
+    .unwrap();
+    engine
+        .storage
+        .upsert_node(id, Some("hash"), &profile, 1)
+        .unwrap();
+    let submit = |mem| {
+        let req = serde_json::from_value(serde_json::json!({
+            "title":"queued","project_id":"build","pinned_node_id":id,
+            "required_tags":[format!("orch:capacity:100:{mem}:1:1")],
+            "payload":{"kind":"build_test","command":"echo","args":[],"env":{}}
+        }))
+        .unwrap();
+        let t = engine.submit_task_with_workflow(req, None).unwrap();
+        assert_eq!(t.state, TaskState::AwaitingApproval);
+        let approved = engine
+            .approve_task_internal(
+                &t.task_id,
+                ApproveTaskRequest {
+                    approved: true,
+                    reason: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(approved.state, TaskState::Queued);
+        t.task_id
+    };
+    let small = submit(1);
+    let large = submit(8192);
+    let state = |id: &str| engine.storage.get_task(id).unwrap().unwrap().state;
+    engine.mark_node_connected(profile.clone()).unwrap();
+    engine.flush_queued_tasks_for_node(id).unwrap();
+    assert_eq!(state(&small), TaskState::Queued);
+    let beat = |free_mem_mib| {
+        engine
+            .update_heartbeat(
+                id,
+                NodeMetrics {
+                    free_mem_mib,
+                    ..Default::default()
+                },
+                profile.workspaces.clone(),
+                0,
+            )
+            .unwrap()
+    };
+    beat(4096);
+    assert_eq!(state(&small), TaskState::Dispatched);
+    assert_eq!(state(&large), TaskState::Queued);
+    beat(8192);
+    assert_eq!(state(&large), TaskState::Dispatched);
+}
+
+#[test]
 fn undelivered_task_keeps_its_assignment_but_not_its_slot() {
     struct Signals(Cell<bool>);
     impl NodeSignalSink for Signals {

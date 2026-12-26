@@ -1,9 +1,19 @@
 let searchTimer;
 $('pool-search').addEventListener('input',renderPool);
+$('artifact-filter').addEventListener('submit',e=>{
+  e.preventDefault(); state.artifactQuery=val('artifact-search'); state.artifactOffset=0; void refreshAll();
+});
 $('build-provider').addEventListener('change',()=>{
   $('build-name').value=$('build-env').value=''; syncEnrollmentProvider();
 });
 $('pool-ssh-target').addEventListener('change',showSshTarget);
+$('task-proj').addEventListener('input',changeKind);
+$('capacity-scope').addEventListener('change',changeKind);
+$('compute-preset').addEventListener('change',applyComputePreset);
+$('project-files').addEventListener('change',()=>{
+  show('clear-project',!!state.staged || !!$('project-files').files.length);
+  text('project-result','');
+});
 $('task-pinned-node').addEventListener('change',()=>{
   text('capacity-result','');
   const node=state.nodes.find(n=>n.node_id===val('task-pinned-node'));
@@ -26,7 +36,18 @@ document.addEventListener('click',e=>{
   if(action.startsWith('pool-')) return poolAction(b);
   switch(action) {
   case 'pick-capacity': void guarded(b,pickCapacity); return;
+  case 'stage-project': void guarded(b,()=>trackTransfer(stageProject)); return;
+  case 'parallel-project': void guarded(b,()=>trackTransfer(parallelProject)); return;
+  case 'clear-project': if(!state.busy) clearProject(); return;
+  case 'output-collect': void guarded(b,()=>registerOutput(id)); return;
   case 'output-save': void selectOutput(id); return;
+  case 'artifact-save': {
+    const record=state.artifacts?.get(id);
+    if(state.page==='artifacts' && record?.state==='ready') void selectOutput(id,record);
+    return;
+  }
+  case 'artifact-prev': case 'artifact-next':
+    state.artifactOffset=Math.max(0,(state.artifactOffset||0)+(action==='artifact-next'?30:-30)); void refreshAll(); return;
   case 'refresh': void refreshAll(); return;
   case 'toggle-rail': toggleRailCollapsed(); return;
   case 'toggle-theme': chooseTheme(document.documentElement.dataset.neuroMode==='light'?'dark':'light'); return;
@@ -81,7 +102,7 @@ document.addEventListener('submit',e=>{
   if (form.id==='decision-form') { $('decision').close('apply'); return; }
   if (form.id==='login-form') { const token=val('token'); if (token) void connect(token); return; }
   if (form.id==='build-add') { void submitEnrollment(e.submitter); return; }
-  const run={'task-form':submitTask,'reply-form':submitReply,'account-form':accountSave,'mcp-form':()=>issue('mcp'),
+  const run={'cli-authorize':authorizeCompute,'task-form':submitTask,'reply-form':submitReply,'account-form':accountSave,'mcp-form':()=>issue('mcp'),
     'build-policy':saveBuildPolicy,'build-running':registerBuild,'build-finish':finishBuild}[form.id];
   if (run) void guarded(e.submitter,run);
 });

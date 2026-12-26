@@ -179,9 +179,12 @@ pub fn detect_installed_agents() -> Vec<AgentKind> {
 }
 
 pub fn detect_toolchain_tags() -> Vec<String> {
-    let mut tags = Vec::new();
+    let mut tags = vec!["cpu".into(), format!("arch:{}", std::env::consts::ARCH)];
     for (bin, tag) in [
         ("cargo", "rust"),
+        ("rustc", "rustc"),
+        ("cc", "cc"),
+        ("g++", "cxx"),
         ("node", "node"),
         ("git", "git"),
         ("docker", "docker"),
@@ -196,6 +199,16 @@ pub fn detect_toolchain_tags() -> Vec<String> {
         tags.push("windows".into());
     } else if cfg!(target_os = "linux") {
         tags.push("linux".into());
+        // Report a visible compute device, not just an installed SDK.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if ["/dev/nvidia0", "/dev/kfd"].iter().any(|path| {
+                std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_char_device())
+            }) {
+                tags.push("gpu".into());
+            }
+        }
     }
     tags
 }
