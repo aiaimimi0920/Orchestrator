@@ -12,6 +12,8 @@
 
 自 0.4.1 起，自动安装命令在系统 HOME 不可写且没有该节点目录时，仅对本次子进程使用 `/tmp/orch-home-<uid>`。已有目录必须是当前用户持有、权限 0700 的真实目录。此路径须允许执行，清理临时空间后身份会丢失；需要跨会话持久化时，在首次安装和重连前均指定同一个私有可写 HOME，不要使用源码目录。启动器以 `Orchestrator-Cloud-Launcher/1.0` 标识自身，不关闭 TLS 验证或跟随重定向。
 
+自 0.4.2 起，Linux 自动启动器按当前 Hub 解析 `HTTPS_PROXY`、`NO_PROXY` 和 `SSL_CERT_FILE`，通过标准输入管道将配置交给节点。配对和 WSS 共用同一 HTTPS 客户端；支持 HTTP(S) 代理的 CONNECT 和绝对路径 PEM 证书包。代理配置不写入设备状态、命令行或任务环境。仅使用可信环境提供的证书和代理；厂商拒绝升级连接时不能判定入池。
+
 | 环境 | 在哪里启动 | 限制 |
 | --- | --- | --- |
 | OpenAI · Codex Cloud | 已选环境中能看到实时输出的云端 Shell | 需允许任务期间向 Hub 发起 POST、WebSocket；一次性 setup 成功不算节点在线。 |
@@ -26,7 +28,11 @@ SBA 在 Ubuntu 从同一份锁定源码构建 Worker 和 Linux 节点，单独�
 
 - `cargo build --locked -p orch-node` 后执行 `node .sba/tests/cloud-join-smoke.mjs`，覆盖预装节点兼容路径。
 - Linux x86_64 执行 `cargo build --release --locked --target x86_64-unknown-linux-gnu -p orch-node`，Windows 可用本机 Linux 容器编译到同一项目的 `target/x86_64-unknown-linux-gnu/release/orch-node`。`node .sba/tests/local-account-preview.mjs 54260 --cloud-node` 打开模拟账号预览。
-- Docker Desktop 本机备有 `rust:1.98.0-bookworm` 时运行 `node .sba/tests/cloud-launch-smoke.mjs`。两个模拟账号、真实 Worker 与三个独立容器验证同源分发、重启恢复、取消和并发领取、设备码授权、心跳、审批、Rust 编译、断线和同设备重连。容器内回环转发仅用于本机测试。此测试不能证明厂商实际允许直连，也不是公网部署验收。
+- Docker Desktop 本机备有 `rust:1.98.0-bookworm` 时运行 `node .sba/tests/cloud-launch-smoke.mjs`。两个模拟账号、真实 Worker 与三个独立容器验证同源分发、重启恢复、取消和并发领取、设备码授权、心跳、审批、Rust 编译、断线和同设备重连。Codex 夹具使用只读 HOME、临时自签证书与仅允许固定回环目标的 CONNECT 代理。此测试不能证明厂商实际允许直连，也不是公网部署验收。
+
+### 2026-12-26 正式版 0.4.1 复验（UTC）
+
+Codex Cloud 已下载节点并显示设备码，控制面确认授权，但未确认设备心跳。云端未生成 `node.json`，环境提供 HTTPS 代理和 CA 文件，旧启动器未将其交给节点。不能把授权回执当作入池成功。
 
 ### 2026-12-26 正式版 0.4.0 复验（UTC）
 

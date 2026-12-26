@@ -16,8 +16,21 @@ async fn main() -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("invalid argument encoding"))
         })
         .collect::<Result<_>>()?;
+    if matches!(args.get(..2), Some([flag, value]) if flag == "--cloud-network" && value == "-") {
+        use std::io::{BufRead, Read};
+        let mut data = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(3073)
+            .read_until(b'\n', &mut data)?;
+        return orch_node::with_cloud_transport(&data, run(&args[2..])).await;
+    }
+    run(&args).await
+}
+
+async fn run(args: &[String]) -> Result<()> {
     if args.first().is_some_and(|s| s == "--inspect-scratch") {
-        let [_, root, hub_flag, hub, id_flag, node] = args.as_slice() else {
+        let [_, root, hub_flag, hub, id_flag, node] = args else {
             anyhow::bail!("usage: --inspect-scratch <absolute-path> --hub <url> --node-id <id>");
         };
         anyhow::ensure!(
@@ -37,7 +50,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if args.first().is_some_and(|s| s == "--quarantine-scratch") {
-        let [_, root, arch_flag, archive_to, hub_flag, hub, id_flag, node] = args.as_slice() else {
+        let [_, root, arch_flag, archive_to, hub_flag, hub, id_flag, node] = args else {
             anyhow::bail!(
                 "usage: --quarantine-scratch <absolute-path> --archive-to <new-absolute-path> --hub <url> --node-id <id>"
             );
@@ -59,7 +72,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     #[cfg(windows)]
-    if let [mode, pid, id] = args.as_slice() {
+    if let [mode, pid, id] = args {
         if mode == "--herdr-host" {
             if orch_drivers::herdr::run_host(pid.parse()?, id)
                 .await

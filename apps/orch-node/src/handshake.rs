@@ -2,7 +2,10 @@ use super::*;
 use futures_util::SinkExt;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = futures_util::future::Either<
+    WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    WebSocketStream<reqwest::Upgraded>,
+>;
 
 pub async fn pair_node_with_hub(
     hub_http_url: &str,
@@ -18,20 +21,23 @@ pub async fn pair_node_with_hub(
     );
     let expected = profile.node_id.clone();
     let url = format!("{}/v1/pairing/complete", hub.as_str().trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let client = match cloud_transport::current() {
+        Some(client) => client,
+        None => reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .build()?,
+    };
     let mut resp = client
         .post(&url)
+        .timeout(Duration::from_secs(15))
         .json(&CompletePairingRequest {
             pairing_code: pairing_code.to_string(),
             profile,
         })
         .send()
         .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(cloud_transport::network_error)
         .context("pairing not confirmed; inspect Hub before retrying")?;
 
     anyhow::ensure!(
@@ -43,7 +49,7 @@ pub async fn pair_node_with_hub(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(reqwest::Error::without_url)
+        .map_err(cloud_transport::network_error)
         .context("incomplete pairing receipt; inspect Hub before retrying")?
     {
         anyhow::ensure!(
@@ -94,9 +100,18 @@ pub(super) async fn connect(
     // not pass an unnormalized host to a second URL parser for the socket.
     let ws_base = hub.as_str().trim_end_matches('/').replacen("http", "ws", 1);
     let ws_url = format!("{ws_base}/v1/nodes/ws");
-    let (mut socket, _) = tokio::select! {
+    let open = async {
+        if let Some(client) = cloud_transport::current() {
+            let url = format!("{}/v1/nodes/ws", hub.as_str().trim_end_matches('/'));
+            return cloud_transport::upgrade(client, &url)
+                .await
+                .map(Socket::Right);
+        }
+        Ok(Socket::Left(connect_async(&ws_url).await?.0))
+    };
+    let mut socket = tokio::select! {
         _ = shutdown.wait_for(|v| *v) => return Ok(None),
-        connected = tokio::time::timeout(Duration::from_secs(30), connect_async(&ws_url)) =>
+        connected = tokio::time::timeout(Duration::from_secs(30), open) =>
             connected.context("WebSocket connection timed out")?.context("failed connecting Hub WebSocket")?,
     };
     tokio::select! {

@@ -26,24 +26,42 @@ async function until(label,probe) {
   throw Error('Timed out waiting for '+label);
 }
 // Only forward this container's loopback port to the local Wrangler fixture.
-const forward=`import select,socket,socketserver
+const forward=`import select,socket,socketserver,ssl,sys
+tls=sys.argv[1]=='proxy'
+if tls:
+ ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ ctx.load_cert_chain('/tmp/fixture.crt','/tmp/fixture.key')
 class Relay(socketserver.BaseRequestHandler):
  def handle(self):
-  with socket.create_connection(('host.docker.internal',${port})) as remote:
+  client=self.request
+  if tls:
+   req=client.makefile('rb')
+   if req.readline(512).split()[:2]!=[b'CONNECT',b'127.0.0.1:${port}']: return
+   while req.readline(4096) not in (b'',b'\\r\\n'): pass
+   req.close()
+   client.sendall(b'HTTP/1.1 200 Connection established\\r\\n\\r\\n')
+   client=ctx.wrap_socket(client,server_side=True)
+  with client,socket.create_connection(('host.docker.internal',${port})) as remote:
    while True:
-    for s in select.select([self.request,remote],[],[])[0]:
+    for s in ([client] if tls and client.pending() else select.select([client,remote],[],[])[0]):
      buf=s.recv(65536)
      if not buf: return
-     (remote if s is self.request else self.request).sendall(buf)
-server=socketserver.ThreadingTCPServer(('127.0.0.1',${port}),Relay)
+     (remote if s is client else client).sendall(buf)
+server=socketserver.ThreadingTCPServer(('127.0.0.1',4887 if tls else ${port}),Relay)
 print('ready',flush=True)
 server.serve_forever()`;
+// No listener at the target port: bootstrap, pairing and WSS must all use CONNECT.
+const proxySetup=`umask 077
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=critical,CA:FALSE -keyout /tmp/fixture.key -out /tmp/fixture.crt 2>/dev/null
+export HTTPS_PROXY=http://127.0.0.1:4887 https_proxy=http://127.0.0.1:4887 NO_PROXY= no_proxy= SSL_CERT_FILE=/tmp/fixture.crt CURL_CA_BUNDLE=/tmp/fixture.crt`;
 async function exercise(p,base,config) {
   const {provider}=p,{node_id,assets}=config;
-  const cmd=ui.cloudLaunchCommand(origin+base,node_id,assets);
-  const reconnect=ui.cloudLaunchCommand(origin+base,node_id,assets,true);
-  const name='orch-fixture-'+randomBytes(6).toString('hex');
   const readOnlyHome=provider==='codex_cloud';
+  const endpoint=readOnlyHome?origin.replace('http:', 'https:'):origin;
+  ui.location.origin=endpoint;
+  const cmd=ui.cloudLaunchCommand(endpoint+base,node_id,assets);
+  const reconnect=ui.cloudLaunchCommand(endpoint+base,node_id,assets,true);
+  const name='orch-fixture-'+randomBytes(6).toString('hex');
   const cli=['run','--rm','--name',name,'-i','--cap-drop=ALL','--security-opt=no-new-privileges',
     ...(readOnlyHome?['--read-only','--tmpfs','/tmp:rw,exec,nosuid,nodev,mode=1777']:[]),
     '--env','ORCH_NODE_TOKEN=not-a-real-credential','rust:1.98.0-bookworm','bash','-se'];
@@ -52,7 +70,7 @@ async function exercise(p,base,config) {
   child.stdout.on('data',b=>{output+=b;}); child.stderr.on('data',b=>{err+=b;});
   const live=()=>{if(child.exitCode!==null) throw Error(`launcher exited ${child.exitCode}: ${err.match(/Orch: [\w :;.-]+/)?.[0]||'startup failed'}`);};
   try {
-    child.stdin.end(`python3 -u -c "${forward}" > /tmp/relay-ready &\nfor i in {1..100}; do test -s /tmp/relay-ready && break; sleep .05; done\n${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
+    child.stdin.end(`${readOnlyHome?proxySetup:''}\npython3 -u -c "${forward}" ${readOnlyHome?'proxy':'direct'} > /tmp/relay-ready &\nfor i in {1..100}; do test -s /tmp/relay-ready && break; sleep .05; done\n${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
     await until('device confirmation',()=>{live();return /Orch device code: [0-9]{8}/.test(output);});
     const pin=output.match(/Orch device code: ([0-9]{8})/)[1];
     const find=async()=>(await inventory()).cloud_nodes.find(n=>n.node_id===node_id);
@@ -78,12 +96,14 @@ async function exercise(p,base,config) {
       execFileSync('docker',['exec',name,'python3','-c',`import os,signal,pathlib
 pids=[int(p.parent.name) for p in pathlib.Path('/proc').glob('[0-9]*/exe') if os.readlink(p).endswith('/orch-node-${assets.node}')]
 assert len(pids)==1
+env=pathlib.Path('/proc',str(pids[0]),'environ').read_bytes().lower()
+assert b'https_proxy=' not in env and b'ssl_cert_file=' not in env
 os.kill(pids[0],signal.SIGINT)`],{windowsHide:true});
       await until('graceful disconnect',async()=>{live();return (await find())?.status==='offline';});
       execFileSync('docker',['exec',name,'touch','/tmp/resume'],{windowsHide:true});
       await until('saved state reconnect',async()=>{live();return (await find())?.status==='ready';});
       assert.equal(output.match(/Orch device code:/g)?.length,1);
-      console.log('PASS same-device reconnect without reauthorization');
+      console.log('PASS CONNECT proxy, custom CA, read-only HOME and same-device reconnect without reauthorization');
     }
     assert.ok(!/orch_cloud_|orch_node_/.test(output+err));
     console.log('PASS',provider,'verified download, approval, authenticated heartbeat, rustc');

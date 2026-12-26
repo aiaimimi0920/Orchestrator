@@ -116,7 +116,9 @@ pub fn discover_lan_ipv4() -> (String, Vec<String>) {
 mod telemetry;
 use telemetry::sample_live_node_metrics;
 
+mod cloud_transport;
 mod handshake;
+pub use cloud_transport::with_cloud_transport;
 pub use handshake::{pair_node_with_hub, AuthenticationRejected, SessionReplaced};
 #[allow(deprecated)]
 pub use orch_drivers::prune_aged_session_workspaces;

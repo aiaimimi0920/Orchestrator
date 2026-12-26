@@ -102,14 +102,26 @@ def launch(base, node_id, pin):
     binary = install(origin, root, pin)
     args = [str(binary), "--hub", base, "--node-id", node_id, "--projects-root", str(root / "projects"),
             "--scratch-dir", str(root / "scratch"), "--state-file", str(state)]
+    # Preserve the provider's HTTPS route without exposing proxy credentials to jobs.
+    proxy = urllib.request.getproxies().get("https") if not local else None
+    if proxy and urllib.request.proxy_bypass(parts.netloc):
+        proxy = None
+    network = {"proxy": proxy, "ca_file": os.environ.get("SSL_CERT_FILE") if not local else None}
+    payload = json.dumps(network).encode() + b"\n"
+    if len(payload) > 3072:
+        raise SystemExit("Orch: oversized network configuration")
+    args[1:1] = ["--cloud-network", "-"]
     if not state.exists():
-        code = claim(base, node_id)
-        read, write = os.pipe()
-        os.write(write, (code + "\n").encode())
-        os.close(write)
+        payload += (claim(base, node_id) + "\n").encode()
+        args.extend(["--pair-code", "-"])
+    read, write = os.pipe()
+    if os.write(write, payload) != len(payload):
+        raise SystemExit("Orch: incomplete configuration pipe")
+    os.close(write)
+    if read != 0:
         os.dup2(read, 0)
         os.close(read)
-        args.extend(["--pair-code", "-"])
+    os.set_inheritable(0, True)
     # Do not inherit ambient provider API credentials or ORCH_NODE_TOKEN.
     os.chdir(root)
     os.execve(binary, args, {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "LC_ALL", "RUSTUP_HOME", "CARGO_HOME") if k in os.environ})
