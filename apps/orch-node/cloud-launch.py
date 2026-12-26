@@ -1,0 +1,123 @@
+"""Foreground Linux launcher. No Hub, vendor or pairing credentials in arguments."""
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import stat
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+client = urllib.request.build_opener(NoRedirect())
+
+
+def fetch(url, limit, body=None):
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"} if body else {})
+    with client.open(req, timeout=30) as response:
+        data = response.read(limit + 1)
+        if response.status != 200 or len(data) > limit:
+            raise SystemExit("Orch: invalid Hub response")
+        return data
+
+
+def install(origin, root, pin):
+    path = root / ("orch-node-" + pin)
+    if path.is_symlink():
+        raise SystemExit("Orch: invalid executable path")
+    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == pin:
+        return path
+    data = fetch(origin + "/orch-node-" + pin, 24 * 1024 * 1024)
+    if hashlib.sha256(data).hexdigest() != pin:
+        raise SystemExit("Orch: executable checksum mismatch")
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as temp:
+        temp.write(data)
+        os.fchmod(temp.fileno(), 0o700)
+    os.replace(temp.name, path)
+    return path
+
+
+def claim(base, node_id):
+    body = json.dumps({"action": "claim", "node_id": node_id, "secret": secrets.token_urlsafe(32)}).encode()
+    deadline = time.monotonic() + 600
+    pin = None
+    while time.monotonic() < deadline:
+        reply = json.loads(fetch(base + "/v1/cloud-joins", 1024, body))
+        if not isinstance(reply, dict):
+            break
+        code = reply.get("pairing_code")
+        if pin and isinstance(code, str) and re.fullmatch(r"orch_cloud_[a-f0-9]{48}", code):
+            return code
+        current = reply.get("pin")
+        if not isinstance(current, str) or not re.fullmatch("[0-9]{8}", current) or (pin and current != pin):
+            break
+        if not pin:
+            pin = current
+            print("Orch device code:", pin, flush=True)
+        time.sleep(3)
+    raise SystemExit("Orch: device confirmation expired or invalid")
+
+
+def launch(base, node_id, pin):
+    parts = urlsplit(base)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    local = re.fullmatch(r"http://(?:localhost|127\.0\.0\.1):[0-9]{1,5}", origin)
+    device = re.fullmatch(r"orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79})", node_id)
+    if (not device or not re.fullmatch("[a-f0-9]{64}", pin) or not re.fullmatch("/w/[a-f0-9]{64}", parts.path)
+            or base != origin + parts.path or not (local or re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", origin))):
+        raise SystemExit("Orch: invalid enrollment address")
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise SystemExit("Orch: Linux x86_64 required")
+    provider, env = device.groups()
+    if provider == "antigravity_remote" and env.lower() == "outside-of-project":
+        raise SystemExit("Orch: select an Antigravity project")
+    print(f"Orch: {provider} / {env} -> {origin}", flush=True)
+    os.umask(0o077)
+    home = Path.home().resolve(strict=True)
+    root = home / ".orch" / node_id
+    for folder in [root.parent, root, root / "projects", root / "projects/build", root / "scratch"]:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise SystemExit("Orch: unsafe directory")
+    state = root / "node.json"
+    if state.is_symlink():
+        raise SystemExit("Orch: invalid device state")
+    lock = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.set_inheritable(lock, True)
+    binary = install(origin, root, pin)
+    args = [str(binary), "--hub", base, "--node-id", node_id, "--projects-root", str(root / "projects"),
+            "--scratch-dir", str(root / "scratch"), "--state-file", str(state)]
+    if not state.exists():
+        code = claim(base, node_id)
+        read, write = os.pipe()
+        os.write(write, (code + "\n").encode())
+        os.close(write)
+        os.dup2(read, 0)
+        os.close(read)
+        args.extend(["--pair-code", "-"])
+    # Do not inherit ambient provider API credentials or ORCH_NODE_TOKEN.
+    os.chdir(root)
+    os.execve(binary, args, {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "LC_ALL", "RUSTUP_HOME", "CARGO_HOME") if k in os.environ})
+
+
+if __name__ == "__main__":
+    try:
+        launch(*sys.argv[1:])
+    except urllib.error.HTTPError as err:
+        raise SystemExit(f"Orch: HTTP {err.code}; check Hub and enrollment expiry") from None
+    except (OSError, ValueError, TypeError) as err:
+        raise SystemExit(f"Orch: startup failed ({type(err).__name__}); check network and device permissions") from None

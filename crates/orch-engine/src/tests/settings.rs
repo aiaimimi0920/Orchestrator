@@ -66,7 +66,10 @@ fn easyemail_auto_send_defaults_to_queued_without_nodes_and_completes_dag() {
 
     let read_id = dag.step_task_ids["read"].clone();
     let send_id = dag.step_task_ids["send"].clone();
-    assert_eq!(engine.get_task(&read_id).unwrap().unwrap().state, TaskState::Queued);
+    assert_eq!(
+        engine.get_task(&read_id).unwrap().unwrap().state,
+        TaskState::Queued
+    );
     assert_eq!(
         engine.get_task(&send_id).unwrap().unwrap().state,
         TaskState::BlockedByDependencies
@@ -81,10 +84,16 @@ fn easyemail_auto_send_defaults_to_queued_without_nodes_and_completes_dag() {
         })
         .unwrap();
     assert_eq!(done_read.state, TaskState::Succeeded);
-    assert_eq!(done_read.assigned_node_id.as_deref(), Some("cloud:easyemail"));
+    assert_eq!(
+        done_read.assigned_node_id.as_deref(),
+        Some("cloud:easyemail")
+    );
 
     // Because require_send_approval is false by default, downstream send_email enters Queued directly.
-    assert_eq!(engine.get_task(&send_id).unwrap().unwrap().state, TaskState::Queued);
+    assert_eq!(
+        engine.get_task(&send_id).unwrap().unwrap().state,
+        TaskState::Queued
+    );
 
     let done_send = engine
         .complete_cloud_app_task(CloudAppCompletionRequest {

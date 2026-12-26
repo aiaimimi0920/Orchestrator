@@ -341,9 +341,10 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch, retr
         const args = ['deploy', '--config', generatedWranglerPath];
         let wrangler;
         try {
-          buildWorker(repoRoot, buildEnv);
+          const config=workerConfig(repoRoot, configuration, releaseId);
+          buildWorker(repoRoot, buildEnv,{config,dir:tempDir});
           wrangler = prepareWrangler(repoRoot, buildEnv);
-          writeFileSync(generatedWranglerPath, JSON.stringify(workerConfig(repoRoot, configuration, releaseId)));
+          writeFileSync(generatedWranglerPath, JSON.stringify(config));
           execFileSync(process.execPath, [wrangler, ...args, '--dry-run', '--outdir', join(tempDir, 'dry-run')], options);
         } catch {
           throw new SbaExecutionAbort('failed', 'ORCH_WASM_BUILD_FAILED', 'build-worker');

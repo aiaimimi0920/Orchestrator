@@ -7,6 +7,7 @@
 pub mod account_change;
 mod account_edit;
 pub use account_edit::AccountEditError;
+pub mod builds;
 mod cancellation;
 mod continuations;
 mod dispatch;

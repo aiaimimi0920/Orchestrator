@@ -634,7 +634,6 @@ html[data-rail="collapsed"] .rail-badge { opacity: 0; pointer-events: none; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.topbar-sync { color: var(--n-muted); font-size: 11px; white-space: nowrap; }
 .topbar-icon-btn.n-button {
   width: 28px;
   min-width: 28px;
@@ -991,6 +990,7 @@ pre, .secret code {
 
 .scope-fieldset { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 6px; }
 .scope-fieldset > legend { padding: 0; font-size: 12px; font-weight: 500; color: var(--n-muted); }
+#bp-clients, #decision-prompt { overflow-wrap: anywhere; max-height: 42vh; overflow-y: auto; }
 .scope-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1080,7 +1080,7 @@ dialog.u-modal::backdrop { background: var(--n-overlay); }
   .rail-label { margin-left: 0; padding-right: 0; opacity: 1 !important; pointer-events: auto !important; }
   .rail-badge { margin-left: 4px; margin-right: 0; opacity: 1 !important; }
   .topbar { padding: 0 12px; height: auto; min-height: 42px; flex-wrap: wrap; padding-block: 6px; }
-  .topbar-host, .topbar-sync { display: none; }
+  .topbar-host { display: none; }
   .topbar-left:has(> #topbar-resource-tabs[hidden]) > .topbar-sep { display: none; }
   .stage { padding: 12px 12px max(32px, calc(16px + env(safe-area-inset-bottom))); overflow: visible; }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }

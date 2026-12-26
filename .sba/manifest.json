@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "orchestrator-hub",
   "name": "Orchestrator 分布式资源与多 Agent 编排中枢",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "entrypoint": "springbok.mjs",
   "runtime": {
     "runner": "ubuntu-24.04",

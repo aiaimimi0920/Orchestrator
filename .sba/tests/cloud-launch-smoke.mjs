@@ -1,0 +1,129 @@
+// Real staged Linux node, real Worker and synthetic accounts. No vendor credentials.
+import assert from 'node:assert/strict';
+import {spawn,execFileSync} from 'node:child_process';
+import {randomBytes,createHash} from 'node:crypto';
+import {readFileSync,cpSync} from 'node:fs';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {once} from 'node:events';
+import vm from 'node:vm';
+import {localFixture,LocalUser} from './account-fixture.mjs';
+
+const port=4898,fixture=await localFixture(port,{cloudNode:true,rehearsal:true});
+const {origin}=fixture,a=new LocalUser(origin),b=new LocalUser(origin),device=new LocalUser(origin);
+const ui=vm.createContext({location:{origin}});
+vm.runInContext(readFileSync(new URL('../../apps/web/src/builds.js',import.meta.url),'utf8'),ui);
+async function api(user,path,body,status=200) {
+  const r=await user.call(path,body?{method:'POST',body}:{});
+  assert.equal(r.status,status,path+' returned '+r.status);
+  if(status<400) return r.json();
+}
+const route='/v1/cloud-joins',owner=(body,status)=>api(a,route,body,status);
+const inventory=()=>api(a,'/v1/builds');
+async function until(label,probe) {
+  const end=Date.now()+45000;
+  do {if(await probe()) return; await delay(300);} while(Date.now()<end);
+  throw Error('Timed out waiting for '+label);
+}
+// Only forward this container's loopback port to the local Wrangler fixture.
+const forward=`import select,socket,socketserver
+class Relay(socketserver.BaseRequestHandler):
+ def handle(self):
+  with socket.create_connection(('host.docker.internal',${port})) as remote:
+   while True:
+    for s in select.select([self.request,remote],[],[])[0]:
+     buf=s.recv(65536)
+     if not buf: return
+     (remote if s is self.request else self.request).sendall(buf)
+server=socketserver.ThreadingTCPServer(('127.0.0.1',${port}),Relay)
+print('ready',flush=True)
+server.serve_forever()`;
+async function exercise(p,base,config) {
+  const {provider}=p,{node_id,assets}=config;
+  const cmd=ui.cloudLaunchCommand(origin+base,node_id,assets);
+  const reconnect=ui.cloudLaunchCommand(origin+base,node_id,assets,true);
+  const name='orch-fixture-'+randomBytes(6).toString('hex');
+  const cli=['run','--rm','--name',name,'-i','--cap-drop=ALL','--security-opt=no-new-privileges',
+    '--env','ORCH_NODE_TOKEN=not-a-real-credential','rust:1.98.0-bookworm','bash','-se'];
+  const child=spawn('docker',cli,{windowsHide:true,stdio:['pipe','pipe','pipe']});
+  const exit=once(child,'exit'); let output='',err='';
+  child.stdout.on('data',b=>{output+=b;}); child.stderr.on('data',b=>{err+=b;});
+  const live=()=>{if(child.exitCode!==null) throw Error(`launcher exited ${child.exitCode}: ${err.match(/Orch: [\w :;.-]+/)?.[0]||'startup failed'}`);};
+  try {
+    child.stdin.end(`python3 -u -c "${forward}" > /tmp/relay-ready &\nfor i in {1..100}; do test -s /tmp/relay-ready && break; sleep .05; done\n${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
+    await until('device confirmation',()=>{live();return /Orch device code: [0-9]{8}/.test(output);});
+    const pin=output.match(/Orch device code: ([0-9]{8})/)[1];
+    const find=async()=>(await inventory()).cloud_nodes.find(n=>n.node_id===node_id);
+    assert.equal(await find(),undefined);
+    const approve={action:'approve',node_id,pin};
+    await api(b,route,approve,410);
+    await api(device,base+route,approve,400);
+    await api(device,base+route,{action:'claim',node_id,secret:randomBytes(32).toString('base64url')},409);
+    await owner({...approve,pin:pin==='00000000'?'00000001':'00000000'},409);
+    assert.equal((await owner(approve)).approved,true);
+    await until('heartbeat',async()=>{live();return (await find())?.status==='ready';});
+    await owner(approve,410);
+    const cwd=`/root/.orch/${node_id}/projects/build`;
+    execFileSync('docker',['exec','-i','-w',cwd,name,'tee','probe.rs'],{input:'fn main() {}',stdio:['pipe','ignore','pipe'],windowsHide:true});
+    const task=await api(a,'/v1/tasks',{title:'isolated Rust',project_id:'build',pinned_node_id:node_id,requires_approval:false,
+      payload:{kind:'build_test',command:'rustc',args:['probe.rs','--emit=metadata','-o','probe.rmeta'],env:{}}},201);
+    assert.equal(task.state,'awaiting_approval');
+    const path='/v1/tasks/'+task.task_id;
+    assert.equal((await api(a,path+'/approve',{approved:true})).assigned_node_id,node_id);
+    await until('Rust',async()=>{live();const t=await api(a,path);assert.notEqual(t.state,'failed');return t.state==='succeeded';});
+    execFileSync('docker',['exec','-w',cwd,name,'test','-f','probe.rmeta'],{windowsHide:true});
+    if(provider==='codex_cloud') {
+      execFileSync('docker',['exec',name,'python3','-c',`import os,signal,pathlib
+pids=[int(p.parent.name) for p in pathlib.Path('/proc').glob('[0-9]*/exe') if os.readlink(p).endswith('/orch-node-${assets.node}')]
+assert len(pids)==1
+os.kill(pids[0],signal.SIGINT)`],{windowsHide:true});
+      await until('graceful disconnect',async()=>{live();return (await find())?.status==='offline';});
+      execFileSync('docker',['exec',name,'touch','/tmp/resume'],{windowsHide:true});
+      await until('saved state reconnect',async()=>{live();return (await find())?.status==='ready';});
+      assert.equal(output.match(/Orch device code:/g)?.length,1);
+      console.log('PASS same-device reconnect without reauthorization');
+    }
+    assert.ok(!/orch_cloud_|orch_node_/.test(output+err));
+    console.log('PASS',provider,'verified download, approval, authenticated heartbeat, rustc');
+  } finally {
+    if(child.exitCode===null) execFileSync('docker',['stop','-t','1',name],{stdio:'ignore',windowsHide:true});
+    await exit;
+  }
+  await until('offline',async()=>(await inventory()).cloud_nodes.find(n=>n.node_id===node_id)?.status==='offline');
+}
+try {
+  const session=await a.login('A'); await b.login('B'); assert.ok(session.cloudLaunch);
+  const base='/w/'+session.workspace;
+  const {cloud_imports}=await inventory(); assert.equal(cloud_imports.length,3);
+  for(const p of cloud_imports) {
+    const {key,provider}=p,environment=provider==='antigravity_remote'?'fixture-project':p.environment;
+    const start={action:'start',provider,key,environment};
+    await api(device,base+route,start,400);
+    const config=await owner(start);
+    assert.deepEqual(config.assets,session.cloudLaunch);
+    assert.equal('pairing_code' in config,false);
+    if(provider==='codex_cloud') {
+      const {node_id}=await owner(start);
+      const claim={action:'claim',node_id,secret:randomBytes(32).toString('base64url')};
+      const {pin}=await api(device,base+route,claim);
+      const dir=await fixture.stop();
+      cpSync(join(dir,'source'),join(dir,'reopen'),{recursive:true,errorOnExist:true,force:false});
+      await fixture.start('reopen');
+      await a.login('A'); await b.login('B');
+      assert.ok((await api(device,base+route,claim)).pin===pin);
+      await owner({action:'approve',node_id,pin});
+      const race=await Promise.all([1,2].map(()=>device.call(base+route,{method:'POST',body:claim})));
+      assert.deepEqual(race.map(r=>r.status).sort(),[200,410]);
+      const cancel=await owner(start);
+      await owner({action:'cancel',node_id:cancel.node_id});
+      await api(device,base+route,{...claim,node_id:cancel.node_id},410);
+      console.log('PASS Worker restart, single-use handoff race, cancellation');
+    }
+    for(const [name,hash] of [['orch-launch',config.assets.bootstrap],['orch-node',config.assets.node]]) {
+      const res=await fetch(`${origin}/${name}-${hash}`,{redirect:'error'});
+      assert.equal(res.status,200);
+      assert.equal(createHash('sha256').update(new Uint8Array(await res.arrayBuffer())).digest('hex'),hash);
+    }
+    await exercise(p,base,config);
+  }
+} finally {await fixture.close();}

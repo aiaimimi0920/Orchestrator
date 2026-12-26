@@ -7,12 +7,13 @@ import {join,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {unstable_dev} from 'wrangler';
 import {workerConfig} from '../worker-package.mjs';
+import {stageCloudAssets} from '../cloud-assets.mjs';
 import {enrollmentFixture} from './loom-enrollment-fixture.mjs';
 
 const token=()=>randomBytes(32).toString('base64url');
 export const root=fileURLToPath(new URL('../../',import.meta.url));
 const listen=async(server,port)=>{await new Promise((ok,no)=>server.once('error',no).listen(port,'127.0.0.1',ok)); return server.address().port;};
-export async function localFixture(port,{dryRun,catalogReceipts=false,localhost=false,clientId='orch-loopback-fixture',releaseId,rehearsal=false}={}) {
+export async function localFixture(port,{dryRun,catalogReceipts=false,localhost=false,clientId='orch-loopback-fixture',releaseId,rehearsal=false,cloudNode=false}={}) {
   const codes=new Map(), tokens=new Map(), origin=`http://${localhost?'localhost':'127.0.0.1'}:${port}`;
   const enrollment=enrollmentFixture(origin);
   const cfg=workerConfig(root,{workerName:'orch-account-local',snapshotsBucket:'orch-account-local',naccountClientId:clientId},releaseId);
@@ -66,6 +67,7 @@ export async function localFixture(port,{dryRun,catalogReceipts=false,localhost=
   if(!tempRoot.startsWith(repo+sep)) throw Error('unsafe fixture temp root');
   const dir=mkdtempSync(join(tempRoot,'orch-account-preview-')),file=join(dir,'wrangler.json');
   cfg.vars={...cfg.vars,ORCH_APP_ORIGIN:origin,NACCOUNT_TEST_ISSUER:issuerOrigin};
+  if(cloudNode) stageCloudAssets(cfg,root,dir,join(root,'target/x86_64-unknown-linux-gnu/release/orch-node'));
   if(catalogReceipts) cfg.vars.ORCH_TEST_CATALOG_RECEIPTS='1';
   cfg.dev={ip:'127.0.0.1',port}; writeFileSync(file,JSON.stringify(cfg));
   const master=token();

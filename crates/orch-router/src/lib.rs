@@ -12,8 +12,8 @@ mod eligibility;
 mod tests;
 
 pub use dag::{plan_workflow_dag, validate_workflow_dag, PlannedWorkflowStep};
-pub use eligibility::is_same_lan;
 use eligibility::{eligible, same_lan_with_cached_prefixes, Availability};
+pub use eligibility::{is_same_lan, ssh_request_matches};
 use orch_protocol::{AffinityMode, NodeProfile, SnapshotProvider, SubmitTaskRequest, SyncPlan};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -303,12 +303,11 @@ impl SoftAffinityRouter {
         task_id: &str,
     ) -> RouteDecision {
         let sync_plan = if let Some(ref proj) = req.project_id {
-            if let Some(ws) = win
-                .node
-                .workspaces
-                .iter()
-                .find(|w| &w.project_id == proj && w.is_primary_worktree)
-            {
+            if let Some(ws) = win.node.workspaces.iter().find(|w| {
+                &w.project_id == proj
+                    && (w.is_primary_worktree
+                        || orch_protocol::is_restricted_node(&win.node.node_id))
+            }) {
                 SyncPlan::LocalClosedLoop {
                     workspace_path: ws.root_path.clone(),
                 }

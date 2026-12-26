@@ -3,6 +3,26 @@ use orch_protocol::*;
 use orch_vault::constant_time_token_eq;
 use sha2::{Digest, Sha256};
 
+pub(crate) fn cloud_code_key(id: &str, code: &str) -> String {
+    format!(
+        "cloud:{}",
+        hex::encode(Sha256::digest(format!("{id}:{code}")))
+    )
+}
+
+fn restrict_cloud(profile: &mut NodeProfile) {
+    if !profile.node_id.starts_with("orch-cloud-") {
+        return;
+    }
+    profile.workspaces.retain_mut(|w| {
+        w.is_primary_worktree = false;
+        w.lan_git_url = None;
+        !w.project_id.trim().is_empty() && !w.root_path.trim().is_empty()
+    });
+    profile.agents.clear();
+    profile.apps.clear();
+}
+
 impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N, C> {
     pub fn create_pairing_code(
         &self,
@@ -24,10 +44,31 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         req: CompletePairingRequest,
     ) -> Result<CompletePairingResponse, String> {
         let id = req.profile.node_id.as_str();
-        if !valid_node_id(id) {
+        if !valid_node_id(id) || orch_protocol::is_ssh_node(id) {
             return Err("invalid node id".into());
         }
-        let Some(exp_ms) = self.storage.consume_pairing_code(&req.pairing_code)? else {
+        let code = if id.starts_with("orch-cloud-") {
+            if cloud_node(id).is_none()
+                || !req.pairing_code.starts_with("orch_cloud_")
+                || req.pairing_code.len() != 59
+                || !req
+                    .profile
+                    .workspaces
+                    .iter()
+                    .any(|w| !w.project_id.trim().is_empty() && !w.root_path.trim().is_empty())
+                || self.storage.get_node_auth_raw(id)?.is_some()
+            {
+                return Err("invalid cloud pairing or workspace".into());
+            }
+            cloud_code_key(id, &req.pairing_code)
+        } else {
+            if req.pairing_code.starts_with("cloud:") || req.pairing_code.starts_with("orch_cloud_")
+            {
+                return Err("invalid pairing code".into());
+            }
+            req.pairing_code
+        };
+        let Some(exp_ms) = self.storage.consume_pairing_code(&code)? else {
             return Err("invalid or already consumed pairing code".into());
         };
         let now = self.clock.now_ms();
@@ -41,6 +82,7 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
             .expect("sha256 hex");
         let token_hash = std::str::from_utf8(&hash_hex).expect("ascii hex");
         let mut profile = req.profile;
+        restrict_cloud(&mut profile);
         profile.online = false;
         profile.metrics.active_tasks = 0;
         profile.last_heartbeat_ms = now;
@@ -75,7 +117,7 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         node_token: &str,
         profile: &NodeProfile,
     ) -> Result<bool, String> {
-        if node_id != profile.node_id {
+        if node_id != profile.node_id || orch_protocol::is_ssh_node(node_id) {
             return Ok(false);
         }
         let Some((expected_hash, _existing)) = self.storage.get_node_auth_raw(node_id)? else {
@@ -89,6 +131,12 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
     }
 
     pub fn mark_node_connected(&self, mut profile: NodeProfile) -> Result<(), String> {
+        restrict_cloud(&mut profile);
+        // Welcome alone doesn't prove the return channel works. The node sends
+        // live capacity only after receiving Welcome, including on reconnect.
+        if cloud_node(&profile.node_id).is_some() {
+            profile.metrics.max_concurrency = 0;
+        }
         let now = self.clock.now_ms();
         profile.online = true;
         profile.metrics.active_tasks = 0;
@@ -112,9 +160,10 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                 active_tasks: 0,
                 ..metrics
             };
-            if !workspaces.is_empty() {
+            if !workspaces.is_empty() || cloud_node(node_id).is_some() {
                 profile.workspaces = workspaces;
             }
+            restrict_cloud(&mut profile);
             let received = self.clock.now_ms();
             profile.last_heartbeat_ms = received;
             self.storage

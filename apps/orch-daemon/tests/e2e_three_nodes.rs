@@ -14,6 +14,8 @@ mod account_edits;
 mod agent_sessions;
 #[path = "suites/bootstrap.rs"]
 mod bootstrap;
+#[path = "suites/builds.rs"]
+mod builds;
 #[path = "suites/cancellation.rs"]
 mod cancellation;
 #[path = "suites/event_storage.rs"]

@@ -7,6 +7,7 @@
 //! - 2 MiB bounded JSON body limit (`32 MiB` dedicated limit on snapshot uploads) & 30s stale-heartbeat reaper.
 
 mod inbox;
+mod ssh;
 pub mod store;
 
 use anyhow::Result;
@@ -77,6 +78,8 @@ impl DaemonConfig {
 
 #[derive(Clone)]
 pub struct AppState {
+    ssh: Arc<ssh::Targets>,
+    cloud_imports: Arc<orch_engine::builds::CloudImports>,
     pub engine: Arc<NativeHubEngine>,
     pub ws_registry: WsHubRegistry,
     pub health: HealthMetrics,
@@ -92,6 +95,13 @@ pub fn build_router(cfg: DaemonConfig) -> Result<Router> {
 
 pub fn build_router_for_hub(cfg: DaemonConfig, expected: Option<&str>) -> Result<(Router, String)> {
     cfg.validate()?;
+    let cloud_imports = match std::env::var("ORCH_CLOUD_IMPORTS") {
+        Ok(input) => {
+            orch_engine::builds::CloudImports::from_json(&input).map_err(anyhow::Error::msg)?
+        }
+        Err(std::env::VarError::NotPresent) => Default::default(),
+        Err(_) => anyhow::bail!("invalid ORCH_CLOUD_IMPORTS"),
+    };
     let (engine, ws_registry, health, event_tx) =
         store::open_bound_engine(&cfg.db_path, &cfg.master_secret, expected)?;
     let hub_id = engine.storage.hub_id()?.to_owned();
@@ -145,7 +155,11 @@ pub fn build_router_for_hub(cfg: DaemonConfig, expected: Option<&str>) -> Result
         });
     }
 
+    let ssh = ssh::Targets::load()?;
+    ssh.restore(&engine, &ws_registry)?;
     let state = AppState {
+        ssh: Arc::new(ssh),
+        cloud_imports: Arc::new(cloud_imports),
         engine,
         ws_registry,
         health,
@@ -168,11 +182,13 @@ pub fn build_router_for_hub(cfg: DaemonConfig, expected: Option<&str>) -> Result
             get(|| async { Json(json!({"mode":"local-admin"})) }),
         )
         .route("/v1/health", get(handle_health))
+        .route("/v1/builds", get(build_dashboard).post(build_action))
         .route(
             "/v1/settings",
             get(handle_get_settings).put(handle_put_settings),
         )
         .route("/v1/pairing/codes", post(handle_create_pairing))
+        .route("/v1/pairing/ssh", post(ssh::pair))
         .route("/v1/pairing/complete", post(handle_complete_pairing))
         .route(
             "/v1/mcp/tokens",
@@ -309,6 +325,37 @@ fn unauthorized_response() -> Response {
 
 async fn handle_web_ui() -> Html<&'static str> {
     Html(EMBEDDED_WEB_UI)
+}
+
+async fn build_dashboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    build_request(state, headers, None)
+}
+async fn build_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    build_request(state, headers, Some(body))
+}
+fn build_request(state: AppState, headers: HeaderMap, body: Option<serde_json::Value>) -> Response {
+    if !is_admin_authorized(&headers, &state.admin_token) {
+        return unauthorized_response();
+    }
+    let _mutation = state.ws_registry.mutation();
+    match state
+        .engine
+        .build_service()
+        .map(|b| b.with_cloud_imports(&state.cloud_imports))
+        .and_then(|b| match body {
+            Some(data) => b.manage(data),
+            None => b.dashboard().map(|mut dashboard| {
+                dashboard["ssh_targets"] = state.ssh.catalog();
+                dashboard
+            }),
+        }) {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error":e}))).into_response(),
+    }
 }
 
 async fn handle_health(State(state): State<AppState>) -> Response {

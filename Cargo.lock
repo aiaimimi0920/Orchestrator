@@ -930,11 +930,13 @@ dependencies = [
 name = "orch-engine"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "orch-mcp",
  "orch-protocol",
  "orch-router",
  "orch-vault",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

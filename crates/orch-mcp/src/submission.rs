@@ -9,6 +9,12 @@ use orch_protocol::{
 
 /// Bound to a live, verified principal by the host for this request only.
 pub trait SubmissionBackend {
+    fn supports_builds(&self) -> bool {
+        false
+    }
+    fn build(&self, _name: &str, _args: Value) -> Result<Value, String> {
+        Err("build authority required".into())
+    }
     fn task(&self, command: TaskSubmission) -> Result<TaskSubmissionReceipt, String>;
     fn workflow(&self, command: WorkflowSubmission) -> Result<WorkflowSubmissionReceipt, String>;
 }

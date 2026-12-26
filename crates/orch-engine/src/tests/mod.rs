@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 
 mod chain;
+mod loom_builds;
 mod looms;
 mod scheduling;
 mod sessions;
@@ -42,6 +43,7 @@ impl NodeSignalSink for NoopSignals {
 struct IndexedMemInner {
     nodes: BTreeMap<String, (String, NodeProfile)>,
     looms: Vec<LoomDomainEntry>,
+    builds: Option<rusqlite::Connection>,
     tasks: BTreeMap<String, TaskRecord>,
     deps_inverted: HashMap<String, Vec<String>>,
     events: HashMap<String, Vec<TaskEvent>>,
@@ -154,6 +156,13 @@ impl workflow_submission::Store for IndexedMemStore {
 }
 
 impl HubStorage for IndexedMemStore {
+    fn build_store(&self) -> Option<&dyn builds::Store> {
+        self.0
+            .borrow()
+            .builds
+            .as_ref()
+            .map(|_| self as &dyn builds::Store)
+    }
     fn insert_pairing_code(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
         Ok(())
     }
@@ -402,11 +411,7 @@ impl HubStorage for IndexedMemStore {
     fn get_workspace_settings(&self) -> Result<WorkspaceSettings, String> {
         Ok(self.0.borrow().settings.clone())
     }
-    fn set_workspace_settings(
-        &self,
-        settings: &WorkspaceSettings,
-        _: u64,
-    ) -> Result<(), String> {
+    fn set_workspace_settings(&self, settings: &WorkspaceSettings, _: u64) -> Result<(), String> {
         self.0.borrow_mut().settings = settings.clone();
         Ok(())
     }

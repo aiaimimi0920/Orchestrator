@@ -1,7 +1,7 @@
 import {localFixture,LocalUser} from './account-fixture.mjs';
 const port=Number(process.argv[2]||4894);
 if(!Number.isSafeInteger(port)||port<1024||port>65535) throw Error('invalid loopback port');
-const f=await localFixture(port);
+const f=await localFixture(port,{cloudNode:process.argv.includes('--cloud-node')});
 try {
   for(const sub of ['A','B']) {
     const u=new LocalUser(f.origin);await u.login(sub);

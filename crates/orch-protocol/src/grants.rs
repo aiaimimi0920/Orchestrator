@@ -144,6 +144,7 @@ pub enum McpTokenScope {
     TasksApprove,
     AccountsRead,
     AccountsLease,
+    BuildsUse,
     Admin,
 }
 

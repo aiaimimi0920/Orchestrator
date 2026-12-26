@@ -48,6 +48,23 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         {
             req.requires_approval = true;
         }
+        if req
+            .pinned_node_id
+            .as_deref()
+            .is_some_and(orch_protocol::is_restricted_node)
+        {
+            req.requires_approval = true;
+            let nodes = match workers {
+                Some(nodes) => nodes,
+                None => workers.insert(self.storage.list_nodes(false)?),
+            };
+            if !self.router.has_potentially_capable_node(nodes, req) {
+                return Err(
+                    "Cloud or SSH requires a paired project, command, no retries, environment or leases"
+                        .into(),
+                );
+            }
+        }
         req.validate_resident()?;
         if req.is_resident() {
             let nodes = match workers {

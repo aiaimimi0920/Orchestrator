@@ -218,10 +218,18 @@ pub fn handle_authorized_request<B: McpBackend>(
                 .get("category")
                 .and_then(|v| v.as_str())
                 .unwrap_or("all");
-            Some(JsonRpcResponse::ok(
-                id,
-                json!({ "tools": build_tool_catalog(category_filter, granted_scopes, backend.supports_loom_domains(), submissions.is_some()) }),
-            ))
+            let mut tools = build_tool_catalog(
+                category_filter,
+                granted_scopes,
+                backend.supports_loom_domains(),
+                submissions.is_some(),
+            );
+            if matches!(category_filter, "all" | "builds")
+                && builds::allowed(submissions, granted_scopes)
+            {
+                tools.extend(builds::catalog());
+            }
+            Some(JsonRpcResponse::ok(id, json!({"tools":tools})))
         }
         "prompts/list" => Some(JsonRpcResponse::ok(
             id,
@@ -431,6 +439,15 @@ pub fn handle_authorized_request<B: McpBackend>(
             let args = params
                 .remove("arguments")
                 .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            if builds::known(&tool_name) {
+                return Some(builds::call(
+                    submissions,
+                    granted_scopes,
+                    id,
+                    &tool_name,
+                    args,
+                ));
+            }
             if matches!(tool_name.as_str(), "tasks_submit" | "workflows_submit") {
                 return Some(submission::call(
                     submissions,
@@ -456,6 +473,7 @@ pub fn handle_authorized_request<B: McpBackend>(
     }
 }
 
+mod builds;
 mod submission;
 pub use submission::SubmissionBackend;
 mod tools;

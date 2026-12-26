@@ -35,6 +35,9 @@ pub trait NodeSignalSink {
 pub trait HubStorage:
     crate::mcp_clients::Registry + crate::submission::Store + crate::workflow_submission::Store
 {
+    fn build_store(&self) -> Option<&dyn crate::builds::Store> {
+        None
+    }
     /// Diagnostics are not audit records or permission checks. Hosts must
     /// report failed diagnostics without exposing task details or secrets.
     fn diagnostic_failure(&self) {

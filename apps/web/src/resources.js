@@ -7,11 +7,14 @@ let loomWorkspace=null;
 function renderLoomHost(host) {
   const scope=host.isLocal?'Loom 本机':'下属设备';
   const online=host.online===true?'快照时在线':host.online===false?'快照时离线':'在线未知';
+  return `<li><strong>${esc(host.name||host.hostId)}</strong>（${scope} · ${online} · 只读目录）<br>${loomChannels(host)}</li>`;
+}
+function loomChannels(host) {
   const apps=Array.isArray(host.apps)&&host.apps.length?host.apps.map(a=>
     `${esc(a.displayName||a.appId)}（${a.connected?'已连接':'未连接'}${a.executionState?` · ${esc(a.executionState)}`:''}）`).join('、'):'无';
   const conns=Array.isArray(host.connections)&&host.connections.length?host.connections.map(c=>
     `${esc(c.kind)}${c.state?`（${esc(c.state)}）`:''}`).join('、'):'无';
-  return `<li><strong>${esc(host.name||host.hostId)}</strong>（${scope} · ${online} · 只读目录）<br><small class="n-muted">应用：${apps} · 通道：${conns}</small></li>`;
+  return `<small class="n-muted">应用：${apps} · 通道：${conns}</small>`;
 }
 function catalogAccessControls(catalog) {
   const access=catalog?.catalogAccess;
@@ -37,28 +40,38 @@ function renderLoomCatalog(loom,catalog,catalogError) {
   const rev=catalog.catalogRevision?`修订 #${esc(catalog.catalogRevision)}`:'只读快照';
   return `<details data-key="${key}"><summary>只读资源目录（${rev} · ${hosts.length} 项）</summary>${hosts.length?`<ul>${hosts.map(renderLoomHost).join('')}</ul>`:'<p class="n-muted">目录为空，尚未发现设备。</p>'}</details>`;
 }
+async function loadLoomCatalogs(current) {
+  if(state.mode!=='naccount' || !state.account?.workspace) return null;
+  const account=state.account,data=await request('/v1/looms');
+  if(!current() || state.account!==account) return null;
+  if(!Array.isArray(data?.looms) || data.looms.some(l=>typeof l?.loomId!=='string' || !/^[\w-]{1,128}$/.test(l.loomId)) ||
+    new Set(data.looms.map(l=>l.loomId)).size!==data.looms.length) throw Error('Loom 列表响应无效。');
+  return Promise.all(data.looms.map(async loom=>{
+    try {
+      const catalog=await request(`/v1/looms/${encodeURIComponent(loom.loomId)}/resources`);
+      if(catalog?.loomId!==loom.loomId || catalog.protocol!=='loom.domain_catalog.v1' ||
+        catalog.enrollmentGeneration!==loom.enrollmentGeneration || catalog.bindingVersion!==loom.bindingVersion ||
+        !Array.isArray(catalog.hosts) || catalog.hosts.length>128 || !['valid','unavailable'].includes(catalog.catalogState) ||
+        catalog.hosts.some(h=>typeof h?.hostId!=='string' || !h.hostId || typeof h.isLocal!=='boolean' ||
+          !Array.isArray(h.apps) || h.apps.some(a=>!a) || !Array.isArray(h.connections) || h.connections.some(c=>!c)) ||
+        new Set(catalog.hosts.map(h=>h.hostId)).size!==catalog.hosts.length) throw Error('Loom 目录响应无效。');
+      return {loom,catalog};
+    } catch(e) {
+      if(e.status===401 || e.status===403 || e.name==='AbortError') throw e;
+      return {loom,catalog:null,error:true};
+    }
+  }));
+}
 async function refreshLooms(current) {
   const workspace=state.account?.workspace;
   show('looms-section',state.mode==='naccount' && !!workspace);
   if(state.mode!=='naccount' || !workspace) {loomWorkspace=null;html('looms-list','');return;}
   if(loomWorkspace!==workspace) {loomWorkspace=workspace;html('looms-list','<p class="n-muted">正在读取当前账号的 Loom…</p>');}
   try {
-    const data=await request('/v1/looms');
-    if(!current()) return;
-    if(!data || !Array.isArray(data.looms)) throw Error('Loom 列表响应无效。');
-    const catalogs=await Promise.all(data.looms.map(async loom=>{
-      if(!loom?.loomId) return {catalog:null,error:false};
-      try {
-        const res=await request(`/v1/looms/${encodeURIComponent(loom.loomId)}/resources`);
-        return {catalog:res && Array.isArray(res.hosts)?res:null,error:false};
-      } catch(e) {
-        if(e.status===401 || e.status===403) throw e;
-        return {catalog:null,error:true};
-      }
-    }));
-    if(!current()) return;
-    html('looms-list',data.looms.length?data.looms.map((loom,idx)=>{
-      const entry=catalogs[idx]||{catalog:null,error:false};
+    const catalogs=await loadLoomCatalogs(current);
+    if(!current() || !catalogs) return;
+    html('looms-list',catalogs.length?catalogs.map(entry=>{
+      const {loom}=entry;
       const liveNode=Array.isArray(state.nodes)?state.nodes.find(n=>n.node_id===loom.loomId):null;
       const execReady=!!liveNode || loom.canExecute===true || entry.catalog?.canExecute===true;
       const uplink=liveNode?.online || entry.catalog?.uplinkConnected===true?'上行已连接':'未建立在线连接';
@@ -142,10 +155,8 @@ async function refreshResources(current) {
     if(loomError) throw loomError;
   } else if(tab==='mcp') {
     try {
-      const clients=await request('/v1/mcp/tokens');
+      const clients=await loadClients();
       if(!current()) return;
-      if(!Array.isArray(clients) || clients.length>128 || clients.some(c=>!validClient(c)) ||
-         new Set(clients.map(c=>c.token_id)).size!==clients.length) throw Error('外部授权清单无效');
       if(state.visibleClient && !clients.some(c=>c.token_id===state.visibleClient)) clearSecrets();
       state.clients=clients;
       html('mcp-clients',clients.length?clients.map(c=>`<article class="resource-row">
@@ -165,13 +176,19 @@ async function refreshResources(current) {
       '<div class="empty"><strong>暂无托管账号</strong></div>');
   }
 }
-const clientScopes=new Set(['nodes_read','tasks_read','tasks_write','tasks_approve','accounts_read','accounts_lease','admin']);
+const clientScopes=new Set(['nodes_read','tasks_read','tasks_write','tasks_approve','accounts_read','accounts_lease','builds_use','admin']);
 const validClient=c=>typeof c?.token_id==='string' && /^mcp_[a-f0-9]{32}$/.test(c.token_id) &&
   Object.keys(c).length===4 && typeof c.label==='string' && c.label.trim() && [...c.label].length<=128 &&
   !/[\p{Cc}]|^\s*subagent:|orch_mcp_/u.test(c.label) && Array.isArray(c.scopes) &&
   c.scopes.length>0 && c.scopes.length<=clientScopes.size && new Set(c.scopes).size===c.scopes.length &&
   c.scopes.every(s=>clientScopes.has(s)) && Number.isSafeInteger(c.expires_at_ms) &&
   c.expires_at_ms>0 && c.expires_at_ms<=8640000000000000;
+async function loadClients() {
+  const clients=await request('/v1/mcp/tokens');
+  if(!Array.isArray(clients) || clients.length>128 || clients.some(c=>!validClient(c)) ||
+     new Set(clients.map(c=>c.token_id)).size!==clients.length) validation('外部授权清单无效');
+  return clients;
+}
 async function revokeClient(id) {
   const rev=state.rev,client=state.clients?.find(c=>c.token_id===id);
   if(!client || !validClient(client)) validation('授权清单已变化，未撤销。请刷新后核对。');
@@ -184,8 +201,8 @@ async function revokeClient(id) {
   message('notice',receipt.revoked?'已撤销此外部客户端的授权。':'该授权已不存在，请核对最新清单。');
 }
 async function issue(kind) {
-  const pair=kind==='pair', rev=state.rev, label=val('mcp-label');
-  const scopes=all('input[name="scope"]:checked').map(el=>el.value);
+  const pair=kind==='pair'||kind==='pool-pair', rev=state.rev, label=val('mcp-label');
+  const scopes=pair?[]:all('input[name="scope"]:checked').map(el=>el.value);
   if (!pair && (!label || !scopes.length)) validation('请填写客户端名称，至少选择一项权限。');
   clearSecrets();
   if(!pair && !state.clients) validation('请先刷新并确认 Hub 支持撤销授权。');

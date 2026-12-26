@@ -395,6 +395,8 @@ async fn re_pairing_recovers_in_flight_rows_even_with_empty_registry() {
         })
         .unwrap();
     let state = crate::AppState {
+        ssh: Default::default(),
+        cloud_imports: Default::default(),
         engine: engine.clone(),
         ws_registry,
         health,

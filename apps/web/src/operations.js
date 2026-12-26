@@ -1,4 +1,18 @@
 const agents={agent_codex:'codex',agent_claude:'claude_code',agent_gemini:'gemini_cli'};
+const isSshNode=id=>/^orch-ssh-[a-f0-9]{32}$/.test(id);
+const isRestrictedNode=id=>isSshNode(id)||/^orch-cloud-/.test(id);
+async function composeRestricted(node) {
+  const rev=state.rev;
+  if(state.pendingSubmission) { location.hash='compose'; return; }
+  if(['task-title','task-cmd','task-args','task-prompt','task-action','task-proj','task-pinned-node'].some(val) &&
+    !await confirmAction('替换未提交草稿',`在「${node.display_name}」新建任务？`)) return;
+  if(rev!==state.rev) return;
+  resetComposer();
+  ensureChoice('task-pinned-node',node.node_id); $('task-pinned-node').value=node.node_id;
+  $('task-proj').value=node.workspaces[0].project_id; $('task-affinity').value='pin_local_only';
+  $('task-kind').value='build_test';
+  $('task-form').querySelector('details').open=true; changeKind(); location.hash='compose';
+}
 const kindOf = p => p.kind==='build_test'?'build_test':p.kind==='app_action'?`app_${p.app_id}`:
   Object.keys(agents).find(k=>agents[k]===p.agent)||'agent_original';
 function changeKind() {
@@ -6,9 +20,11 @@ function changeKind() {
   const resident=k.startsWith('agent_') && $('task-session-mode').value==='herdr_interactive';
   show('resident-note',resident);
   const approval=$('task-approval');
-  if(resident && !approval.disabled) approval.dataset.beforeResident=String(approval.checked);
-  if(!resident && approval.disabled) approval.checked=approval.dataset.beforeResident==='true';
-  approval.disabled=resident;
+  const ssh=isRestrictedNode(val('task-pinned-node'));
+  if((resident||ssh) && !approval.disabled) approval.dataset.beforeResident=String(approval.checked);
+  if(!resident && !ssh && approval.disabled) approval.checked=approval.dataset.beforeResident==='true';
+  approval.disabled=resident||ssh;
+  if(ssh) approval.checked=true;
   if(resident) {
     $('task-approval').checked=true;
     $('task-form').querySelector('details').open=true;
@@ -86,6 +102,12 @@ function composeRequest() {
   }
   if (!val('task-title') || !(payload.command || payload.prompt || payload.action)) validation('请填写任务标题与执行内容。');
   const retry=original?.max_retries>0 && $('keep-retries').checked;
+  if(isRestrictedNode(val('task-pinned-node'))) {
+    const node=state.nodes.find(n=>n.node_id===val('task-pinned-node'));
+    if(k!=='build_test'||retry||original?.resource_leases?.length||Object.keys(payload.env).length)
+      validation('云端直连和 SSH 仅支持运行命令，不支持重试、租约或额外环境变量。');
+    if(!node?.workspaces.some(w=>w.project_id===val('task-proj'))) validation('请选择已配对的设备及对应项目。');
+  }
   const resident=payload.session_mode==='herdr_interactive';
   if(resident) {
     if(!val('task-proj')) validation('请填写已启用驻留终端的项目 ID。');

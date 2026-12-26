@@ -72,7 +72,7 @@ test('idle AccountHub retains only live rows and never delays a nearer repair',a
     host:'127.0.0.1',port:0,compatibilityDate:'2025-04-01',modulesRoot:dir,
     modules:[js('test-entry.mjs',harness),js('build/worker/shim.mjs',"export {HubCoordinatorDo} from '../index.js'"),
       js('build/index.js'),{type:'CompiledWasm',path:join(dir,'build/index_bg.wasm')},
-      ...['workspace','workspace-binding','identity','catalog-sync','enrollment','bounded-body','loom-registry','naccount-bridge']
+      ...['workspace','workspace-binding','identity','catalog-sync','enrollment','bounded-body','loom-registry','naccount-bridge','cloud-join']
         .map(n=>js('account/'+n+'.mjs'))],
     durableObjects:{TEST_HUB:{className:'Fixture',useSQLite:true}},
     bindings:{ORCH_MASTER_SECRET:randomUUID()},outboundService:async req=>{
@@ -97,6 +97,23 @@ test('idle AccountHub retains only live rows and never delays a nearer repair',a
       'expected alarm in '+seconds+'s; got '+(alarm===null?'none':(alarm-now)+'ms'));
     return alarm;
   };
+  await due(null,[0,0,0]);
+  // Exercise the real WASM SQL driver, not just a host-side SQLite stand-in.
+  const resource=await call('v1/builds',{action:'add',provider:'muse_vm',name:'isolated',environment:'fixture'});
+  const probe=await call('v1/builds',{action:'probe',id:resource.id});
+  assert.equal(probe.state,'handoff');
+  const handoff=await call('v1/builds',{action:'inspect',id:probe.id});
+  assert.match(handoff.script,/^python3 -I/);
+  await call('restore');
+  const inventory=JSON.parse(await call('v1/builds'));
+  assert.equal(inventory.resources[0].accepting_requests,false);
+  assert.equal(inventory.resources[0].current_job,probe.id);
+  assert.equal((await call('v1/builds',{action:'cancel',id:probe.id})).state,'cancel_pending');
+  assert.equal((await call('v1/builds',{action:'confirm_stopped',id:probe.id})).state,'cancelled');
+  const standalone=await call('v1/builds',{action:'add',provider:'antigravity_remote',name:'standalone',environment:'outside-of-project'});
+  const item=JSON.parse(await call('v1/builds')).resources.find(r=>r.id===standalone.id);
+  assert.equal(item.probe_only,true);
+  assert.equal(item.accepting_requests,false);
   await due(null,[0,0,0]);
   const lease={provider:'generic_o_auth',scopes:['read'],task_id:'fixture',ttl_secs:60};
   await call('v1/accounts',{account_id:'fixture',provider:lease.provider,label:'fixture',scopes:['read'],

@@ -154,6 +154,37 @@ pub struct CompletePairingResponse {
     pub node_token: String,
 }
 
+/// Native-only virtual workers. Never authenticate these via a pairing code or WebSocket.
+pub fn is_ssh_node(id: &str) -> bool {
+    id.strip_prefix("orch-ssh-").is_some_and(|s| {
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+/// A Hub-issued pairing binds both routing metadata and a random installation ID.
+pub fn cloud_node(id: &str) -> Option<(&str, &str)> {
+    let mut parts = id.strip_prefix("orch-cloud-")?.splitn(3, '-');
+    let (provider, nonce, env) = (parts.next()?, parts.next()?, parts.next()?);
+    (matches!(provider, "codex_cloud" | "antigravity_remote" | "muse_vm")
+        && nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && (1..=80).contains(&env.len())
+        && !env.starts_with(['-', '.'])
+        && env
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !(provider == "antigravity_remote" && env.eq_ignore_ascii_case("outside-of-project")))
+    .then_some((provider, env))
+}
+
+pub fn is_restricted_node(id: &str) -> bool {
+    is_ssh_node(id) || id.starts_with("orch-cloud-")
+}
+
 pub fn valid_node_id(id: &str) -> bool {
     !matches!(id, "" | "." | ".." | "ws")
         && id.trim() == id

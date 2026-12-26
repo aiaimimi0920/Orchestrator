@@ -80,6 +80,42 @@ fn base_req(project_id: Option<&str>) -> SubmitTaskRequest {
 }
 
 #[test]
+fn ssh_never_receives_unpinned_or_unapproved_tasks() {
+    let router = SoftAffinityRouter::default();
+    let id = "orch-ssh-0123456789abcdef0123456789abcdef";
+    let mut ssh = sample_node(id, OsFamily::Linux, "", "", 5.0, Some("demo"));
+    ssh.workspaces[0].is_primary_worktree = false;
+    let mut req = base_req(Some("demo"));
+    req.requires_approval = true;
+    assert!(!router.has_potentially_capable_node(std::slice::from_ref(&ssh), &req));
+    req.pinned_node_id = Some(id.into());
+    let primary = sample_node("main", OsFamily::Linux, "", "", 1.0, Some("demo"));
+    let nodes = [ssh, primary];
+    let decision = router.select_node(&nodes, &req, "test").unwrap();
+    assert_eq!(decision.target_node_id, id);
+    assert!(
+        matches!(decision.sync_plan, SyncPlan::LocalClosedLoop { workspace_path } if workspace_path=="/projects/demo")
+    );
+    let reject = |r: &SubmitTaskRequest| {
+        assert!(!router.has_potentially_capable_node(&nodes, r));
+        assert!(router.select_node(&nodes, r, "test").is_err());
+    };
+    req.requires_approval = false;
+    reject(&req);
+    req.requires_approval = true;
+    req.max_retries = 1;
+    reject(&req);
+    req.max_retries = 0;
+    req.project_id = Some("other".into());
+    reject(&req);
+    req.project_id = Some("demo".into());
+    if let TaskPayload::BuildTest { env, .. } = &mut req.payload {
+        env.insert("VAR".into(), "value".into());
+    }
+    reject(&req);
+}
+
+#[test]
 fn herdr_requires_explicit_adapter_and_primary_project_not_legacy_hc() {
     let router = SoftAffinityRouter::default();
     let mut no_hc = sample_node(

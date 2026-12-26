@@ -111,7 +111,18 @@ async fn main() -> Result<()> {
                 i += 2;
             }
             "--pair-code" if i + 1 < args.len() => {
-                pair_code = Some(args[i + 1].clone());
+                pair_code = Some(if args[i + 1] == "-" {
+                    use std::io::{BufRead, Read};
+                    let mut line = String::new();
+                    std::io::stdin().lock().take(1026).read_line(&mut line)?;
+                    anyhow::ensure!(
+                        line.ends_with('\n'),
+                        "expected one pairing code line on stdin"
+                    );
+                    line.trim_end_matches(['\r', '\n']).to_owned()
+                } else {
+                    args[i + 1].clone()
+                });
                 i += 2;
             }
             "--state-file" if i + 1 < args.len() => {

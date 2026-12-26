@@ -1,5 +1,6 @@
 import {cookie,digest,error,json,random,readCookie,redirect,redeem,validHandle} from './identity.mjs';
 import {encryptSessionToken,NACCOUNT_STORE_TOKENS_URL} from './naccount-bridge.mjs';
+import {cloudAssets} from './cloud-join.mjs';
 
 // One object per random browser credential, not one global auth bottleneck.
 // Transactional TAKE is atomic even for simultaneous callbacks. No upstream tokens
@@ -55,7 +56,8 @@ export async function authRoute(req,env,cfg) {
   const fail=()=>redirect('/?login=failed',[cookie(cfg,'flow','',0)]);
   if (path==='/auth/session' && req.method==='GET') {
     const s=await session(req,env,cfg);
-    return json({mode:'naccount',configured:true,session:s?{workspace:s.workspace,label:s.label,guard:s.guard}:null});
+    return json({mode:'naccount',configured:true,session:s?{workspace:s.workspace,label:s.label,guard:s.guard,
+      ...(cloudAssets?{cloudLaunch:cloudAssets}:{})}:null});
   }
   if (path==='/auth/login' && req.method==='POST') {
     if (!sameOrigin(req,cfg)) return error('请从当前控制台发起登录。',403);

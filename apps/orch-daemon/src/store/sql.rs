@@ -39,6 +39,9 @@ pub(super) fn decode_optional_text_row<T>(
 }
 
 impl HubStorage for SqliteHubStorage {
+    fn build_store(&self) -> Option<&dyn orch_engine::builds::Store> {
+        Some(self)
+    }
     fn insert_pairing_code(
         &self,
         code: &str,

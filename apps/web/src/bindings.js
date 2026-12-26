@@ -1,4 +1,20 @@
 let searchTimer;
+$('pool-search').addEventListener('input',renderPool);
+$('build-provider').addEventListener('change',()=>{
+  $('build-name').value=$('build-env').value=''; syncEnrollmentProvider();
+});
+$('pool-ssh-target').addEventListener('change',showSshTarget);
+$('task-pinned-node').addEventListener('change',()=>{
+  const node=state.nodes.find(n=>n.node_id===val('task-pinned-node'));
+  if(isRestrictedNode(node?.node_id)) {
+    $('task-proj').value=node.workspaces[0]?.project_id||'';
+  }
+  changeKind();
+});
+$('pool-enroll').addEventListener('cancel',e=>{
+  e.preventDefault();
+  if(!state.busy) closeEnrollment();
+});
 function pageBy(n) {
   state.offset=Math.max(0,state.offset+30*n); clearDetail();
   if (location.hash.startsWith('#task/')) location.hash='inbox'; else renderRoute();
@@ -6,6 +22,7 @@ function pageBy(n) {
 document.addEventListener('click',e=>{
   const b=e.target.closest('button[data-action]'); if (!b) return;
   const {action,id,value}=b.dataset;
+  if(action.startsWith('pool-')) return poolAction(b);
   switch(action) {
   case 'refresh': void refreshAll(); return;
   case 'toggle-rail': toggleRailCollapsed(); return;
@@ -35,13 +52,17 @@ document.addEventListener('click',e=>{
     if(state.mode==='naccount') { void signOut(); return; }
     resetSession(); location.hash='inbox'; return;
   case 'dismiss': $('decision').close(); return;
-  case 'hide-secret': text(`${value}-secret`,''); show(`${value}-output`,false); return;
+  case 'hide-secret':
+    clearSecret(value);
+    if(value==='pool-pair') text('pool-submit','生成配对码');
+    return;
   case 'copy-secret':
     if (!navigator.clipboard) { message('notice','剪贴板不可用，请手动复制。'); return; }
     navigator.clipboard.writeText($(`${value}-secret`).textContent).then(()=>message('notice','已复制到剪贴板。'),
       ()=>message('notice','未获得剪贴板权限，请手动复制。')); return;
   }
   const run={approve:()=>taskDecision(action,id),reject:()=>taskDecision(action,id),cancel:()=>taskDecision(action,id),
+    build:()=>buildAction(id,value),
     terminal:()=>pullTerminal(id),interrupt:()=>interruptTurn(id),release:()=>releaseResident(id),
     'catalog-allow':()=>catalogDecision(action,id,value),'catalog-withdraw':()=>catalogDecision(action,id,value),
     clone:()=>cloneTask(id),review:()=>markReviewed(id,true),reopen:()=>markReviewed(id,false),
@@ -56,7 +77,9 @@ document.addEventListener('submit',e=>{
   e.preventDefault();
   if (form.id==='decision-form') { $('decision').close('apply'); return; }
   if (form.id==='login-form') { const token=val('token'); if (token) void connect(token); return; }
-  const run={'task-form':submitTask,'reply-form':submitReply,'account-form':accountSave,'mcp-form':()=>issue('mcp')}[form.id];
+  if (form.id==='build-add') { void submitEnrollment(e.submitter); return; }
+  const run={'task-form':submitTask,'reply-form':submitReply,'account-form':accountSave,'mcp-form':()=>issue('mcp'),
+    'build-policy':saveBuildPolicy,'build-running':registerBuild,'build-finish':finishBuild}[form.id];
   if (run) void guarded(e.submitter,run);
 });
 $('decision').addEventListener('close',()=>{

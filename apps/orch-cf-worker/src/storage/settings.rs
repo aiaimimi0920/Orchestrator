@@ -7,7 +7,9 @@ struct SettingsRow {
 }
 
 impl<'a> DoSqlStorage<'a> {
-    pub(super) fn get_workspace_settings_impl(&self) -> std::result::Result<WorkspaceSettings, String> {
+    pub(super) fn get_workspace_settings_impl(
+        &self,
+    ) -> std::result::Result<WorkspaceSettings, String> {
         let rows: Vec<SettingsRow> = self
             .state
             .storage()

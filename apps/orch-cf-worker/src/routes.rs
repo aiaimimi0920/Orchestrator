@@ -254,6 +254,24 @@ impl HubCoordinatorDo {
         path: &str,
     ) -> Result<Response> {
         match (method, path) {
+            (verb @ (Method::Get | Method::Post), "/v1/builds") => {
+                let body: Option<serde_json::Value> = if verb == Method::Post {
+                    Some(request_json!(req))
+                } else {
+                    None
+                };
+                if body.as_ref().is_some_and(|v| v["action"] == "pair_cloud") {
+                    self.wake_by(engine.clock.now_ms() + orch_engine::builds::CLOUD_PAIR_TTL_MS)
+                        .await?;
+                }
+                match engine.build_service().and_then(|b| match body {
+                    Some(data) => b.manage(data),
+                    None => b.dashboard(),
+                }) {
+                    Ok(value) => Response::from_json(&value),
+                    Err(e) => Ok(Response::from_json(&json!({"error":e}))?.with_status(400)),
+                }
+            }
             (Method::Get, "/v1/task-inbox") => {
                 let url = req.url()?;
                 inbox::handle(&self.state, &url)

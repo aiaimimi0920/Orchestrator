@@ -49,6 +49,8 @@ async fn failed_health_sample_is_not_published_as_ok() {
     let (engine, ws_registry, health, event_tx) =
         open_native_engine(":memory:", "fixture-health-secret").unwrap();
     let state = crate::AppState {
+        ssh: Default::default(),
+        cloud_imports: Default::default(),
         engine: engine.clone(),
         ws_registry,
         health,

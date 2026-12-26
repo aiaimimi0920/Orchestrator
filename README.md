@@ -8,6 +8,8 @@ Orchestrator 定位于纯粹的控制面与路由器：自身不执行重编译�
 
 商用状态、已验证范围和仍需验收的风险见[商用准入清单](docs/COMMERCIAL_READINESS.md)。本地测试通过不等于已获准升级现有实例。
 
+[云端计算单元与人工交接](docs/CLOUD_BUILDS.md)：支持 `orch-node` 主动回连公网工作区、按设备审批执行命令。人工交接配置与直连设备分别管理；三家环境此前的离线 Rust 探针与 ZIP 回收不代表已建立公网直连。
+
 ## 核心特性
 
 1. **一码三态 + Cloudflare 边缘首选部署**
@@ -153,6 +155,8 @@ cargo run -p orch-daemon -- --edition web --bind 127.0.0.1:4890
 **网络兼容变更**：内置控制台、`orch-cli`、节点配对与长连接、任务 MCP、HTTP 应用及快照传输仅对 `localhost` 和回环 IP 接受明文 HTTP。其他地址（含局域网私有 IP）须使用 `https://`，节点据此连接 WSS。控制台 API 只请求同源，不跟随重定向，成功响应限 32 MiB。Native 监听器仍是 HTTP；请在同机受信反向代理终结 TLS、转发 WebSocket Upgrade，并阻断外部直连后端。页面检查不能防止明文 HTML 被替换，必须直接从 HTTPS 入口打开。
 
 ### 3. 生成配对码并接入节点（`orch-node`）
+
+在「计算单元池 → 添加单元 → 自由设备」中，`orch配对` 使用下方流程。如需免装 `orch-node`，原生 Hub 也可以通过 [ssh配对](docs/SSH_PAIRING.md) 在已授权的 Linux 主机上执行审批后的命令。
 
 **节点必须升级**：先停写、排空任务并核对未完成会话。切换新 Hub 前升级全部节点，使用原 Hub 地址、节点 ID 和原状态文件重新连接，无须为此次协议升级重新配对。旧节点即便持有正确令牌，也会在 `Welcome` 前被拒绝（`4001`）；先核对 `attempt_version=1` 和软件版本，勿据此直接轮换凭据。尚未升级的节点不会接到任务。
 

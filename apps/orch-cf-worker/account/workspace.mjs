@@ -6,6 +6,7 @@ import {drainQueuedCloudAppTasks,handleConnectedApps,handleInternalLoomConnect,L
 import {readBoundedBytes,readBoundedJson} from './bounded-body.mjs';
 import {LoomRegistry} from './loom-registry.mjs';
 import {verifyWorkspaceBinding} from './workspace-binding.mjs';
+import {cloudAssets,CloudJoins} from './cloud-join.mjs';
 
 // A distinct SQLite DO class prevents address collisions with old, caller-
 // selected HubCoordinatorDo names. The native engine still owns all mutations,
@@ -25,6 +26,10 @@ export class AccountHub {
       const key=await crypto.subtle.importKey('raw',enc.encode(env.ORCH_MASTER_SECRET),
         {name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
       if(!await verifyWorkspaceBinding(ctx.storage,this.workspace,key,env.ORCH_RESTORE_POLICY)) return;
+      if(cloudAssets) {
+        this.cloudJoins=new CloudJoins(ctx.storage,key,this.workspace);
+        this.cloudJoins.expire();
+      }
       const scoped=await crypto.subtle.sign('HMAC',key,enc.encode(`orch.account.v1:${ctx.id}`));
       this.internal=random(); // never transmitted outside this object
       this.hub=new HubCoordinatorDo(ctx,{ORCH_MASTER_SECRET:base64url(scoped),ORCH_WORKSPACE:ctx.id.toString(),
@@ -49,6 +54,7 @@ export class AccountHub {
     if(!this.hub) return error('工作区校验未通过，请联系管理员检查恢复点与密钥。',503);
     const parsedUrl=new URL(req.url), path=parsedUrl.pathname;
     const owner=req.headers.get('X-Orch-Owner')==='verified';
+    if(path==='/v1/cloud-joins') return this.cloudJoins?.handle(req,owner,this.hub,this.internal)??error('not found',404);
     const sessionVault=owner?req.headers.get('X-Orch-Naccount-Vault'):null;
     const sync=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|access\/([1-9]\d{0,15}))$/.exec(path);
     if(sync) {
@@ -148,6 +154,7 @@ export class AccountHub {
   }
   alarm(){
     if(!this.hub) throw Error('workspace binding unavailable');
+    this.cloudJoins?.expire();
     return this.hub.alarm();
   }
   webSocketMessage(ws,message){
@@ -187,7 +194,7 @@ export async function workspaceRequest(req,env,id,path,owner,vault=null) {
   if(['POST','PUT'].includes(req.method) && body && !path.startsWith('/v1/looms/') && !path.startsWith('/v1/snapshots/')) {
     const signal=AbortSignal.timeout(10000);
     try {
-      const result=await readBoundedBytes(req,signal,2*1024*1024);
+      const result=await readBoundedBytes(req,signal,path==='/v1/cloud-joins'?1024:2*1024*1024);
       if(result.status) return error('控制请求过大或无效。',result.status);
       body=result.data;
     } catch {

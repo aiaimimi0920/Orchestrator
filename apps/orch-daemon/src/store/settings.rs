@@ -2,7 +2,9 @@ use super::*;
 use orch_engine::sql_core;
 
 impl SqliteHubStorage {
-    pub(super) fn get_workspace_settings_impl(&self) -> std::result::Result<WorkspaceSettings, String> {
+    pub(super) fn get_workspace_settings_impl(
+        &self,
+    ) -> std::result::Result<WorkspaceSettings, String> {
         let conn = self.pick_reader();
         let mut stmt = conn
             .prepare_cached(sql_core::GET_WORKSPACE_SETTINGS)

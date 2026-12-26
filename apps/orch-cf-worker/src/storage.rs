@@ -3,6 +3,7 @@ use orch_engine::sql_core;
 use orch_engine::task_queries::{decode_task, encode_task};
 
 mod accounts_events;
+mod builds;
 mod looms;
 mod mcp_clients;
 mod nodes;
@@ -18,6 +19,9 @@ fn state_key(s: TaskState) -> &'static str {
 }
 
 impl<'a> HubStorage for DoSqlStorage<'a> {
+    fn build_store(&self) -> Option<&dyn orch_engine::builds::Store> {
+        Some(self)
+    }
     fn diagnostic_failure(&self) {
         worker::console_warn!("orch_task_diagnostic_write_failed");
     }

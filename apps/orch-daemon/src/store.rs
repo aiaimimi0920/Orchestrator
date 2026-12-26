@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, mpsc};
 const READER_POOL_SIZE: usize = 4;
 pub mod backup;
 mod binding;
+mod builds;
 mod health;
 pub mod inspect;
 mod mcp_clients;

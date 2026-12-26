@@ -32,6 +32,19 @@ fn submission_error(err: Error) -> String {
 impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> SubmissionBackend
     for Admissions<'_, S, N, C>
 {
+    fn supports_builds(&self) -> bool {
+        !matches!(self.domain, Domain::Agent { .. }) && self.hub.storage.build_store().is_some()
+    }
+
+    fn build(&self, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        let principal = match &self.domain {
+            Domain::Owner => "owner",
+            Domain::Client(id) => id,
+            Domain::Agent { .. } => return Err("build authority required".into()),
+        };
+        self.hub.build_service()?.tool(principal, name, args)
+    }
+
     fn task(&self, command: TaskSubmission) -> Result<TaskSubmissionReceipt, String> {
         self.hub
             .scoped_task_submission(&self.domain, command)

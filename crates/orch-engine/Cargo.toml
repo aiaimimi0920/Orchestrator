@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 hex.workspace = true
 orch-mcp.workspace = true
 orch-protocol.workspace = true
@@ -13,3 +14,6 @@ orch-vault.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

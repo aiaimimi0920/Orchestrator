@@ -3,6 +3,7 @@ import { renderForms } from './view-forms.mjs';
 const ICONS = {
   inbox: 'M3.5 11.5h4.2l1.1 2h6.4l1.1-2h4.2M4.8 4.5h14.4a1.8 1.8 0 0 1 1.75 1.38l1.55 6.32V17.5a2 2 0 0 1-2 2h-17a2 2 0 0 1-2-2v-5.3l1.55-6.32A1.8 1.8 0 0 1 4.8 4.5Z',
   compose: 'M12 8v8M8 12h8M5 3.5h14A1.5 1.5 0 0 1 20.5 5v14a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 19V5A1.5 1.5 0 0 1 5 3.5Z',
+  pool: 'M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3',
   resources: 'M12 3 20.5 7.5 12 12 3.5 7.5 12 3ZM3.5 12 12 16.5 20.5 12M3.5 16.5 12 21 20.5 16.5',
   settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4-2.1a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V19a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z',
   railClose: 'M4.5 3.5h15a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19V5a1.5 1.5 0 0 1 1.5-1.5ZM9.5 3.5v17M15.5 9.5 13 12l2.5 2.5',
@@ -50,7 +51,7 @@ export function renderConsole(h, ui) {
     h('span', { className: 'u-pill__dot', 'aria-hidden': true }),
     h('span', { id: textId }, initialText));
 
-  const { compose, resources } = renderForms({
+  const { compose, pool, resources } = renderForms({
     h, ui, btn, link, field, select, line, section, svgIcon, icons: ICONS,
   });
 
@@ -291,6 +292,7 @@ export function renderConsole(h, ui) {
       h('nav', { className: 'rail-nav', 'aria-label': '主导航' },
         nav('inbox', ICONS.inbox, '任务收件箱', 'nav-attention-badge'),
         nav('compose', ICONS.compose, '新建任务'),
+        nav('pool', ICONS.pool, '计算单元池'),
         nav('resources', ICONS.resources, '资源与接入')),
       h('div', { className: 'rail-utility' },
         h('nav', { className: 'rail-utility-nav', 'aria-label': '辅助导航' },
@@ -305,19 +307,15 @@ export function renderConsole(h, ui) {
       h('div', { className: 'topbar-left' },
         h('span', { id: 'topbar-title', className: 'topbar-title' }, '任务收件箱'),
         h('span', { className: 'topbar-sep', 'aria-hidden': true }),
+        h('div', { id: 'pool-states', className: 'u-segments', role: 'group', 'aria-label': '调度状态', hidden: true }),
         h('nav', { id: 'topbar-resource-tabs', className: 'u-segments topbar-tabs', 'aria-label': '资源分类', hidden: true },
           ...[['nodes', '执行设备'], ['accounts', '账号池'], ['mcp', '外部 AI']].map(([id, label]) =>
             h('a', { key: id, href: `#resources/${id}`, 'data-resource-tab': id, className: 'u-segment-link' }, label))),
         h('span', { id: 'hub-label', className: 'topbar-host n-mono' }, 'Orchestrator 控制面')),
       h('div', { className: 'topbar-right' },
-        h('span', { id: 'sync-time', className: 'topbar-sync n-mono' }),
+        h('div', {className:'pool-searchbox'},svgIcon(ICONS.search,14),
+          h('input', { id: 'pool-search', type: 'search', className: 'n-input n-compact', placeholder: '搜索计算单元…', 'aria-label': '搜索计算单元', hidden: true })),
         link('#compose', '＋ 新建任务', { id: 'topbar-compose-cta', variant: 'primary', compact: true, hidden: true }),
-        h('button', {
-          type: 'button', className: 'n-button n-button--quiet n-compact n-icon-button topbar-icon-btn',
-          'data-action': 'toggle-theme', id: 'topbar-theme-btn', 'aria-label': '切换外观', title: '切换外观',
-        },
-          h('span', { className: 'theme-icon-moon' }, svgIcon(ICONS.moon, 15)),
-          h('span', { className: 'theme-icon-sun' }, svgIcon(ICONS.sun, 15))),
         h('button', {
           type: 'button', className: 'n-button n-button--quiet n-compact n-icon-button topbar-icon-btn',
           'data-action': 'refresh', 'aria-label': '刷新', title: '刷新',
@@ -325,7 +323,7 @@ export function renderConsole(h, ui) {
     h('main', { id: 'main-content', className: 'stage', tabIndex: -1 },
       h('div', { id: 'notice', className: 'stage-notice', role: 'status', hidden: true }),
       h('div', { id: 'sync-error', className: 'stage-notice', role: 'alert', hidden: true }),
-      login, inbox, compose, resources, settings),
+      login, inbox, compose, pool, resources, settings),
     h('dialog', { id: 'decision', className: 'u-modal', 'aria-labelledby': 'decision-title' },
       h('form', { id: 'decision-form', className: 'u-modal__form' },
         h('h2', { id: 'decision-title', className: 'u-modal__title' }),

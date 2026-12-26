@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { stageCloudAssets } from './cloud-assets.mjs';
 
 const workerBuildVersion = '0.7.5';
 const baseConfigCache = new Map();
@@ -82,7 +83,7 @@ export function workerConfig(repoRoot, { accountId, workerName, workerOrigin, sn
     r2_buckets: [{ binding: 'SNAPSHOT_BUCKET', bucket_name: snapshotsBucket }] };
 }
 
-export function buildWorker(repoRoot, env) {
+export function buildWorker(repoRoot, env, deployment) {
   const options = { env, cwd: repoRoot, stdio: 'ignore', timeout: 900_000 };
   const tools = join(repoRoot, 'target', 'sba-tools');
   const binary = join(tools, 'bin', process.platform === 'win32' ? 'worker-build.exe' : 'worker-build');
@@ -103,6 +104,10 @@ export function buildWorker(repoRoot, env) {
   }
   execFileSync(binary, ['--release', '--no-opt', '--', '--locked'],
     { ...options, cwd: join(repoRoot, 'apps', 'orch-cf-worker') });
+  if(deployment) {
+    execFileSync('cargo',['build','--locked','--release','--target','x86_64-unknown-linux-gnu','-p','orch-node'],options);
+    stageCloudAssets(deployment.config,repoRoot,deployment.dir,join(repoRoot,'target/x86_64-unknown-linux-gnu/release/orch-node'));
+  }
 }
 
 export function prepareWrangler(repoRoot, env) {

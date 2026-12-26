@@ -12,7 +12,6 @@ function html(id, content) {
     if (openKeys?.size) el.querySelectorAll('details[data-key]').forEach(d => { if (openKeys.has(d.dataset.key)) d.open = true; });
   }
 }
-const clockTime = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour12:false });
 const dateTime = ms => ms ? new Date(ms).toLocaleString('zh-CN', { hour12:false }) : '—';
 const authStore = 'orch_admin_token';
 const state = { token:'', mode:'checking', account:null, auth:0, rev:0, page:'', tab:'nodes', filter:'attention', query:'', offset:0,
@@ -73,9 +72,12 @@ async function request(path, {method='GET', body, token=state.token, signal, onH
   try { return JSON.parse(raw); }
   catch { throw Error('控制面未返回有效的 JSON 回执。'); }
 }
+function clearSecret(kind) {
+  text(`${kind}-secret`,''); text(`${kind}-expiry`,''); show(`${kind}-output`,false);
+}
 function clearSecrets() {
   state.visibleClient=null;
-  for (const kind of ['pair','mcp']) { text(`${kind}-secret`,''); text(`${kind}-expiry`,''); show(`${kind}-output`,false); }
+  for (const kind of ['pair','pool-pair','mcp']) clearSecret(kind);
 }
 function resetSession() {
   trackSubmission(null);
@@ -85,13 +87,20 @@ function resetSession() {
   state.rows=[]; state.nodes=[]; state.accounts=[]; state.clients=null; state.filter='attention'; state.query=''; state.offset=0;
   state.page=''; $('task-search').value=''; $('token').value=''; authValue(''); clearSecrets();
   clearDetail(); resetComposer(); $('account-form').reset(); $('mcp-form').reset();
+  state.builds=null; state.buildJob=null; state.buildConfig=null;
+  state.pool=null; $('pool-search').value='';
+  if($('pool-enroll').open) closeEnrollment();
+  for(const id of ['build-jobs','build-inspector','build-config']) $(id).hidden=true;
+  html('pool-states',''); html('pool-types','');
+  for(const id of ['build-add','build-policy','build-running','build-finish']) $(id)?.reset?.();
+  for(const id of ['build-resources','build-jobs','build-details','build-selected','bp-clients']) html(id,'');
   $('require-send-approval').checked=false;
   for (const id of ['nodes-list','looms-list','connected-apps-list','accounts-list','mcp-clients','tasks-list','detail-facts','detail-meta','detail-relations']) html(id,'');
   for (const id of ['count-input','count-approval','count-failed','count-active']) text(id,'—');
   $('task-pinned-node').replaceChildren(new Option('自动选择',''));
   delete $('task-pinned-node')._markup;
   if ($('decision').open) $('decision').close();
-  message('sync-error'); message('notice'); text('sync-time','');
+  message('sync-error'); message('notice');
   renderRoute();
 }
 async function connect(token, automatic = false) {
@@ -120,10 +129,11 @@ function failed(e, id='sync-error') {
 }
 function routeInfo() {
   const [root, param] = location.hash.slice(1).split('/');
-  return { root:['compose','resources','settings','task'].includes(root) ? root : 'inbox',
+  if(root==='resources' && param==='builds') return {root:'pool',param:''};
+  return { root:['compose','pool','resources','settings','task'].includes(root) ? root : 'inbox',
     param: (()=>{ try { return decodeURIComponent(param || ''); } catch { return ''; } })() };
 }
-const pageTitles={inbox:'任务收件箱',compose:'新建任务',resources:'资源与接入',settings:'设置'};
+const pageTitles={inbox:'任务收件箱',compose:'新建任务',pool:'计算单元池',resources:'资源与接入',settings:'设置'};
 function avatarInitial(label,authed) {
   if (!authed || !label) return 'O';
   const clean=String(label).trim();
@@ -142,7 +152,12 @@ function renderRoute(focus = false) {
   const authed = connected();
   const page = !authed ? 'login' : root === 'task' ? 'inbox' : root;
   if(page!=='inbox') state.initialInbox=null;
-  const tab = ['nodes','accounts','mcp'].includes(param) ? param : 'nodes';
+  if(page==='pool' && location.hash==='#resources/builds') history.replaceState(history.state,'','#pool');
+  const tab = page==='resources' && ['nodes','accounts','mcp'].includes(param) ? param : 'nodes';
+  if(page!=='pool' && $('pool-enroll').open) closeEnrollment();
+  if(state.buildConfig && page!=='pool') {
+    state.buildConfig=null; show('build-config',false); html('bp-clients','');
+  }
   state.refreshAbort?.abort(); state.refreshAbort=null;
   state.rev++; state.synced=false;
   if (state.page !== page || state.tab !== tab) { clearSecrets(); state.clients=null; $('acc-secret').value=''; }
@@ -156,13 +171,14 @@ function renderRoute(focus = false) {
   show('workspace-bar', authed);
   all('[data-page]').forEach(el => { el.hidden = el.dataset.page !== page; });
   all('[data-nav]').forEach(el => el.setAttribute('aria-current',el.dataset.nav === (page==='login'?'inbox':page) ? 'page':'false'));
-  all('[data-resource-tab]').forEach(el => el.setAttribute('aria-current',el.dataset.resourceTab === tab?'page':'false'));
+  all('[data-resource-tab]').forEach(el => el.setAttribute('aria-current',page==='resources' && el.dataset.resourceTab === tab?'page':'false'));
   all('[data-resource]').filter(el=>el.tagName==='SECTION').forEach(el=>{ el.hidden=el.dataset.resource!==tab; });
   $('workbench').classList.toggle('opened',!!id);
   $('page-inbox').classList.toggle('drilldown',!!id);
   text('topbar-title',pageTitles[page]||'Orchestrator');
   show('topbar-resource-tabs',authed && page==='resources');
-  show('hub-label',authed && page!=='resources');
+  show('pool-states',page==='pool'); show('pool-search',page==='pool');
+  show('hub-label',authed && page!=='resources' && page!=='pool');
   show('topbar-compose-cta',authed && page==='inbox');
   document.querySelector('[data-action="refresh"]').hidden=!authed;
   const current=state.account?.label || (state.token?'单机管理员':'未登录');
@@ -188,7 +204,7 @@ function renderRoute(focus = false) {
   text('settings-mcp-url',`${base}/mcp`);
   text('pair-command',`orch-node --hub ${base} --pair-code <配对码> --projects-root <项目目录>`);
   text('mcp-url',`${base}/mcp`);
-  text('sync-time',''); show('pager',false);
+  show('pager',false);
   syncSettingPills();
   if (!authed) { text('nav-attention-badge',''); show('nav-attention-badge',false); }
   if (focus) {
@@ -203,7 +219,7 @@ async function refreshAll({ poll = false } = {}) {
   const active = document.activeElement;
   const drafting = active?.id === 'reply-input' && val('reply-input').length > 0;
   const interacting = !!active?.closest?.('#nodes-list button, #looms-list button');
-  if (!connected() || (poll && (state.busy || drafting || interacting || activeRefresh === state.rev || $('decision').open || document.hidden))) return;
+  if (!connected() || (poll && (state.busy || drafting || interacting || activeRefresh === state.rev || $('decision').open || $('pool-enroll').open || document.hidden))) return;
   const rev=state.rev, seq=++refreshSeq, page=state.page;
   const current=()=>state.rev===rev && seq===refreshSeq;
   if (!poll) state.refreshAbort?.abort();
@@ -216,9 +232,10 @@ async function refreshAll({ poll = false } = {}) {
   if (refreshBtn && !poll) refreshBtn.dataset.busy = 'true';
   try {
     if (page==='inbox') await refreshInbox(current);
+    else if (page==='pool') await refreshBuilds(current);
     else if (page==='resources' || page==='compose') await refreshResources(current);
     else if (page==='settings') await refreshSettings(current);
-    if (current()) { state.synced=true; message('sync-error'); text('sync-time',`已更新 ${clockTime(Date.now())}`); }
+    if (current()) { state.synced=true; message('sync-error'); return true; }
   } catch (e) { if (current() && e?.name !== 'AbortError') { state.synced=false; failed(e); } }
   finally {
     activeRefreshSignal = prevSignal;
@@ -282,14 +299,15 @@ function confirmAction(title,prompt,reason=false) {
 async function guarded(trigger, fn) {
   if (state.busy || !connected()) return;
   const auth=state.auth;
-  state.busy=true; state.rev++; trigger?.setAttribute('aria-busy','true'); message('notice');
+  const notice=()=>$('pool-enroll').open?'pool-enroll-error':'notice';
+  state.busy=true; state.rev++; trigger?.setAttribute('aria-busy','true'); message(notice());
   try { await fn(); }
   catch(e) {
     if (state.auth===auth) {
       if ([401,403].includes(e.status)) failed(e);
       else {
         const unknown=!e.local && (!e.status || e.status>=500 || [408,422].includes(e.status));
-        message('notice',`${e.message}${unknown ? '。未确认是否写入，请先刷新核对，不要重复提交。' : ''}`,'error');
+        message(notice(),`${e.message}${unknown ? '。未确认是否写入，请先刷新核对，不要重复提交。' : ''}`,'error');
       }
     }
   } finally {

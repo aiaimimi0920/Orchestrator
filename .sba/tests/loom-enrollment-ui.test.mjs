@@ -121,6 +121,7 @@ test('identity reset immediately clears previous account Loom markup', () => {
   context.resetSession();
   assert.ok(cleared.includes('submission'));
   assert.ok(cleared.includes('looms-list'));
+  for (const id of ['build-resources','build-jobs','build-details','build-selected']) assert.ok(cleared.includes(id));
 });
 
 test('catalog permission controls only act after confirmation in the unchanged account',async()=>{

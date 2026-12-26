@@ -117,7 +117,7 @@ function drawDetail(t, children=[]) {
     ['调度策略',req.affinity],['指定设备',req.pinned_node_id||'自动'],['系统 / 标签',`${req.required_os||'不限'} / ${list(req.required_tags)}`],
     ['同步方式',t.sync_plan?.strategy||'未确定'],['路由评分',t.score_breakdown||'—'],
     ['资源租约',list(req.resource_leases?.map(r=>`${r.provider} (${list(r.scopes)})`))],
-    ['环境变量名',list(Object.keys(req.payload.env||{}))],['注入 MCP 地址',req.payload.inject_mcp_url?'已指定':'自动注入子任务通道'],
+    ['环境变量名',list(Object.keys(req.payload.env||{}))],['注入 MCP 地址',isRestrictedNode(req.pinned_node_id)?'不注入':req.payload.inject_mcp_url?'已指定':'自动注入子任务通道'],
     ['超时 / 最大重试',`${req.timeout_secs!=null?req.timeout_secs+' 秒':'默认'} / ${Math.min(req.max_retries||0,5)}`],
     ['断联处理',req.retry_on_disconnect!==false && req.max_retries>0?'按上限重试':'人工核对执行结果'],['创建时间',dateTime(t.created_at_ms)]]));
   drawScreen(t.session);

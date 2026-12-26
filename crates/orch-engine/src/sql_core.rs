@@ -1,6 +1,9 @@
 //! Canonical SQLite DDL and CRUD statements shared by `orch-daemon` and `orch-cf-worker`.
 
 pub const CORE_SCHEMA: &[&str] = &[
+    crate::builds::RESOURCES,
+    crate::builds::JOBS,
+    crate::builds::ACTIVE_INDEX,
     crate::inbox::REVIEW_SCHEMA,
     crate::mcp_clients::SCHEMA,
     "CREATE TABLE IF NOT EXISTS pairing_codes (

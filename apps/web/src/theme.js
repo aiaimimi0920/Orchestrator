@@ -9,12 +9,6 @@ function syncThemeControls(mode) {
   });
   const meta = document.querySelector?.('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', mode === 'light' ? '#eef2f6' : '#0b0e14');
-  const toggle = document.getElementById('topbar-theme-btn');
-  if (toggle?.setAttribute) {
-    const label = mode === 'light' ? '切换到深色外观' : '切换到浅色外观';
-    toggle.setAttribute('aria-label', label);
-    toggle.setAttribute('title', label);
-  }
 }
 function applyTheme(value) {
   const mode = value === 'light' ? 'light' : 'dark';

@@ -5,6 +5,7 @@ import {enroll,queryBindingStatus,reconcileWorkspaceBindings} from './enrollment
 import {connectLoomDirect} from './naccount-bridge.mjs';
 import {readBoundedBytes} from './bounded-body.mjs';
 import {CATALOG_LIMIT,RECEIPT_LIMIT} from './catalog-sync.mjs';
+import {cloudAssets} from './cloud-join.mjs';
 export {BrowserGrant} from './session.mjs';
 export {AccountHub} from './workspace.mjs';
 // Keep old instances intact across migration, but expose no public route to them.
@@ -32,6 +33,13 @@ async function route(req,env) {
     return cfg?error('请使用已登记的工作区域名。',421):error('NAccount 登录未配置。',503);
   }
   if(path.startsWith('/auth/')) return authRoute(req,env,cfg);
+  if(cloudAssets && !url.search && req.method==='GET' &&
+      (path===`/orch-launch-${cloudAssets.bootstrap}` || path===`/orch-node-${cloudAssets.node}`)) {
+    const asset=await env.ASSETS.fetch(new Request(url));
+    if(asset.status!==200) return error('not found',404);
+    return new Response(asset.body,{headers:{'Content-Type':'application/octet-stream',
+      'X-Content-Type-Options':'nosniff','Cache-Control':'public, max-age=31536000, immutable'}});
+  }
   if(req.headers.has('X-Orch-Hub-Id') || req.headers.has('X-Orch-Owner') || req.headers.has('X-Orch-Naccount-Vault')) return error('不接受客户端指定资源归属。',403);
   if(path==='/v1/loom/enroll') {
     if(req.method!=='POST' || url.search) return error('未知的 Loom 登记请求。',404);
@@ -49,7 +57,8 @@ async function route(req,env) {
       return error('当前账号或请求来源已变更，请重新进入工作区。',403);
     if(path==='/v1/nodes/ws' || path==='/v1/pairing/complete') return error('请使用设备接入地址。',404);
     if(bindingStatusEnabled(cfg,env)) {
-      if(path==='/v1/looms' && req.method==='GET') {
+      // The build dashboard and handoff actions also resolve account-scoped Loom hosts.
+      if((path==='/v1/looms' && req.method==='GET') || path==='/v1/builds') {
         const rec=await reconcileWorkspaceBindings(env,cfg,s.workspace);
         if(!rec.ok) return error('无法复核 Loom 绑定状态，请稍后重试。',503);
       } else {
@@ -93,6 +102,7 @@ async function route(req,env) {
     }
     const allowed=(rest==='/v1/nodes/ws' && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket') ||
       (rest==='/v1/pairing/complete' && req.method==='POST') ||
+      (cloudAssets && rest==='/v1/cloud-joins' && req.method==='POST' && !url.search) ||
       (rest.startsWith('/v1/snapshots/') && ['GET','PUT'].includes(req.method)) ||
       (rest==='/mcp' && req.method==='POST' && req.headers.get('Authorization')?.startsWith('Bearer orch_mcp_'));
     if(!allowed) return error('此地址只接受已授权的设备、快照票据或 MCP 客户端。',401);
