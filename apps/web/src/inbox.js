@@ -116,6 +116,8 @@ function drawDetail(t, children=[]) {
   const sessDesc=t.session?`${t.session.mode==='herdr_interactive'?'Herdr 驻留终端 (hc)':'无头续接'} · 第 ${1+(t.session.turn_count||0)} 轮${t.session.session_id?' · '+t.session.session_id:''}`:resident?'Herdr 驻留 · 待核验项目终端':'单次执行';
   html('detail-meta',attrPairs([['任务 ID',t.task_id],['会话状态',sessDesc],['工作流',t.workflow_id||'独立任务'],['父任务',req.parent_task_id||'无'],['上游依赖',list(req.depends_on)],
     ['调度策略',req.affinity],['指定设备',req.pinned_node_id||'自动'],['系统 / 标签',`${req.required_os||'不限'} / ${list(req.required_tags)}`],
+    ...(req.required_tags?.some(isOutputTag) ? [['回传产物',req.required_tags.some(isBundleTag)?'新建 orch-out/ 全部文件 → orch-out.zip':loomLeaf(req.payload)]] : []),
+    ...(resident ? [['项目权限',req.payload.role_template==='implementer'?'可写入项目':'只读']] : []),
     ['同步方式',t.sync_plan?.strategy||'未确定'],['路由评分',t.score_breakdown||'—'],
     ['资源租约',list(req.resource_leases?.map(r=>`${r.provider} (${list(r.scopes)})`))],
     ['环境变量名',list(Object.keys(req.payload.env||{}))],['注入 MCP 地址',isRestrictedNode(req.pinned_node_id)?'不注入':req.payload.inject_mcp_url?'已指定':'自动注入子任务通道'],

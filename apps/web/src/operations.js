@@ -1,6 +1,6 @@
 const agents={agent_codex:'codex',agent_claude:'claude_code',agent_gemini:'gemini_cli'};
 const isSshNode=id=>/^orch-ssh-[a-f0-9]{32}$/.test(id);
-const isRestrictedNode=id=>isSshNode(id)||/^orch-cloud-/.test(id);
+const isRestrictedNode=id=>isSshNode(id)||/^orch-(cloud|loom)-/.test(id);
 async function composeRestricted(node) {
   const rev=state.rev;
   if(state.pendingSubmission) { location.hash='compose'; return; }
@@ -20,6 +20,7 @@ function changeKind() {
   const k=$('task-kind').value;
   show('capacity-fields',k==='build_test');
   const target=val('task-pinned-node');
+  syncLoomOutput();
   show('cloud-project',!!state.account?.cloudLaunch && k==='build_test' && val('task-proj')==='build' && val('compute-preset')!=='python' &&
     val('capacity-scope')!=='local' && (target.startsWith('orch-cloud-') || (!target && val('capacity-scope')==='cloud')));
   $('auto-pick').disabled=!!val('task-pinned-node');
@@ -61,7 +62,12 @@ function cloneTask(id) {
 }
 function fillClone(t) {
   resetComposer(); const r=structuredClone(t.req); state.clone=r;
-  if(r.payload.kind==='build_test') restoreCapacity(r.required_tags||[]);
+  if(r.payload.kind==='build_test') {
+    $('loom-output').checked=!!r.required_tags?.some(tag=>isOutputTag(tag)&&!isBundleTag(tag));
+    $('loom-bundle').checked=!!r.required_tags?.some(isBundleTag);
+    r.required_tags=(r.required_tags||[]).filter(tag=>!isOutputTag(tag));
+    restoreCapacity(r.required_tags);
+  }
   $('task-title').value=`${r.title}（副本）`; $('task-proj').value=r.project_id||'';
   $('task-affinity').value=r.affinity; $('task-approval').checked=r.requires_approval;
   ensureChoice('task-pinned-node',r.pinned_node_id); $('task-pinned-node').value=r.pinned_node_id||'';
@@ -115,18 +121,31 @@ function composeRequest() {
   const retry=original?.max_retries>0 && $('keep-retries').checked;
   if(isRestrictedNode(val('task-pinned-node'))) {
     const node=state.nodes.find(n=>n.node_id===val('task-pinned-node'));
-    if(k!=='build_test'||retry||original?.resource_leases?.length||Object.keys(payload.env).length)
-      validation('云端直连和 SSH 仅支持运行命令，不支持重试、租约或额外环境变量。');
+    const herdr=k==='agent_codex' && payload.session_mode==='herdr_interactive' && node?.node_id.startsWith('orch-loom-') &&
+      node.tags?.includes('loom-managed-v1') && node.tags.includes('herdr:v1:agent:codex:'+val('task-proj'));
+    if((k!=='build_test' && !herdr)||retry||original?.resource_leases?.length||Object.keys(payload.env||{}).length)
+      validation('请选择运行命令或已授权的 Loom 驻留终端，不支持重试、租约或额外环境变量。');
     if(!node?.workspaces.some(w=>w.project_id===val('task-proj'))) validation('请选择已配对的设备及对应项目。');
   }
   const resident=payload.session_mode==='herdr_interactive';
   if(resident) {
     if(!val('task-proj')) validation('请填写已启用驻留终端的项目 ID。');
-    if(payload.agent!=='codex' || !['reviewer','investigator',''].includes(payload.role_template||'')) validation('驻留模式仅支持 Codex 只读审查或排查。');
+    const writable=payload.role_template==='implementer' && val('task-pinned-node').startsWith('orch-loom-') &&
+      state.nodes.some(n=>n.node_id===val('task-pinned-node') && n.tags?.includes('herdr:write:v1:agent:codex:'+val('task-proj')));
+    if(payload.agent!=='codex' || (!writable && !['reviewer','investigator',''].includes(payload.role_template||''))) validation('驻留模式只读；开发任务需指定 Loom 受管设备上已授权写入的项目。');
     if(retry || payload.extra_args?.length || original?.resource_leases?.length) validation('驻留模式不支持重试、额外参数或租约，请取消继承或新建任务。');
   }
-  const capacity=k==='build_test'?capacityTags():null;
+  let capacity=k==='build_test'?capacityTags():null;
   const scope=val('capacity-scope'),pin=val('task-pinned-node');
+  if(capacity?.some(isOutputTag)) validation('请使用「回传新产物」选项。');
+  if(k==='build_test' && $('loom-bundle').checked) {
+    if($('loom-output').checked) validation('单文件和 ZIP 回传只能选择一项。');
+    if(!supportsLoomOutput(pin,'loom-bundle-v1')) validation('请选择支持 ZIP 回传的 Loom 受管设备。');
+    capacity=[...(capacity||[]),'loom-bundle-v1'];
+  } else if(k==='build_test' && $('loom-output').checked) {
+    if(!supportsLoomOutput(pin) || !loomLeaf(payload)) validation('请选择支持回传的 Loom 受管设备，并以 -o 和新文件名结束编译参数。');
+    capacity=[...(capacity||[]),'loom-output-v1'];
+  }
   if(k==='build_test' && ['local','cloud'].includes(scope) && (!pin || pin.startsWith('orch-cloud-')!==(scope==='cloud')))
     validation('请先按资源选机或指定范围内的设备。');
   return {...(original || {timeout_secs:600}),...(capacity?{required_tags:capacity}:{}),title:val('task-title'),project_id:val('task-proj')||null,

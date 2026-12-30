@@ -73,13 +73,12 @@ async function refreshLooms(current) {
     html('looms-list',catalogs.length?catalogs.map(entry=>{
       const {loom}=entry;
       const liveNode=Array.isArray(state.nodes)?state.nodes.find(n=>n.node_id===loom.loomId):null;
-      const execReady=!!liveNode || loom.canExecute===true || entry.catalog?.canExecute===true;
       const uplink=liveNode?.online || entry.catalog?.uplinkConnected===true?'上行已连接':'未建立在线连接';
-      const exec=execReady?'已授权执行':'未授权执行';
-      const badge=liveNode?.online?'<span class="pill success">在线可执行</span>':execReady?'<span class="pill signal">已授权执行</span>':'<span class="pill muted">仅登记</span>';
+      const access=!liveNode && !loom.canExecute && !entry.catalog?.canExecute?' · 未授权执行':'';
+      const badge=liveNode?.online?'<span class="pill success">控制通道在线</span>':'<span class="pill muted">仅登记</span>';
       return `<article class="resource-row">
       <div class="spread"><strong>${esc(loom.label||loom.loomId)}</strong>${badge}</div>
-      <p>${esc(loom.loomId)}</p><p>登记时间：${esc(dateTime(loom.lastEnrolledAt))} · ${uplink} · ${exec}</p>${catalogAccessControls(entry.catalog)}${renderLoomCatalog(loom,entry.catalog,entry.error)}</article>`;
+      <p>${esc(loom.loomId)}</p><p>最近验证：${esc(dateTime(loom.lastEnrolledAt))} · ${uplink}${access} · <a href="#pool">计算单元池</a></p>${catalogAccessControls(entry.catalog)}${renderLoomCatalog(loom,entry.catalog,entry.error)}</article>`;
     }).join(''):
       '<div class="empty"><strong>还没有登记的 Loom</strong></div>');
   } catch(e) {
@@ -143,6 +142,7 @@ async function refreshResources(current) {
         `<option value="${esc(n.node_id)}">${esc(n.display_name)} · ${n.online?'在线':'离线'}${Number.isFinite(n.metrics?.free_disk_gib)&&n.metrics.free_disk_gib<1?' · 磁盘不足':''}</option>`).join('')+
         (value && !nodes.some(n=>n.node_id===value)?`<option value="${esc(value)}">${esc(value)} · 未登记</option>`:'');
       html('task-pinned-node',options); select.value=value;
+      syncLoomOutput();
       const cloudApp=$('task-kind')?.value==='app_easyemail';
       const hasOnline=cloudApp || nodes.some(n=>n.online);
       text('dispatch-note',hasOnline?'':'当前无在线设备，立即调度可能失败。');

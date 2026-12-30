@@ -53,6 +53,7 @@ async fn reject_invalid_session_owners_before_preparing_a_workspace() {
         out,
         Arc::new(AtomicU32::new(0)),
         None,
+        None,
     ));
     let mut running = tokio::task::JoinSet::new();
     for owner in [
@@ -94,6 +95,7 @@ async fn child_credentials_never_reach_frames_screen_or_question() {
         cfg,
         out,
         Arc::new(AtomicU32::new(0)),
+        None,
         None,
     ));
     let mut running = tokio::task::JoinSet::new();

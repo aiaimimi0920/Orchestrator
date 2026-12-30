@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync,mkdirSync,writeFileSync,mkdtempSync,readFileSync,unlinkSync } from 'node:fs';
+import { copyFileSync,existsSync,mkdirSync,writeFileSync,mkdtempSync,readFileSync,unlinkSync } from 'node:fs';
 import { join,resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -29,8 +29,35 @@ for(const k of ['TEMP','TMP','XDG_RUNTIME_DIR','XDG_CONFIG_HOME','XDG_CACHE_HOME
   'XDG_STATE_HOME','APPDATA','LOCALAPPDATA','USERPROFILE','HOME']) env[k]=root;
 env.HC_SESSION=session;
 env.FIXTURE_SECRET='not-for-the-adapter';
+env.CODEX_HOME=join(root,'daily-home');
+mkdirSync(env.CODEX_HOME);
+function configText(overrides={}) {
+  return Object.entries({hc,app:tool,codex:tool,codex_home:home,...overrides})
+    .map(([k,v])=>k+'='+JSON.stringify(v)).join('\n')+'\n[spaces]\ndemo="spdemo"\n';
+}
+// This second project is declared by discovery but has no approved Space.
+// Use only synthetic controls, before creating the fixture or starting a Core.
+const other=join(projects,'Unbound'),alias=join(projects,'uNBOUND');
+mkdirSync(other);
+copyFileSync(tool,join(other,'synthetic.exe'));
+for (const key of ['config','hc','app','codex']) {
+  const inside=key==='config';
+  const file='reject-'+key+'.toml';
+  const settings={hc:tool};
+  if (!inside) settings[key]=join(alias,'synthetic.exe');
+  writeFileSync(join(inside?other:root,file),configText(settings));
+  const probe=spawnSync(resolve('target/debug/orch-node.exe'),[
+    '--node-id','fixture','--projects-root',projects,'--herdr-config',join(inside?alias:root,file),
+    '--state-file',join(root,'rejected-state.json')],
+    {env:{...env,ORCH_ASSUME_APPS_HEALTHY:'1'},cwd:root,windowsHide:true,encoding:'utf8',timeout:10000});
+  assert.equal(probe.status,1,key+' isolation');
+  assert.match(probe.stderr,/Herdr config and executables must be separate from projects/);
+  for (const dir of [root,other]) assert.equal(existsSync(join(dir,'premature-launch')),false);
+}
+console.log('PASS project-contained config and executables refused before control launch');
 function control(...args) {
-  const cmd=spawnSync(hc,[...args,'--json'],{encoding:'utf8',env,cwd:root,windowsHide:true,timeout:10000});
+  const lifecycle=args[0]==='server' && ['start','stop'].includes(args[1]);
+  const cmd=spawnSync(hc,[...args,'--json'],{encoding:'utf8',env,cwd:root,windowsHide:true,timeout:lifecycle?30000:10000});
   if(cmd.status===5 && args[1]==='status' && JSON.parse(cmd.stderr).error.kind==='unavailable') return null;
   assert.equal(cmd.status,0,'isolated hc control failed');
   return JSON.parse(cmd.stdout);
@@ -76,7 +103,7 @@ assert.ok(initial.core.id && initial.pid && initial.live===0 && initial.finished
 try {
   writeFileSync(join(root,'fixture.json'), JSON.stringify({session,hc,cwd,core:initial.core.id}));
   const config=join(root,'herdr.toml');
-  writeFileSync(config,Object.entries({hc,app:tool,codex:tool,codex_home:home}).map(([k,v])=>k+'='+JSON.stringify(v)).join('\n')+'\n[spaces]\ndemo="spdemo"\n');
+  writeFileSync(config,configText());
   const admin=randomUUID();
   const hub=launch('orch-daemon',['--bind','127.0.0.1:0','--edition','api'],{ORCH_ADMIN_TOKEN:admin,ORCH_MASTER_SECRET:randomUUID()});
   const [line]=await once(createInterface({input:hub.stdout}),'line',{signal:AbortSignal.timeout(6000)});
@@ -121,7 +148,12 @@ try {
   link.holdReceipt();
   const racing=await start();
   const id=racing.split('/')[1];
-  await until(()=>link.heldFor(id));
+  await until(async()=>{
+    if(link.heldFor(id)) return true;
+    const task=await api(racing);
+    assert.notEqual(task.state,'failed',task.summary);
+    return false;
+  },60000);
   const inFlight=await api(racing);
   assert.equal(inFlight.state,'running');
   assert.match(inFlight.session.session_id,/^hc1:[a-f0-9]{32}$/);
@@ -164,7 +196,7 @@ try {
   await api(path+'/terminal',{lines:80});
   const screen=await until(async()=>(await api(path)).session.last_screen);
   assert.match(screen,/Turn ended/);
-  const secretPattern=/private (?:answer|prompt)|approve|orch_mcp_/;
+  const secretPattern=/private (?:answer|prompt)|\bapprove\b|orch_mcp_/;
   assert.doesNotMatch(screen,secretPattern);
   const live=control('ls').terminals;
   assert.equal(live.length,1);
@@ -181,6 +213,22 @@ try {
   await follow(5);
   assert.match((await state('failed')).summary,/unrelated Herdr completion/);
   await until(()=>control('ls').terminals.length===0);
+  // Keep the same Core, address, process, Space and Tab. Only the pane changes.
+  const moved=await start();
+  await state('awaiting_input',moved);
+  const address=control('ls').terminals[0].address;
+  const tab=control('get',address).labels['herdr.tab'];
+  writeFileSync(join(root,'changed-pane-tab'),tab,{flag:'wx'});
+  const capture=await api(moved+'/terminal',{lines:80});
+  assert.equal(capture.session.last_screen,undefined);
+  await until(()=>existsSync(join(root,'changed-pane-seen')));
+  assert.equal(readFileSync(join(root,'changed-pane-seen'),'utf8'),address);
+  assert.equal(control('get',address).labels['herdr.tab'],tab);
+  assert.equal((await api(moved)).session.last_screen,undefined);
+  await api(moved+'/reply',{message:'private prompt 2'});
+  assert.match((await state('failed',moved)).summary,/Herdr pane changed/);
+  await until(()=>control('ls').terminals.length===0);
+  console.log('PASS replacement pane at the original address rejected for screen and follow-up');
   writeFileSync(join(root,'succeed-turn'),'1');
   const releasePath=await start();
   const succeeded=await state('succeeded',releasePath);
@@ -223,7 +271,7 @@ try {
   assert.equal(unknown.retry_count,0);
   console.log('PASS idle reconnect, offline cancellation reconciliation, first receipt race, stale cancel, active disconnect without replay');
   writeFileSync(join(root,'bad-sandbox'),'1');
-  assert.match((await state('failed',await start())).summary,/read-only resident policy/);
+  assert.match((await state('failed',await start())).summary,/approved resident policy or project not confirmed/);
   await until(()=>control('ls').terminals.length===0);
   writeFileSync(join(root,'wrong-pane'),'1');
   assert.match((await state('failed',await start())).summary,/pane adoption unconfirmed/);

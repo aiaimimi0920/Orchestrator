@@ -131,6 +131,9 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                 .storage
                 .get_node_auth_raw(&node_id)?
                 .ok_or("missing original Herdr worker")?;
+            if node_id.starts_with("orch-loom-") {
+                self.build_service()?.require_loom_task(&node, &rec.req)?;
+            }
             rec.validate_resident_target(&node)?;
             if rec.state == TaskState::Failed
                 || !rec

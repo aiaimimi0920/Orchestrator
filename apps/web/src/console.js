@@ -78,7 +78,7 @@ function clearSecret(kind) {
 }
 function clearSecrets() {
   state.visibleClient=null;
-  for (const kind of ['pair','pool-pair','mcp']) clearSecret(kind);
+  for (const kind of ['pair','pool-pair','loom-pair','mcp']) clearSecret(kind);
 }
 function resetSession() {
   trackSubmission(null);

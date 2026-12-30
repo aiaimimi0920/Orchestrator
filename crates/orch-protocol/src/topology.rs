@@ -182,7 +182,94 @@ pub fn cloud_node(id: &str) -> Option<(&str, &str)> {
 }
 
 pub fn is_restricted_node(id: &str) -> bool {
-    is_ssh_node(id) || id.starts_with("orch-cloud-")
+    is_ssh_node(id) || id.starts_with("orch-cloud-") || id.starts_with("orch-loom-")
+}
+
+impl crate::SubmitTaskRequest {
+    pub fn wants_loom_bundle(&self) -> bool {
+        self.required_tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("loom-bundle-v1"))
+    }
+
+    pub fn wants_loom_output(&self) -> bool {
+        self.wants_loom_bundle()
+            || self
+                .required_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("loom-output-v1"))
+    }
+
+    /// The owner approves the compiler argv. No second, caller-supplied path.
+    pub fn loom_output(&self) -> Option<&str> {
+        let crate::TaskPayload::BuildTest { command, args, .. } = &self.payload else {
+            return None;
+        };
+        if self.wants_loom_bundle() {
+            return (self.requires_approval
+                && self.pinned_node_id.as_deref()?.starts_with("orch-loom-")
+                && !self
+                    .required_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("loom-output-v1")))
+            .then_some("orch-out.zip");
+        }
+        let name = command.rsplit(['/', '\\']).next()?;
+        let compiler = name.strip_suffix(".exe").unwrap_or(name);
+        let leaf = args.last()?;
+        (self.wants_loom_output()
+            && self.requires_approval
+            && self.pinned_node_id.as_deref()?.starts_with("orch-loom-")
+            && matches!(
+                compiler,
+                "rustc" | "cc" | "gcc" | "g++" | "clang" | "clang++"
+            )
+            && args.len() >= 3
+            && args.iter().position(|a| a == "-o") == Some(args.len() - 2)
+            && leaf.len() <= 96
+            && crate::portable_file_segment(leaf)
+            && !leaf.starts_with(['.', '-'])
+            && leaf
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
+        .then_some(leaf)
+    }
+}
+
+/// Both scheduler and executor enforce the same pinned, approved scope.
+pub fn restricted_build_matches(node: &NodeProfile, req: &crate::SubmitTaskRequest) -> bool {
+    if req.wants_loom_output()
+        && (req.loom_output().is_none()
+            || !node.tags.iter().any(|s| s == "loom-managed-v1")
+            || !node.tags.iter().any(|s| {
+                s == if req.wants_loom_bundle() {
+                    "loom-bundle-v1"
+                } else {
+                    "loom-output-v1"
+                }
+            }))
+    {
+        return false;
+    }
+    if req.is_resident() {
+        return node.node_id.starts_with("orch-loom-")
+            && node.tags.iter().any(|t| t == "loom-managed-v1")
+            && req.pinned_node_id.as_ref() == Some(&node.node_id)
+            && req.validate_resident().is_ok()
+            && req.resident_allowed_on(node);
+    }
+    req.pinned_node_id.as_ref() == Some(&node.node_id)
+        && req.requires_approval
+        && req.max_retries == 0
+        && req.resource_leases.is_empty()
+        && node
+            .workspaces
+            .iter()
+            .any(|w| Some(&w.project_id) == req.project_id.as_ref())
+        && matches!(&req.payload, crate::TaskPayload::BuildTest {command,args,env} if env.is_empty()
+            && !command.trim().is_empty() && !command.contains('\0') && command.len()<=1024
+            && args.len()<=256 && args.iter().all(|s| s.len()<=8192 && !s.contains('\0'))
+            && args.iter().map(String::len).sum::<usize>()<=65536)
 }
 
 pub fn valid_node_id(id: &str) -> bool {

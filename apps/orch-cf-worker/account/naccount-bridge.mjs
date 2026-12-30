@@ -402,7 +402,7 @@ export async function handleInternalLoomConnect(storage,looms,hub,internalToken,
     apps:[{app_id:'loom',display_name:body.label,protocol:'loom_http',healthy:true}],
     workspaces:[],
     lan:{lan_segment_id:'naccount-uplink',local_ips:[],peer_probe_port:null,project_origin_id:null},
-    metrics:{cpu_usage_pct:5.0,free_mem_mib:8192,free_disk_gib:64,active_tasks:0,max_concurrency:4},
+    metrics:{cpu_usage_pct:0,free_mem_mib:0,free_disk_gib:0,active_tasks:0,max_concurrency:1},
     online:false,
     last_heartbeat_ms:now,
   };

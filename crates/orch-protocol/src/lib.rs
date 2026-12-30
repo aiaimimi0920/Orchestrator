@@ -14,7 +14,9 @@ mod turn_action;
 pub use event_page::{
     log_preview, EventLimit, EventPage, LOG_BATCH_BYTES, LOG_BATCH_ENTRIES, LOG_LINE_BYTES,
 };
-pub use resident::{resident_tag, valid_resident_handle, ResidentIdentity, ResidentRelease};
+pub use resident::{
+    resident_tag, resident_write_tag, valid_resident_handle, ResidentIdentity, ResidentRelease,
+};
 pub use snapshot_key::{
     latest_snapshot_key, portable_file_segment, valid_snapshot_key, MAX_SNAPSHOT_BYTES,
 };

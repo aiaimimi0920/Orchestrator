@@ -27,6 +27,8 @@ struct Session {
     stream: BufReader<NamedPipeServer>,
     _tree: job::Guard,
     thread: String,
+    writable: bool,
+    cwd: PathBuf,
     next: u32,
     turns: std::collections::BTreeSet<String>,
 }
@@ -42,23 +44,46 @@ struct Owner {
 
 pub struct ResidentPool {
     hub: String,
+    otter: bool,
     node: String,
     config: placement::Config,
     owners: Mutex<BTreeMap<String, Arc<Owner>>>,
 }
 
 impl ResidentPool {
+    pub fn has_owners(&self) -> bool {
+        !self.owners.lock().expect("resident owners").is_empty()
+    }
+
     pub async fn enable(path: &Path, hub: &str, profile: &mut NodeProfile) -> Result<Self> {
         let config = placement::Config::load(path, profile).await?;
         for project in config.spaces.keys() {
             profile.tags.push(resident_tag(&AgentKind::Codex, project));
+            if config.writable_projects.contains(project) {
+                profile.tags.push(resident_write_tag(project));
+            }
         }
         Ok(Self {
             config,
             hub: hub.into(),
+            otter: false,
             node: profile.node_id.clone(),
             owners: Mutex::default(),
         })
+    }
+
+    /// Only the locally supervised Otter pipe opts into a credential-free
+    /// session. A missing grant on an ordinary connection remains an error.
+    pub async fn enable_otter(path: &Path, profile: &mut NodeProfile) -> Result<Self> {
+        ensure!(
+            profile.node_id.starts_with("orch-loom-")
+                && profile.tags.iter().any(|s| s == "loom-otter-v1")
+                && profile.tags.iter().any(|s| s == "loom-managed-v1"),
+            "invalid Otter resident profile"
+        );
+        let mut pool = Self::enable(path, loom_output::OTTER_SCOPE, profile).await?;
+        pool.otter = true;
+        Ok(pool)
     }
 
     fn claim(
@@ -214,8 +239,16 @@ impl ResidentPool {
             bail!("unsupported resident adapter")
         };
         let mut env = BTreeMap::new();
-        environment::inject_mcp(&mut env, &ctx, inject_mcp_url.as_deref())?;
-        let grant = inbox::Grant::new(&env, task)?;
+        let grant = if self.otter {
+            ensure!(
+                ctx.delegated_mcp_token.is_none() && inject_mcp_url.is_none(),
+                "Otter must not receive MCP authority"
+            );
+            None
+        } else {
+            environment::inject_mcp(&mut env, &ctx, inject_mcp_url.as_deref())?;
+            Some(inbox::Grant::new(&env, task)?)
+        };
         let session = task
             .session
             .as_ref()
@@ -234,8 +267,16 @@ impl ResidentPool {
             bail!("Herdr needs a local workspace")
         };
         let cwd = placement::local_dir(Path::new(workspace_path))?;
+        let writable = task.req.resident_writes();
+        ensure!(
+            !writable || self.config.writable_projects.contains(project),
+            "Herdr write not enabled"
+        );
         let message = if session.turn_count == 0 {
             match role_template {
+                Some(AgentRoleTemplate::Implementer) => format!("[Role: Implementer] Make minimal changes only in this project. Do not delegate.\n\nTask:\n{prompt}"),
+                // The generic investigator template suggests an authenticated CLI.
+                Some(AgentRoleTemplate::Investigator) if self.otter => format!("[Role: Investigator] Diagnose root causes with concrete file/line and runtime evidence. Rank hypotheses by evidence.\n\nTask:\n{prompt}"),
                 Some(role) => format!("{}\n\nTask:\n{}", role.instructions(), prompt),
                 None => prompt.clone(),
             }
@@ -251,8 +292,9 @@ impl ResidentPool {
         let handle = &owner.handle;
         if n > 0 {
             ensure!(
-                slot.as_ref().is_some_and(|s| s.next == n),
-                "stale or skipped Herdr turn"
+                slot.as_ref()
+                    .is_some_and(|s| s.next == n && s.writable == writable && s.cwd == cwd),
+                "stale Herdr turn or changed project policy"
             );
         }
         let work = async {
@@ -276,14 +318,23 @@ impl ResidentPool {
                 ));
                 let mut stream = BufReader::new(stream);
                 let tree = job::Guard::new(terminal.clone())?;
-                let thread =
-                    rpc::initialize(&mut stream, &self.config, &cwd, &terminal.address, &tree.id)
-                        .await?;
+                let thread = rpc::initialize(
+                    &mut stream,
+                    &self.config,
+                    &cwd,
+                    &terminal.address,
+                    &tree.id,
+                    writable,
+                    grant.is_some(),
+                )
+                .await?;
                 *slot = Some(Session {
                     terminal,
                     stream,
                     _tree: tree,
                     thread,
+                    writable,
+                    cwd,
                     next: 0,
                     turns: Default::default(),
                 });

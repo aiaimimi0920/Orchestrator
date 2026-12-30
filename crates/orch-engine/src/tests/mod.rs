@@ -42,6 +42,7 @@ impl NodeSignalSink for NoopSignals {
 #[derive(Default)]
 struct IndexedMemInner {
     nodes: BTreeMap<String, (String, NodeProfile)>,
+    pairing_codes: HashMap<String, u64>,
     looms: Vec<LoomDomainEntry>,
     builds: Option<rusqlite::Connection>,
     tasks: BTreeMap<String, TaskRecord>,
@@ -163,11 +164,15 @@ impl HubStorage for IndexedMemStore {
             .as_ref()
             .map(|_| self as &dyn builds::Store)
     }
-    fn insert_pairing_code(&self, _: &str, _: &str, _: u64) -> Result<(), String> {
+    fn insert_pairing_code(&self, code: &str, _: &str, expires: u64) -> Result<(), String> {
+        self.0
+            .borrow_mut()
+            .pairing_codes
+            .insert(code.into(), expires);
         Ok(())
     }
-    fn consume_pairing_code(&self, _: &str) -> Result<Option<u64>, String> {
-        Ok(Some(u64::MAX))
+    fn consume_pairing_code(&self, code: &str) -> Result<Option<u64>, String> {
+        Ok(self.0.borrow_mut().pairing_codes.remove(code))
     }
     fn get_node_with_token_hash(
         &self,

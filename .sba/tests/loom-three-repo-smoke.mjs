@@ -3,27 +3,31 @@
 //   2. Real Orchestrator (`workerd` AccountHub + BrowserGrant + WASM MCP + live `NACCOUNT_ORCH_BINDING_STATUS=1`)
 //   3. Real Loom (`loom-daemon.exe` subprocesses with DPAPI installation keys, hierarchy filter, outbox & `/receipt` recovery)
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn,execFileSync} from 'node:child_process';
 import {randomBytes,randomUUID} from 'node:crypto';
-import {copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {createServer,request as httpRequest} from 'node:http';
-import {dirname,join,sep} from 'node:path';
+import {dirname,join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
+import {checkOtter,otterTestExecutable} from './loom-smoke-otter.mjs';
 
+const otterTestExe=otterTestExecutable();
+const otterMode=!!otterTestExe || process.argv.includes('--otter-desktop');
 const orchRoot=realpathSync(fileURLToPath(new URL('../../',import.meta.url)));
 const projectsRoot=dirname(orchRoot);
 const loomExeSource=join(projectsRoot,'Loom','target','debug','loom-daemon.exe');
 const naccountServerDir=join(projectsRoot,'NAccount','melody-auth','server');
 const tsxCli=join(naccountServerDir,'node_modules','tsx','dist','cli.mjs');
 const linshiBase='C:/Users/Public/nas_home/AI/GameEditor/linshi';
+const rustc=execFileSync('rustup',['which','rustc'],{encoding:'utf8',windowsHide:true}).trim();
 
 assert.ok(existsSync(loomExeSource),`missing built Loom binary: ${loomExeSource}`);
 assert.ok(existsSync(tsxCli),`missing NAccount tsx runner: ${tsxCli}`);
 
-const smokeBase=join(orchRoot,'target','three-repo-smoke');
+const smokeBase=join(linshiBase,'three-repo-smoke');
 mkdirSync(smokeBase,{recursive:true});
-assert.ok(realpathSync(smokeBase).startsWith(orchRoot+sep));
+assert.equal(realpathSync(smokeBase),smokeBase);
 const home=mkdtempSync(join(smokeBase,'run-'));
 for(const k of Object.keys(process.env)) if(/^(CLOUDFLARE_|CF_API_|WRANGLER_)/i.test(k)) delete process.env[k];
 for(const k of ['HOME','USERPROFILE','APPDATA','LOCALAPPDATA','XDG_CONFIG_HOME','WRANGLER_HOME','TMP','TEMP','TMPDIR']) process.env[k]=home;
@@ -324,80 +328,11 @@ main().catch((err) => { console.error(err); process.exit(1); })
 const children=[];
 let worker,proxyServer,naccountStderr='';
 
-async function spawnLoomDaemon(profileDir,hostName='loom-three-repo-host') {
-  mkdirSync(profileDir,{recursive:true});
-  const exe=join(profileDir,'loom-daemon.exe');
-  if(!existsSync(exe)) copyFileSync(loomExeSource,exe);
-  const daemonPort=await reserveLoopbackPort();
-  const callbackOrigin=`http://127.0.0.1:${daemonPort}`;
-  const adminToken=randomBytes(32).toString('hex');
-  const regRes=await fetch(`${authOrigin}/__test/register-loom-callback`,{
-    method:'POST',
-    headers:{'Content-Type':'application/json','X-Test-Secret':harnessSecret},
-    body:JSON.stringify({callbackUrl:`${callbackOrigin}/v1/naccount/callback`}),
-  });
-  assert.equal(regRes.status,200);
-
-  const manifestDir=join(profileDir,`manifest-${randomUUID()}`);
-  mkdirSync(manifestDir,{recursive:true});
-  const env={
-    SystemRoot:process.env.SystemRoot,
-    WINDIR:process.env.SystemRoot,
-    PATH:join(process.env.SystemRoot,'System32'),
-    COMPUTERNAME:hostName,
-    USERPROFILE:profileDir,
-    HOME:profileDir,
-    APPDATA:profileDir,
-    LOCALAPPDATA:profileDir,
-    TEMP:profileDir,
-    TMP:profileDir,
-    LOOM_DAEMON_HOST:'127.0.0.1',
-    LOOM_DAEMON_PORT:String(daemonPort),
-    LOOM_DAEMON_TOKEN:adminToken,
-    LOOM_CONTROL_PLANE_ROOT:join(profileDir,'control'),
-    LOOM_CONFIGURATION_ROOT:join(profileDir,'config'),
-    LOOM_RUN_STORE_PATH:join(profileDir,'runs.sqlite3'),
-    LOOM_NACCOUNT_CLIENT_ID:loomClientId,
-    LOOM_TEST_NACCOUNT_ISSUER:authOrigin,
-    LOOM_TEST_NACCOUNT_CALLBACK_ORIGIN:callbackOrigin,
-  };
-  const child=spawn(exe,['--manifest-dir',manifestDir],{cwd:profileDir,env,stdio:'ignore',windowsHide:true});
-  children.push(child);
-  const closed=new Promise(resolve=>child.once('close',resolve));
-  const manifestPath=join(manifestDir,'loom.json');
-  for(let i=0;i<200 && !existsSync(manifestPath);i++) {
-    if(child.exitCode!==null) throw Error(`loom-daemon exited early with ${child.exitCode}`);
-    await delay(50);
-  }
-  const manifest=JSON.parse(readFileSync(manifestPath,'utf8'));
-  assert.equal(manifest.transport.baseUrl,callbackOrigin);
-
-  const call=async(path,{method='GET',body,headers={}}={})=>{
-    const res=await fetch(`${callbackOrigin}${path}`,{
-      method,
-      redirect:'manual',
-      headers:{
-        Authorization:`Bearer ${adminToken}`,
-        ...(body!==undefined?{'Content-Type':'application/json'}:{}),
-        ...headers,
-      },
-      body:body===undefined?undefined:JSON.stringify(body),
-      signal:AbortSignal.timeout(15000),
-    });
-    const text=await res.text();
-    let json=null;
-    try {json=text?JSON.parse(text):null;} catch {}
-    return {status:res.status,json,text};
-  };
-
-  const stop=async()=>{
-    if(child.exitCode===null) child.kill();
-    await closed;
-  };
-
-  return {origin:callbackOrigin,adminToken,call,stop};
-}
-
+import {daemonFactory} from './loom-smoke-daemon.mjs';
+import {checkCompute,forwardSockets} from './loom-smoke-compute.mjs';
+import {packageFixture} from './loom-package-fixture.mjs';
+import {startPackageOrigin} from './loom-package-https.mjs';
+let packageServer;
 async function signInLoomViaRealNaccount(daemon,subject) {
   const started=await daemon.call('/v1/naccount/start',{method:'POST',body:{loomBind:true}});
   assert.equal(started.status,200,started.text);
@@ -423,6 +358,14 @@ async function signInLoomViaRealNaccount(daemon,subject) {
 }
 
 try {
+  const packages=packageFixture(orchRoot,home,rustc);
+  packages.otterPairs=0;
+  packageServer=await startPackageOrigin(orchRoot,home,packages);
+  await packages.check(packages.signed,packages.initialDigest);
+  assert.equal(packages.requests,3);assert.equal(packages.transfers,2);
+  packages.requests=packages.transfers=0;
+  const spawnLoomDaemon=daemonFactory({loomExeSource,reserveLoopbackPort,authOrigin,harnessSecret,loomClientId,children,packages});
+  console.log('PASS signed package CLI: real HTTPS manifest, Range 206 and full binary readback');
   // 1. Start real NAccount (`melody-auth`) server.
   const naccountChild=spawn(process.execPath,[tsxCli,'--tsconfig',join(naccountServerDir,'tsconfig.json'),naccountEntry],{
     cwd:naccountServerDir,
@@ -448,7 +391,17 @@ try {
   let dropNextPublishAck=false;
   let publishForwardCount=0;
   let receiptForwardCount=0;
+  let ui=false;
   proxyServer=createServer((req,res)=>{
+    if(req.url.endsWith('/local-pair')) packages.pairs++;
+    if(req.url.endsWith('/otter-pair')) packages.otterPairs++;
+    if(ui) {
+      // Record only fixed stage names and status, never request paths, bodies or credentials.
+      const stage=['otter-pair','pairing/complete','publish'].find(s=>req.url.endsWith('/'+s));
+      const start=Date.now();
+      if(stage) res.once('close',()=>console.log('PC2 Hub:',stage,res.writableFinished?res.statusCode:'closed',Date.now()-start,'ms'));
+    }
+    if(req.url.startsWith('/orch-packages/')) {res.writeHead(404).end();return;}
     const isPublish=req.method==='PUT' && req.url?.endsWith('/publish');
     const isReceipt=req.method==='POST' && req.url?.endsWith('/receipt');
     if(isPublish) publishForwardCount++;
@@ -470,11 +423,20 @@ try {
         return;
       }
       res.writeHead(upRes.statusCode??502,upRes.headers);
+      if(ui && req.url.endsWith('/otter-pair') && upRes.statusCode===409) {
+        let reason='';
+        upRes.on('data',bytes=>{if(reason.length<512) reason+=bytes.subarray(0,512).toString();});
+        upRes.once('end',()=>{
+          const category=['目录无效','目录已过期','请求已使用','已有执行器','目录已变更'].find(s=>reason.includes(s));
+          console.log('PC2 Hub: conflict',category??'unknown');
+        });
+      }
       upRes.pipe(res);
     });
     upstream.on('error',()=>{res.socket?.destroy();});
     req.pipe(upstream);
   });
+  forwardSockets(proxyServer,workerdPort);
   await new Promise((ok,no)=>proxyServer.once('error',no).listen(orchPublicPort,'127.0.0.1',ok));
 
   // 3. Start real Orchestrator `workerd` with live S2S binding status verification + receipt preview enabled!
@@ -626,7 +588,7 @@ try {
 
   // 9. Enroll User B's separate `loom-daemon.exe` and verify strict tenant isolation!
   const profileB=join(home,'loom-profile-b');
-  const loomB=await spawnLoomDaemon(profileB,'studio-host-b');
+  const loomB=await spawnLoomDaemon(profileB,'studio-host-b',{nativeLan:process.argv.includes('--otter-lan')});
   await signInLoomViaRealNaccount(loomB,'owner-b');
   const enrolledB=await loomB.call('/v1/orch-uplink/enroll',{
     method:'POST',
@@ -708,17 +670,23 @@ try {
   assert.equal(resB.catalogState,'valid');
   assert.equal(resB.loomId,loomIdB);
 
+  const exercise=otterMode?checkOtter:checkCompute;
+  ui=process.argv.includes('--otter-desktop') || process.argv.includes('--otter-native-ui');
+  await exercise({otterTestExe,daemon:loomB,user:browserB,orchOrigin,orchRoot,home,children,packages,rustc,cache:join(profileB,'control','orch-compute'),restart:async current=>{
+    await current.stop();return spawnLoomDaemon(profileB,'studio-host-b');
+  }});
   await loomA.stop();
   await loomB.stop();
   console.log('PASS three-repo smoke: real loom-daemon.exe <-> real NAccount (melody-auth SQLite 0001..0056) <-> real Orchestrator workerd (AccountHub + MCP + S2S revocation tombstone)');
 } catch(e) {
-  if(naccountStderr) console.error('--- NAccount stderr ---\n'+naccountStderr);
+  if(!otterMode && naccountStderr) console.error('--- NAccount stderr ---\n'+naccountStderr);
   throw e;
 } finally {
   for(const c of children) {
     try {if(c.exitCode===null) c.kill();} catch {}
   }
   try {await worker?.stop();} catch {}
+  if(packageServer) await new Promise(done=>packageServer.close(done));
   try {if(proxyServer) await new Promise(done=>proxyServer.close(done));} catch {}
   await delay(150);
   try {rmSync(naccountTempDir,{recursive:true,force:true});} catch {}

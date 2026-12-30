@@ -104,6 +104,10 @@ enum Admin {
     Probe {
         id: String,
     },
+    PairLoom {
+        id: String,
+        epoch: String,
+    },
     ProbeLoom {
         id: String,
         epoch: String,
@@ -209,6 +213,7 @@ impl Service<'_> {
             } => self.add(provider, name, environment),
             Admin::Probe { id } if !id.starts_with("loom-") => self.probe(&id),
             Admin::Probe { .. } => Err(INVALID.into()),
+            Admin::PairLoom { id, epoch } => self.pair_loom(&id, &epoch),
             Admin::ProbeLoom { id, epoch } => self.probe_loom(&id, &epoch),
             Admin::Configure { id, policy } => self.configure(&id, policy),
             Admin::Enable { id, enabled } => {

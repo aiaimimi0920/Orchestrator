@@ -6,29 +6,42 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 const [root,...args]=process.argv.slice(2);
 const send=v=>process.stdout.write(JSON.stringify(v)+'\n');
+if (!existsSync(join(root,'fixture.json'))) {
+  writeFileSync(join(root,'premature-launch'),'1');
+  throw Error('control launched before project isolation checks');
+}
 const {session,hc,cwd,core}=JSON.parse(readFileSync(join(root,'fixture.json'),'utf8'));
 const expected=['--no-daemon','--sandbox','read-only','--ask-for-approval','never','app-server','--stdio'];
+function assertPrivateAdapter() {
+  assert.ok(!Object.keys(process.env).some(k=>k.toUpperCase().startsWith('ORCH_')));
+  assert.equal(process.env.HC_SESSION,undefined);
+  assert.equal(process.env.FIXTURE_SECRET,undefined);
+  assert.equal(process.env.CODEX_HOME,join(root,'private-home'));
+}
 if (args.includes('--help')) {
   assert.deepEqual(args,[...expected,'--help']);
+  assertPrivateAdapter();
+  assert.equal(process.cwd(),process.env.CODEX_HOME);
   console.log('--stdio');
 } else if (args[0]==='ls') {
   assert.equal(process.env.HC_SESSION,session);
   const control=(...args)=>JSON.parse(execFileSync(hc,[...args,'--json'],{encoding:'utf8',windowsHide:true,timeout:5000}));
   assert.equal(control('server','status').core.id,core);
+  const replacement=join(root,'changed-pane-tab');
+  const replacedTab=existsSync(replacement)?readFileSync(replacement,'utf8'):null;
   const tabs=control('ls').terminals.map(t=>{
     const term=control('get',t.address);
-    return {id:term.labels['herdr.tab'],terminals:[{
-      terminal:existsSync(join(root,'wrong-pane'))?'t999999':t.address,pane:'pn1'
+    const id=term.labels['herdr.tab'];
+    if (id===replacedTab) writeFileSync(join(root,'changed-pane-seen'),t.address);
+    return {id,terminals:[{
+      terminal:existsSync(join(root,'wrong-pane'))?'t999999':t.address,pane:id===replacedTab?'pn2':'pn1'
     }]};
   });
   send({spaces:[{id:'spdemo',machine:null,folder:existsSync(join(root,'wrong-folder'))?root:cwd,tabs}]});
 } else {
   assert.deepEqual(args,expected);
-  assert.ok(!Object.keys(process.env).some(k=>k.toUpperCase().startsWith('ORCH_')));
-  assert.equal(process.env.HC_SESSION,undefined);
-  assert.equal(process.env.FIXTURE_SECRET,undefined);
+  assertPrivateAdapter();
   assert.equal(process.cwd(),cwd);
-  assert.equal(process.env.CODEX_HOME,join(root,'private-home'));
   function descendant(phase) {
     // No inherited streams or shutdown handler. This independent sleeper
     // cannot die merely because its parent lost its stdio connection.
@@ -37,7 +50,8 @@ if (args.includes('--help')) {
     writeFileSync(join(root,phase+'.pid'),String(child.pid),{flag:'wx'});
     child.unref();
   }
-  let n=0, threadId='session-'+process.pid;
+  const model='gpt-6.1-sol';
+  let n=0, threadId='session-'+process.pid, catalogSeen=false;
   const complete=status=>send({method:'turn/completed',params:{threadId,turn:{id:'turn-'+n,status,error:null}}});
   const answer=()=>{
     send({method:'item/completed',params:{threadId,turnId:'turn-'+n,item:{type:'agentMessage',phase:'final_answer',text:'private answer '+n}}});
@@ -51,13 +65,19 @@ if (args.includes('--help')) {
       send({id,result:{userAgent:'test'}});
     }
     else if(method==='initialized') continue;
+    else if(method==='model/list') {
+      catalogSeen=true;
+      send({id,result:{data:[{id:model,model,hidden:false}],nextCursor:null}});
+    }
     else if(method==='thread/start') {
+      assert.ok(catalogSeen,'model/list must precede thread/start');
+      assert.equal(params.model,model);
       assert.equal(params.approvalPolicy,'never');
       assert.equal(params.sandbox,'read-only');
       assert.equal(params.cwd,cwd);
       assert.equal(params.ephemeral,true);
       assert.equal(params.dynamicTools[0].name,'orch_ask');
-      send({id,result:{thread:{id:threadId,ephemeral:true},cwd,approvalPolicy:'never',
+      send({id,result:{thread:{id:threadId,ephemeral:true},cwd,model,approvalPolicy:'never',
         sandbox:{type:existsSync(join(root,'bad-sandbox'))?'workspaceWrite':'readOnly',networkAccess:false}}});
     } else if (method==='turn/start'){
       n++;

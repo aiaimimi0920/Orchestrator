@@ -96,6 +96,9 @@ pub enum HubToNodeFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         latest_upload_url: Option<String>,
     },
+    LoomDrainAck {
+        idle: bool,
+    },
     Ping {
         ts_ms: u64,
     },
@@ -114,6 +117,7 @@ impl std::fmt::Debug for HubToNodeFrame {
             Self::InterruptTask { .. } => "InterruptTask",
             Self::StageWorkspaceSnapshot { .. } => "StageWorkspaceSnapshot",
             Self::Ping { .. } => "Ping",
+            Self::LoomDrainAck { .. } => "LoomDrainAck",
         })
     }
 }
@@ -128,6 +132,8 @@ pub struct LogBatchEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeToHubFrame {
+    LoomDrain,
+    LoomResume,
     Authenticate {
         #[serde(default)]
         attempt_version: u16,

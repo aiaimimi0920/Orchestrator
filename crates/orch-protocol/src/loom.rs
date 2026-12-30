@@ -93,6 +93,9 @@ pub struct LoomHostConnectionDescriptor {
 #[serde(rename_all = "camelCase")]
 pub struct LoomHostResource {
     pub host_id: String,
+    /// Public fingerprint of this managed Otter grant, not a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_epoch: Option<String>,
     pub identity_scope: LoomHostIdentityScope,
     pub name: String,
     pub kind: String,
@@ -259,6 +262,7 @@ impl LoomDevicesHierarchyV3 {
             }
             hosts.push(LoomHostResource {
                 host_id,
+                compute_epoch: None,
                 identity_scope,
                 name,
                 kind,

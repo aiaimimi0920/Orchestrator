@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use orch_node::{
     check_application_health, compute_reconnect_delay_ms, optional_env, resolve_node_token,
-    run_node_session_with_residents, try_discover_node_profile, NodeAgentConfig,
+    run_supervised_session, try_discover_node_profile, NodeAgentConfig,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +16,14 @@ async fn main() -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("invalid argument encoding"))
         })
         .collect::<Result<_>>()?;
+    // Never let the cloud launcher consume a line or ordinary credential
+    // discovery run when the owner requested the local pipe protocol.
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--otter-managed" | "--otter-probe"))
+    {
+        return orch_node::run_otter(&args).await;
+    }
     if matches!(args.get(..2), Some([flag, value]) if flag == "--cloud-network" && value == "-") {
         use std::io::{BufRead, Read};
         let mut data = Vec::new();
@@ -29,6 +37,17 @@ async fn main() -> Result<()> {
 }
 
 async fn run(args: &[String]) -> Result<()> {
+    if matches!(args, [mode] if mode == "--loom-probe") {
+        println!(
+            "orch.loom-node.v1 {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        return Ok(());
+    }
+    // The daemon owns the write end. EOF also covers a crash, not just an explicit stop.
+    let managed = args.first().is_some_and(|s| s == "--loom-managed");
+    let args = if managed { &args[1..] } else { args };
     if args.first().is_some_and(|s| s == "--inspect-scratch") {
         let [_, root, hub_flag, hub, id_flag, node] = args else {
             anyhow::bail!("usage: --inspect-scratch <absolute-path> --hub <url> --node-id <id>");
@@ -176,6 +195,16 @@ async fn run(args: &[String]) -> Result<()> {
         projects_root.as_deref(),
         apps_dir.as_deref(),
     )?;
+    if managed {
+        anyhow::ensure!(
+            node_token.is_none()
+                && projects_root.is_some()
+                && apps_dir.is_none()
+                && lan_sources.is_empty(),
+            "invalid managed Loom profile"
+        );
+        orch_node::restrict_managed_profile(&mut profile)?;
+    }
     for (project, source) in lan_sources {
         orch_drivers::validate_lan_git_source(source)?;
         let ws = profile
@@ -187,10 +216,22 @@ async fn run(args: &[String]) -> Result<()> {
         ws.lan_git_url = Some(source.to_owned());
     }
 
+    // The supervisor consumes only these fixed stages, never diagnostics from
+    // a config file, credential store, adapter or remote authentication reply.
+    let startup_failed = |stage: &str, id: &str| {
+        if managed {
+            println!(
+                "{}",
+                serde_json::json!({"event":"node_start_failed","node_id":id,"stage":stage})
+            );
+        }
+    };
     #[cfg(windows)]
     let residents = match herdr_config {
         Some(path) => Some(Arc::new(
-            orch_drivers::herdr::ResidentPool::enable(&path, &hub_url, &mut profile).await?,
+            orch_drivers::herdr::ResidentPool::enable(&path, &hub_url, &mut profile)
+                .await
+                .inspect_err(|_| startup_failed("herdr", &profile.node_id))?,
         )),
         None => None,
     };
@@ -202,8 +243,9 @@ async fn run(args: &[String]) -> Result<()> {
 
     check_application_health(&mut profile, &generic_apps).await?;
     let pairing = pair_code.is_some();
-    let resolved_token =
-        resolve_node_token(&hub_url, &profile, &state_file, node_token, pair_code).await?;
+    let resolved_token = resolve_node_token(&hub_url, &profile, &state_file, node_token, pair_code)
+        .await
+        .inspect_err(|_| startup_failed("credentials", &profile.node_id))?;
     if pairing {
         println!(
             "{}",
@@ -222,6 +264,22 @@ async fn run(args: &[String]) -> Result<()> {
 
     let mut attempt = 0u32;
     let (stop, mut shutdown) = tokio::sync::watch::channel(false);
+    let (updates, mut drain) = tokio::sync::mpsc::channel(1);
+    if managed {
+        let owner = stop.clone();
+        std::thread::Builder::new()
+            .name("loom-owner".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut byte = [0];
+                while matches!(std::io::stdin().read(&mut byte), Ok(1)) && byte == [b'U'] {
+                    if updates.blocking_send(()).is_err() {
+                        break;
+                    }
+                }
+                let _ = owner.send(true);
+            })?;
+    }
     tokio::spawn(async move {
         match tokio::signal::ctrl_c().await {
             Ok(()) => eprintln!("orch-node received Ctrl+C; draining tasks."),
@@ -232,7 +290,11 @@ async fn run(args: &[String]) -> Result<()> {
     loop {
         let connected_at = Instant::now();
         let session_res =
-            run_node_session_with_residents(cfg.clone(), shutdown.clone(), residents.clone()).await;
+            run_supervised_session(cfg.clone(), shutdown.clone(), residents.clone(), &mut drain)
+                .await;
+        if managed {
+            println!("{}", serde_json::json!({"event":"node_disconnected"}));
+        }
         if *shutdown.borrow() {
             return session_res;
         }

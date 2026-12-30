@@ -9,7 +9,7 @@ use tokio::time::{timeout_at, Instant};
 const CAPACITY: usize = 24;
 const RESERVED: usize = 16;
 const WRITE_BUDGET: Duration = Duration::from_secs(10);
-type Queued = (Instant, NodeToHubFrame);
+pub(super) type Queued = (Instant, NodeToHubFrame);
 
 #[derive(Clone)]
 pub(super) struct Outbound(mpsc::Sender<Queued>);
@@ -24,7 +24,7 @@ impl Outbound {
         self.0
             .send((Instant::now() + WRITE_BUDGET, frame))
             .await
-            .map_err(|_| anyhow::anyhow!("WebSocket writer stopped"))
+            .map_err(|_| anyhow::anyhow!("node writer stopped"))
     }
 
     pub fn pong(&self, ts_ms: u64) -> Result<()> {
@@ -34,7 +34,7 @@ impl Outbound {
                 Instant::now() + WRITE_BUDGET,
                 NodeToHubFrame::Pong { ts_ms },
             ))
-            .map_err(|_| anyhow::anyhow!("WebSocket control queue unavailable"))
+            .map_err(|_| anyhow::anyhow!("node control queue unavailable"))
     }
 
     fn try_logs(&self, frame: NodeToHubFrame) -> bool {

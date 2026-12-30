@@ -3,13 +3,14 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-const source = readFileSync(new URL('../../apps/web/src/resources.js', import.meta.url), 'utf8');
+const source = ['resources','cloud-ops'].map(name=>readFileSync(new URL(`../../apps/web/src/${name}.js`, import.meta.url),'utf8')).join('\n');
 function ui({ mode = 'naccount', page = 'resources', looms = [], resourcesById = {}, failure, resourceFailure } = {}) {
   const markup = new Map(), visibility = new Map(), calls = [];
-  const select = { value: '' }, state = { mode, page, tab: 'nodes', account: mode === 'naccount' ? { workspace: 'workspace-A' } : null, nodes: [] };
+  const select = { value: '', dataset:{} }, state = { mode, page, tab: 'nodes', account: mode === 'naccount' ? { workspace: 'workspace-A' } : null, nodes: [] };
   const context = {
     state,
     $: () => select,
+    val: id=>id==='task-kind'?'build_test':select.value,
     html: (id, value) => markup.set(id, value),
     show: (id, value) => visibility.set(id, value),
     text: () => {},
@@ -38,6 +39,7 @@ test('Native does not request Loom API and composer never uses registered Looms 
   assert.deepEqual(native.calls, ['/v1/nodes']); assert.equal(native.visibility.get('looms-section'), false);
   const compose = ui({ page: 'compose', looms: [{ loomId: 'registered-only' }] }); await compose.refresh();
   assert.deepEqual(compose.calls, ['/v1/nodes']); assert.doesNotMatch(compose.markup.get('task-pinned-node'), /registered-only/);
+  assert.equal(compose.visibility.get('loom-output-field'),false);
 });
 test('registration-only view escapes labels and does not claim online/execution', async () => {
   const view = ui({ looms: [{ loomId: 'loom-test', label: '<script>', lastEnrolledAt: 1 }] });

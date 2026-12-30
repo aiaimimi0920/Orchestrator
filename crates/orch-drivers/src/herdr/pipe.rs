@@ -34,19 +34,57 @@ impl Host {
     }
 }
 
-pub(super) const CODEX_ARGS: [&str; 7] = [
-    "--no-daemon",
-    "--sandbox",
-    "read-only",
-    "--ask-for-approval",
-    "never",
-    "app-server",
-    "--stdio",
-];
+pub(super) fn sandbox_name(writable: bool) -> &'static str {
+    if writable {
+        "workspace-write"
+    } else {
+        "read-only"
+    }
+}
+
+// Neither the node's preflight nor the Core's resident host may inherit a
+// supervisor's provider credentials, parent session or ordinary Codex home.
+pub(super) fn codex_command(exe: &str, home: &str, writable: bool) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(exe);
+    command.env_clear();
+    for k in [
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "SYSTEMDRIVE",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "USERNAME",
+        "USERDOMAIN",
+    ] {
+        if let Some(v) = std::env::var_os(k) {
+            command.env(k, v);
+        }
+    }
+    command.env("CODEX_HOME", home).args([
+        "--no-daemon",
+        "--sandbox",
+        sandbox_name(writable),
+        "--ask-for-approval",
+        "never",
+        "app-server",
+        "--stdio",
+    ]);
+    command
+}
 
 pub const PROGRESS: [&str; 5] = [
     "[Orchestrator] Verifying project and visible pane",
-    "[Orchestrator] Starting read-only session",
+    "[Orchestrator] Starting approved session",
     "[Orchestrator] Turn running",
     "[Orchestrator] Interrupt requested",
     "[Orchestrator] Turn ended; check private receipt",
@@ -146,6 +184,9 @@ pub async fn run_host(server_pid: u32, id: &str) -> Result<()> {
     )
     .await??;
     let exe = hello["codex"].as_str().context("missing adapter")?;
+    let writable = hello["writable"]
+        .as_bool()
+        .context("missing resident policy")?;
     let home = hello["codex_home"]
         .as_str()
         .context("missing private Codex home")?;
@@ -164,41 +205,12 @@ pub async fn run_host(server_pid: u32, id: &str) -> Result<()> {
     )?;
     send(&mut writer, &json!({"contained":true})).await?;
     println!("{}", PROGRESS[1]);
-    let mut command = tokio::process::Command::new(exe);
-    // The Core may have been started by a different supervisor. In particular
-    // it must not choose the resident's provider credentials or parent session.
-    command.env_clear();
-    for k in [
-        "PATH",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "SYSTEMDRIVE",
-        "TEMP",
-        "TMP",
-        "USERPROFILE",
-        "HOME",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMDATA",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "USERNAME",
-        "USERDOMAIN",
-    ] {
-        if let Some(v) = std::env::var_os(k) {
-            command.env(k, v);
-        }
-    }
-    command
-        .env("CODEX_HOME", home)
-        .args(CODEX_ARGS)
+    let mut child = codex_command(exe, home, writable)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn()?;
+        .kill_on_drop(true)
+        .spawn()?;
     let input = child.stdin.take().unwrap();
     let output = BufReader::new(child.stdout.take().unwrap());
     // Each direction is bounded by the kernel pipe. Never route an agent's

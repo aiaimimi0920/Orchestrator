@@ -137,6 +137,12 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
     /// Hosts check socket ownership before entering this synchronous mutation.
     pub fn handle_node_frame(&self, caller: &str, frame: NodeToHubFrame) -> Result<(), String> {
         match frame {
+            NodeToHubFrame::LoomDrain if caller.starts_with("orch-loom-") => {
+                self.drain_loom(caller)
+            }
+            NodeToHubFrame::LoomResume if caller.starts_with("orch-loom-") => {
+                self.resume_loom(caller)
+            }
             NodeToHubFrame::Heartbeat {
                 node_id,
                 metrics,

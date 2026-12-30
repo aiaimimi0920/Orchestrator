@@ -1,6 +1,7 @@
 use super::*;
 use pipe::{receive, send};
 use std::collections::VecDeque;
+mod models;
 type Wire = BufReader<NamedPipeServer>;
 
 async fn call(stream: &mut Wire, id: u64, method: &str, params: Value) -> Result<Value> {
@@ -29,16 +30,60 @@ async fn call(stream: &mut Wire, id: u64, method: &str, params: Value) -> Result
     }
 }
 
+// The cwd is implicit. Do not grant extra roots (including TEMP), network
+// access or a broader policy when continuing a previously approved turn.
+fn sandbox(writable: bool) -> Value {
+    if writable {
+        json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,
+            "excludeTmpdirEnvVar":true,"excludeSlashTmp":true})
+    } else {
+        json!({"type":"readOnly","networkAccess":false})
+    }
+}
+
+fn thread_params(cwd: &Path, writable: bool, model: &str, can_ask: bool) -> Value {
+    let mut instructions = if writable {
+        String::from("Implement only the approved task in this project. Do not start other agents, publish, or deploy.")
+    } else {
+        String::from("Read-only review. Do not start other agents.")
+    };
+    let tools = if can_ask {
+        instructions
+            .push_str(" If operator input is needed, use orch_ask once, then finish the turn.");
+        json!([{"type":"function","name":"orch_ask",
+            "description":"Ask this task's operator a question, then finish this turn.",
+            "inputSchema":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":false}}])
+    } else {
+        instructions.push_str(
+            " Do not contact the Hub or run orch-cli. Report any blockers in your final answer.",
+        );
+        json!([])
+    };
+    let mut params = json!({
+        "model":model,"allowProviderModelFallback":false,
+        "cwd":cwd,"ephemeral":true,"sandbox":pipe::sandbox_name(writable),"approvalPolicy":"never",
+        "config":{"mcp_servers":{},"features.multi_agent":false},
+        "developerInstructions":instructions,"dynamicTools":tools
+    });
+    if writable {
+        params["config"]["sandbox_workspace_write"] = json!({"writable_roots":[],"network_access":false,
+            "exclude_tmpdir_env_var":true,"exclude_slash_tmp":true});
+    }
+    params
+}
+
 pub(super) async fn initialize(
     stream: &mut Wire,
     config: &placement::Config,
     cwd: &Path,
     address: &str,
     job: &str,
+    writable: bool,
+    can_ask: bool,
 ) -> Result<String> {
     send(
         stream.get_mut(),
-        &json!({"codex":config.codex,"codex_home":config.codex_home,"address":address,"job":job}),
+        &json!({"codex":config.codex,"codex_home":config.codex_home,"address":address,"job":job,"writable":writable}),
     )
     .await?;
     ensure!(
@@ -56,24 +101,24 @@ pub(super) async fn initialize(
     )
     .await?;
     send(stream.get_mut(), &json!({"method":"initialized"})).await?;
-    let response=call(stream,2,"thread/start",json!({
-        "cwd":cwd,"ephemeral":true,"sandbox":"read-only","approvalPolicy":"never",
-        "config":{"mcp_servers":{},"features.multi_agent":false},
-        "developerInstructions":"Read-only review. Do not start other agents. If operator input is needed, use orch_ask once, then finish the turn.",
-        "dynamicTools":[{"type":"function","name":"orch_ask",
-            "description":"Ask this task's operator a question, then finish this turn.",
-            "inputSchema":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":false}}]
-    })).await?;
+    let model = models::select(stream).await?;
+    let response = call(
+        stream,
+        2,
+        "thread/start",
+        thread_params(cwd, writable, model, can_ask),
+    )
+    .await?;
     let result = &response["result"];
+    ensure!(result["model"] == model, "resident model not confirmed");
     ensure!(
-        result["sandbox"]["type"] == "readOnly"
-            && result["sandbox"]["networkAccess"] == false
+        result["sandbox"] == sandbox(writable)
             && result["approvalPolicy"] == "never"
             && result["thread"]["ephemeral"] == true
             && placement::local_dir(Path::new(
                 result["cwd"].as_str().context("missing resident cwd")?
             ))? == cwd,
-        "read-only resident policy or project not confirmed"
+        "approved resident policy or project not confirmed"
     );
     Ok(result["thread"]["id"]
         .as_str()
@@ -138,12 +183,13 @@ async fn start(
     id: u64,
     thread: &str,
     message: &str,
+    writable: bool,
 ) -> Result<(String, VecDeque<Value>)> {
     send(
         stream.get_mut(),
         &json!({"id":id,"method":"turn/start","params":{
                 "threadId":thread,"input":[{"type":"text","text":message,"text_elements":[]}],
-                "approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":false}
+                "approvalPolicy":"never","sandboxPolicy":sandbox(writable)
         }}),
     )
     .await?;
@@ -194,7 +240,7 @@ pub(super) async fn turn(
     n: u32,
     message: &str,
     handle: &str,
-    mut grant: inbox::Grant<'_>,
+    mut grant: Option<inbox::Grant<'_>>,
     interrupt: &mut Option<watch::Receiver<bool>>,
 ) -> Result<ExecutionOutcome> {
     let stream = &mut session.stream;
@@ -204,7 +250,7 @@ pub(super) async fn turn(
         session.turns.len() < 1024,
         "Herdr session turn limit reached"
     );
-    let (turn, mut early) = start(stream, id, thread, message).await?;
+    let (turn, mut early) = start(stream, id, thread, message, session.writable).await?;
     ensure!(session.turns.insert(turn.clone()), "reused Herdr turn id");
     let mut requested = false;
     let mut acknowledged = false;
@@ -228,6 +274,7 @@ pub(super) async fn turn(
         let params = &msg["params"];
         match msg["method"].as_str() {
             Some("item/tool/call") => {
+                let grant = grant.as_mut().context("resident tools disabled")?;
                 ensure!(
                     (msg["id"].is_number() || msg["id"].is_string())
                         && params["threadId"] == *thread
@@ -294,6 +341,46 @@ pub(super) async fn turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_write_never_adds_extra_roots_or_network() {
+        let cwd = Path::new("C:/demo");
+        assert_eq!(
+            thread_params(cwd, false, "chosen", true)["sandbox"],
+            "read-only"
+        );
+        assert_eq!(
+            sandbox(false),
+            json!({"type":"readOnly","networkAccess":false})
+        );
+        let write = thread_params(cwd, true, "chosen", true);
+        assert_eq!(write["model"], "chosen");
+        assert_eq!(write["allowProviderModelFallback"], false);
+        assert_eq!(write["sandbox"], "workspace-write");
+        assert_eq!(write["approvalPolicy"], "never");
+        assert_eq!(
+            write["config"]["sandbox_workspace_write"]["writable_roots"],
+            json!([])
+        );
+        assert_eq!(
+            sandbox(true),
+            json!({"type":"workspaceWrite","networkAccess":false,
+            "writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true})
+        );
+    }
+    #[test]
+    fn otter_has_no_dynamic_ask_tool_or_mcp_endpoint() {
+        for writable in [false, true] {
+            let cwd = Path::new("C:/demo");
+            let managed = thread_params(cwd, writable, "chosen", false);
+            let ordinary = thread_params(cwd, writable, "chosen", true);
+            assert_eq!(managed["sandbox"], ordinary["sandbox"]);
+            assert_eq!(managed["config"], ordinary["config"]);
+            assert_eq!(managed["config"]["mcp_servers"], json!({}));
+            assert_eq!(managed["dynamicTools"], json!([]));
+            assert!(!managed.to_string().contains("orch_ask"));
+            assert_eq!(ordinary["dynamicTools"][0]["name"], "orch_ask");
+        }
+    }
     #[test]
     fn only_a_correlated_current_turn_can_succeed_or_pause() {
         let mut done = json!({"threadId":"s","turn":{"id":"b","status":"completed","error":null}});

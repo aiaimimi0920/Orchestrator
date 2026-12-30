@@ -2,7 +2,7 @@ use super::*;
 use futures_util::SinkExt;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-type Socket = futures_util::future::Either<
+pub(super) type Socket = futures_util::future::Either<
     WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     WebSocketStream<reqwest::Upgraded>,
 >;
@@ -119,20 +119,33 @@ pub(super) async fn connect(
         result = tokio::time::timeout(Duration::from_secs(12), authenticate(&mut socket,cfg)) =>
             result.context("Hub Welcome timed out")??,
     }
+    if cfg.node_id.starts_with("orch-loom-")
+        && cfg.profile.tags.iter().any(|tag| tag == "loom-managed-v1")
+    {
+        println!("{}", connected_event(cfg));
+    }
     Ok(Some(socket))
+}
+
+pub(super) fn connected_event(cfg: &NodeAgentConfig) -> serde_json::Value {
+    serde_json::json!({"event":"node_connected","node_id":cfg.node_id,"drain":1,
+        "herdr":cfg.profile.tags.iter().any(|t| t.starts_with("herdr:v1:"))})
+}
+
+pub(super) fn first_frame(cfg: &NodeAgentConfig) -> NodeToHubFrame {
+    NodeToHubFrame::Authenticate {
+        attempt_version: TASK_ATTEMPT_VERSION,
+        node_id: cfg.node_id.clone(),
+        node_token: cfg.node_token.clone(),
+        profile: Box::new(cfg.profile.clone()),
+    }
 }
 
 // Until the Hub confirms this exact node, never start heartbeats or accept a
 // command. After Welcome, 4001 can also mean a rejected application frame.
 async fn authenticate(socket: &mut Socket, cfg: &NodeAgentConfig) -> Result<()> {
-    let frame = NodeToHubFrame::Authenticate {
-        attempt_version: TASK_ATTEMPT_VERSION,
-        node_id: cfg.node_id.clone(),
-        node_token: cfg.node_token.clone(),
-        profile: Box::new(cfg.profile.clone()),
-    };
     socket
-        .send(Message::Text(serde_json::to_string(&frame)?))
+        .send(Message::Text(serde_json::to_string(&first_frame(cfg))?))
         .await?;
     while let Some(msg) = socket.next().await {
         match msg? {

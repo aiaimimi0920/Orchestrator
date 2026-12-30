@@ -58,6 +58,21 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         // Do not write an approval event for a route we already know is
         // impossible. Storage faults are not malformed operator requests.
         let nodes = self.storage.list_nodes(false).map_err(|_| Storage)?;
+        // Offline profiles retain their projects. Do not let the ordinary FIFO
+        // turn a revoked approval into work for a future connection.
+        if let Some(id) = rec
+            .req
+            .pinned_node_id
+            .as_deref()
+            .filter(|id| id.starts_with("orch-loom-"))
+        {
+            let node = nodes.iter().find(|node| node.node_id == id);
+            if let Err(reason) = self.check_loom_delivery(&rec, node) {
+                self.fail_preparation(&mut rec, now, reason)
+                    .map_err(|_| Uncertain)?;
+                return Ok(rec);
+            }
+        }
         let route = self
             .select_route_for_nodes(&nodes, &rec, &[])
             .map_err(Invalid)?;

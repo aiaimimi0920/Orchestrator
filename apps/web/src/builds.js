@@ -376,10 +376,33 @@ async function downloadBuild(id,op,current) {
 }
 async function buildAction(id,op) {
   const rev=state.rev,current=()=>rev===state.rev;
-  if(op==='probe_loom') {
+  if(op==='probe_loom' || op==='pair_loom' || op==='otter_compute') {
     const {nodes,looms}=state.builds;
     const unit=Array.isArray(looms)&&deviceUnits(nodes,looms.map(loomSource)).find(u=>u.target?.id===id);
     if(!unit?.target?.available || !unit.verified || unit.status==='busy' || unit.resource?.queued) validation('设备状态已变化，请刷新。');
+    if(op!=='probe_loom') {
+      const {base}=cloudEndpoint(),{epoch,node_id,compute_until,host_id}=unit.target;
+      if(state.mode!=='naccount'||!/^orch-loom-[a-f0-9]{64}$/.test(node_id)||!(compute_until>Date.now())) validation('设备目录已过期，请刷新。');
+      const otter=op==='otter_compute',managed=unit.raw.isLocal===true || otter;
+      if(otter && (unit.raw.isLocal!==false || !unit.raw.apps.some(a=>a.appId==='otter' && a.connected===true) ||
+        typeof host_id!=='string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(host_id))) validation('请核对 Loom 中的 Otter 设备及连接。');
+      const r=managed?null:await buildPost(op,id,{epoch});
+      if(!current() || state.page!=='pool') return;
+      if(!managed && (r?.node_id!==node_id || !/^orch_loom_[a-f0-9]{48}$/.test(r.pairing_code) || !Number.isSafeInteger(r.expires_at_ms) || r.expires_at_ms<=Date.now())) validation('配对回执无效。');
+      $('build-provider').value='loom'; syncEnrollmentProvider(); $('build-provider').disabled=true;
+      $('pool-loom-device').value=unit.key; $('pool-loom-device').disabled=true;
+      if(managed) {
+        text('loom-executor-name',otter?'在 Loom 主机上：设置 → 网络 → Orch 本机计算 → Otter 设备计算':`「${unit.name}」Loom 设置 → 网络 → Orch 本机计算`);
+        text('loom-command',otter?`loom orch otter-enable "${host_id}"`:'loom orch enable "<项目父目录>"');
+      } else {
+        text('loom-executor-name',`仅在「${unit.name}」运行，替换目录路径`);
+        text('loom-command',`orch-node --hub "${base}" --node-id ${node_id} --projects-root "<项目父目录>" --state-file "<私有状态目录>/${node_id}.json" --pair-code -`);
+        text('loom-pair-secret',r.pairing_code); text('loom-pair-expiry',`通过标准输入提供配对码 · 到期 ${dateTime(r.expires_at_ms)}`);
+        show('loom-pair-output',true);
+      }
+      show('loom-executor',true); $('pool-enroll').showModal();
+      return;
+    }
     if(!await confirmAction('编译探测',`${unit.env} · ${unit.name}：生成 Rust 探测脚本，需在指定设备手动运行。`)||!current()) return;
     const job=await buildPost(op,id,{epoch:unit.target.epoch});
     if(!current()) return;

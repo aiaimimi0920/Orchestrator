@@ -61,9 +61,15 @@ test('disabled by default; wrong authority, subject, audience, freshness or nonc
 
 test('disconnect, abort deadline and late delivery never create a tombstone or cache a positive decision',async t=>{
   const f=open();t.after(()=>f.db.close());f.register();
+  // Keep the real AbortController timer. CPU contention during async signature
+  // verification must not also advance the independent receipt-expiry case.
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
   let answer=req=>proof(req),deliver,signal;
   const a=f.audit((req,s)=>answer(req,s),{timeoutMs:100});
   assert.equal((await a.check(id)).observation,'active_observed');
+  answer=req=>{const late=proof(req,{status:'revoked',bindingVersion:2});now+=100;return late;};
+  assert.equal((await a.check(id)).reason,'expired');
   answer=()=>{throw Error('fixture disconnected');};
   assert.equal((await a.check(id)).reason,'unavailable');
   answer=(req,s)=>new Promise(resolve=>{signal=s;deliver=()=>resolve(proof(req,{status:'revoked',bindingVersion:2}));});

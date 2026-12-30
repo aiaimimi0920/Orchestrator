@@ -22,12 +22,13 @@ export function decodeBase64(value,size,url=false) {
   } catch {return null;}
 }
 const HEX_TABLE=Array.from({length:256},(_,i)=>i.toString(16).padStart(2,'0'));
-export async function loomIdForKey(rawKeyBytes) {
-  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',rawKeyBytes));
-  let out='loom-';
+export async function sha256Hex(bytes) {
+  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+  let out='';
   for(let i=0;i<hash.length;i++) out+=HEX_TABLE[hash[i]];
   return out;
 }
+export const loomIdForKey=async rawKeyBytes=>'loom-'+await sha256Hex(rawKeyBytes);
 export const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 export const digest = async value => base64url(await crypto.subtle.digest('SHA-256',encoder.encode(value)));
 export const validHandle = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);

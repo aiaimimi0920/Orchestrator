@@ -6,7 +6,7 @@
 
 - 使用本机受信运行账号、同一用户可打开的 Herdr Core 与 App、已存在的本机项目 Space；不支持 SSH、代理 Core 或无人值守服务桌面。Space 的文件夹必须是节点声明的主工作区，不提供自动挪动或接管已有终端。
 - 准备专用的 Codex 运行目录，不能与所有已声明项目、日常 `CODEX_HOME`、`.codex` 或 `.codex-gd` 交叠。由运维限制 ACL、审核目录内的登录、配置、扩展和本机策略，不从日常配置复制凭据。适配器只传递系统/用户目录、工具解析等必要环境和专用 `CODEX_HOME`。这不隔离同一 Windows 账号下可读的文件，也不约束受信可执行文件自身的权限。**不能作为不可信项目的安全沙箱**。
-- 配置文件、可执行文件及目录均使用本机 C: 的绝对路径。使用独立、显式选择、来源和版本已核对的兼容 Codex 可执行文件，不替换 PATH 上的 CLI。节点以完整启动参数加 `--help` 检查选项，不做模型探测。实测本机固定的 0.155.1 不识别 `--no-daemon`，另一独立 0.177.1 通过选项解析；这不证明应用协议、登录或模型可用。
+- 配置文件、可执行文件及目录均使用本机 C: 的绝对路径。配置文件和 `hc`、`app`、`codex` 三个程序的实际路径都必须位于所有声明项目之外。显式选择来源和版本已核对的兼容 Codex 程序，不替换 PATH 上的 CLI。节点以专用 `CODEX_HOME` 和完整启动参数加 `--help` 检查选项，不发生成探针。本机固定的 0.155.1 不识别 `--no-daemon`；独立 0.180.0-alpha.5.1 通过选项解析，不代表应用协议、登录或模型可用。
 - 下例均为占位路径和合成 ID。只向目标 Hub 声明愿意授权的项目根目录，项目 ID 对应其直接子目录。配置文件限 64 KiB，未知字段拒绝。启用前确认同一用户的 App 和 Core 都已经就绪。
 
 ```toml
@@ -14,6 +14,8 @@ hc = 'C:\tools\herdr\hc.exe'
 app = 'C:\tools\herdr\herdr-app.exe'
 codex = 'C:\tools\approved-codex\codex.exe'
 codex_home = 'C:\private\resident-profile'
+# 仅 Loom 托管本机：需要审批后写入时才取消下一行注释。
+# writable_projects = ["demo"]
 
 [spaces]
 demo = 'spdemo'
@@ -23,14 +25,16 @@ demo = 'spdemo'
 
 ## 任务与回执
 
-1. Web 选择 Herdr、Codex、项目，或用 `orch-cli spawn --project demo --agent codex --role reviewer --hc -- <审查要求>`。CLI 入参会进入调用方命令行，敏感正文不要通过此入口传递。只支持无角色、reviewer 或 investigator；不允许额外参数、账户租约、后台重试或跨机器工作区。每个新任务必须先通过审批。原任务的后续消息不再创建审批单。
-2. 宿主只在新标签启动。节点先查重，再用 `hc get` 和 `herdr-app ls` 核对完整地址、Core、PID、创建时间、目录、归属标签、Space、Tab 和 pane。每次发送前和按需读取画面前重新验证；未确认放置不发正文。私有本机命名管道限制首实例、拒绝远程、双向校验 PID；`hc1:…` 只是关联号，不是控制地址或密钥。
-3. Codex 固定使用 `--no-daemon --sandbox read-only --ask-for-approval never app-server --stdio`。这里的 `never` 不允许升权，不能替代 Hub 任务审批。thread 必须回读为临时、只读、网络访问关闭、目录匹配。仅接受同一 thread 的新 turn ID 和可确认的完成事件；不从屏幕、退出码或静默推断成功。打断等待请求回执和对应 `interrupted` 完成通知，两者先后不限。
+1. Web 选择 Herdr、Codex、项目，或用 `orch-cli spawn --project demo --agent codex --role reviewer --hc -- <审查要求>`。CLI 入参会进入调用方命令行，敏感正文不要通过此入口传递。无角色、reviewer 和 investigator 只读。仅 [Loom 托管本机](LOOM_COMPUTE.md) 可额外声明 `writable_projects`；必须是已绑定 Space 的项目。固定此节点并选择 `implementer` 才能申请写入。禁止额外参数、账户租约、后台重试或跨机器工作区。每个新任务必须先通过审批。原任务的后续消息不再创建审批单。
+2. 宿主只在新标签启动。节点先查重，再用 `hc get` 和 `herdr-app ls` 核对完整地址、Core、PID、创建时间、目录、归属标签、Space、Tab 和 pane。每次发送前和按需读取画面前重新验证；即使地址和 Tab 没变，替换了原 pane 也不再读取或投递。私有本机命名管道限制首实例、拒绝远程、双向校验 PID；`hc1:…` 只是关联号，不是控制地址或密钥。
+3. Codex 默认使用 `--no-daemon --sandbox read-only --ask-for-approval never app-server --stdio`。授权开发任务只将 `read-only` 改为 `workspace-write`，不增加可写根或临时目录，禁止工具联网。这里的 `never` 不允许升权，不能替代 Hub 任务审批。thread 必须回读为临时、权限与目录匹配。每轮重申相同策略；仅接受同一 thread 的新 turn ID 和可确认的完成事件；不从屏幕、退出码或静默推断成功。打断等待请求回执和对应 `interrupted` 完成通知，两者先后不限。
 4. 每轮的 `orch_ask` 由节点代为向原工作区提交一次问题。专用签名授权绑定任务、创建时间、节点、尝试和截止时间，不是普通 MCP 令牌；不能跨任务、跨轮、重复使用，不能经通用 MCP 或管理 REST 冒充驻留进程提问。问题落库不等于立即可回复，仍须等本轮正常结束。Hub 保存任务、问题、回复和结果，按工作区权限保护；PTY 只显示固定进度，不输出正文、原始 RPC 或令牌。
 5. Hub 在首轮投递前分配关联号，**有关联号不代表进程已启动或完成**。节点在成功或暂停时必须原样确认。驻留取消和打断同时核对关联号及轮次，旧轮控制帧不能操作下一轮。启用前排空旧任务，Hub 与节点需一起升级；不要混用早期由节点分配首轮关联号的实验版本。
 6. 同一节点进程可跨 WebSocket 重连保留正常完成或已暂停的轮次；**在途断联不自动重放**。超时、协议错误、在途掉线或明确取消会关闭本机对应的专属通道，不按名称执行 kill/rm。断线时结果可能已产生；先核对原任务及终端，勿重派。关闭请求不等于已确认进程树退出。
 7. 连接认证后及之后每分钟，若存在空闲驻留会话，节点上报任务 ID、关联号与已完成轮次。Hub 对归属匹配且已取消或失败的任务补发关闭，涵盖离线取消、取消排队中的下一轮及首轮回执遗失。对成功任务，只有明确登记关闭且最后轮次精确匹配时才补发释放。清单本身不能修改任务状态或恢复 thread。
 8. 每个节点最多 16 个驻留会话，每个会话最多 1024 轮。节点进程重启、关闭原进程或更换 Core 后不能重建该 thread。
+
+新会话在本机专用 app-server 上分页查询 `model/list`，只从可见型号中依次选择 `gpt-6.3-astra` → `gpt-6.1-sol` → `gpt-6-astra` → `gpt-6.2-sol` → `gpt-6.2-astra`。目录无效、无候选或 `thread/start` 回读型号不一致时停止，不发送任务正文。禁止供应商自动换型；同一驻留 thread 续轮不另建会话。
 
 ### Windows 进程回收
 

@@ -58,12 +58,26 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                 Some(nodes) => nodes,
                 None => workers.insert(self.storage.list_nodes(false)?),
             };
+            if let Some(id) = req
+                .pinned_node_id
+                .as_deref()
+                .filter(|id| id.starts_with("orch-loom-"))
+            {
+                let node = nodes
+                    .iter()
+                    .find(|n| n.node_id == id)
+                    .ok_or("missing Loom executor")?;
+                self.build_service()?.require_loom_task(node, req)?;
+            }
             if !self.router.has_potentially_capable_node(nodes, req) {
                 return Err(
-                    "Cloud or SSH requires a paired project, command, no retries, environment or leases"
+                    "Cloud, Loom or SSH requires a paired project, command, no retries, environment or leases"
                         .into(),
                 );
             }
+        }
+        if req.wants_loom_output() && req.loom_output().is_none() {
+            return Err("invalid Loom output request".into());
         }
         req.validate_resident()?;
         if req.is_resident() {

@@ -10,6 +10,10 @@ Orchestrator 定位于纯粹的控制面与路由器：自身不执行重编译�
 
 [云端计算单元与人工交接](docs/CLOUD_BUILDS.md)：支持 `orch-node` 主动回连公网工作区、按设备审批执行命令。人工交接配置与直连设备分别管理；三家环境此前的离线 Rust 探针与 ZIP 回收不代表已建立公网直连。
 
+[Loom 本机和 Otter 计算单元](docs/LOOM_COMPUTE.md)：Loom 统一下载和验签，可批量启用获准的 Windows x86_64 Otter。目标机独立验签并运行执行器，通过 Loom 完成定向审批编译、产物回传和可选 Herdr 会话。
+
+[自动跨机验收](docs/LOOM_COMPUTE.md#自动跨机验收首选)：从源码重建测试程序，用 [Invoke-OtterNativeUi.ps1](.sba/tests/Invoke-OtterNativeUi.ps1) 验证授权恢复、一次真实编译和撤权后重启。
+
 ## 核心特性
 
 1. **一码三态 + Cloudflare 边缘首选部署**

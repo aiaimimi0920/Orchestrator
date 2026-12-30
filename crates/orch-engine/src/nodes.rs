@@ -10,8 +10,29 @@ pub(crate) fn cloud_code_key(id: &str, code: &str) -> String {
     )
 }
 
-fn restrict_cloud(profile: &mut NodeProfile) {
-    if !profile.node_id.starts_with("orch-cloud-") {
+// On the wire these are claims. Only pairing against a scoped code can
+// persist them; a replacement socket must match the original credential.
+pub(crate) fn loom_scope(profile: &NodeProfile) -> Option<&'static str> {
+    if !profile.node_id.starts_with("orch-loom-")
+        || !profile.tags.iter().any(|tag| tag == "loom-managed-v1")
+    {
+        return None;
+    }
+    Some(if profile.tags.iter().any(|tag| tag == "loom-otter-v1") {
+        "otter"
+    } else {
+        "local"
+    })
+}
+
+fn restrict_executor(profile: &mut NodeProfile) {
+    if profile.node_id.starts_with("orch-loom-") {
+        profile.metrics.max_concurrency = if profile.tags.iter().any(|s| s == "loom:draining") {
+            0
+        } else {
+            profile.metrics.max_concurrency.min(1)
+        };
+    } else if !profile.node_id.starts_with("orch-cloud-") {
         return;
     }
     profile.workspaces.retain_mut(|w| {
@@ -24,6 +45,53 @@ fn restrict_cloud(profile: &mut NodeProfile) {
 }
 
 impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N, C> {
+    fn restrict_registration(profile: &mut NodeProfile, managed: bool) {
+        if profile.node_id.starts_with("orch-loom-") {
+            profile.tags.retain(|tag| {
+                tag != "loom:draining"
+                    && (managed
+                        || !(tag.starts_with("herdr:")
+                            || tag.starts_with("loom-")
+                            || tag.starts_with("loom:")))
+            });
+        }
+        restrict_executor(profile);
+    }
+
+    // Serialized with dispatch. A heartbeat sent before the acknowledgement must
+    // not resurrect capacity without a fresh registration or an explicit abort.
+    pub(super) fn drain_loom(&self, id: &str) -> Result<(), String> {
+        let (_, mut node) = self
+            .storage
+            .get_node_with_token_hash(id)?
+            .ok_or("unknown executor")?;
+        let idle = id.starts_with("orch-loom-")
+            && node.online
+            && node.metrics.active_tasks == 0
+            && node.tags.iter().any(|s| s == "loom-managed-v1");
+        if idle && !node.tags.iter().any(|s| s == "loom:draining") {
+            node.tags.push("loom:draining".into());
+            node.metrics.max_concurrency = 0;
+            self.storage
+                .upsert_node(id, None, &node, self.clock.now_ms())?;
+        }
+        self.signals
+            .send_to_node(id, HubToNodeFrame::LoomDrainAck { idle });
+        Ok(())
+    }
+    pub(super) fn resume_loom(&self, id: &str) -> Result<(), String> {
+        let (_, mut node) = self
+            .storage
+            .get_node_with_token_hash(id)?
+            .ok_or("unknown executor")?;
+        if node.tags.iter().any(|s| s == "loom:draining") {
+            node.tags.retain(|s| s != "loom:draining");
+            // A normal heartbeat must supply fresh capacity.
+            self.storage
+                .upsert_node(id, None, &node, self.clock.now_ms())?;
+        }
+        Ok(())
+    }
     pub fn create_pairing_code(
         &self,
         req: CreatePairingCodeRequest,
@@ -47,10 +115,13 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         if !valid_node_id(id) || orch_protocol::is_ssh_node(id) {
             return Err("invalid node id".into());
         }
-        let code = if id.starts_with("orch-cloud-") {
-            if cloud_node(id).is_none()
-                || !req.pairing_code.starts_with("orch_cloud_")
-                || req.pairing_code.len() != 59
+        let loom = id.starts_with("orch-loom-");
+        let scope = loom_scope(&req.profile);
+        let code = if loom || id.starts_with("orch-cloud-") {
+            let prefix = if loom { "orch_loom_" } else { "orch_cloud_" };
+            if (!loom && cloud_node(id).is_none())
+                || !req.pairing_code.starts_with(prefix)
+                || req.pairing_code.len() != prefix.len() + 48
                 || !req
                     .profile
                     .workspaces
@@ -58,11 +129,26 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                     .any(|w| !w.project_id.trim().is_empty() && !w.root_path.trim().is_empty())
                 || self.storage.get_node_auth_raw(id)?.is_some()
             {
-                return Err("invalid cloud pairing or workspace".into());
+                return Err("invalid scoped pairing or workspace".into());
             }
-            cloud_code_key(id, &req.pairing_code)
+            let mut key = cloud_code_key(id, &req.pairing_code);
+            if loom {
+                let target = self.build_service()?.require_loom_executor(id)?;
+                if let Some(scope) = scope {
+                    if target != scope {
+                        return Err("wrong managed Loom target".into());
+                    }
+                    // Only the signed installation route, never pair_loom,
+                    // promotes the key before returning the one-time code.
+                    key.push(':');
+                    key.push_str(scope);
+                }
+            }
+            key
         } else {
-            if req.pairing_code.starts_with("cloud:") || req.pairing_code.starts_with("orch_cloud_")
+            if req.pairing_code.starts_with("cloud:")
+                || req.pairing_code.starts_with("orch_cloud_")
+                || req.pairing_code.starts_with("orch_loom_")
             {
                 return Err("invalid pairing code".into());
             }
@@ -82,7 +168,7 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
             .expect("sha256 hex");
         let token_hash = std::str::from_utf8(&hash_hex).expect("ascii hex");
         let mut profile = req.profile;
-        restrict_cloud(&mut profile);
+        Self::restrict_registration(&mut profile, scope.is_some());
         profile.online = false;
         profile.metrics.active_tasks = 0;
         profile.last_heartbeat_ms = now;
@@ -120,21 +206,29 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         if node_id != profile.node_id || orch_protocol::is_ssh_node(node_id) {
             return Ok(false);
         }
-        let Some((expected_hash, _existing)) = self.storage.get_node_auth_raw(node_id)? else {
+        let Some((expected_hash, existing)) = self.storage.get_node_auth_raw(node_id)? else {
             return Ok(false);
         };
         let mut actual_hex = [0u8; 64];
         hex::encode_to_slice(Sha256::digest(node_token.as_bytes()), &mut actual_hex)
             .expect("sha256 hex");
         let actual_hash = std::str::from_utf8(&actual_hex).expect("ascii hex");
-        Ok(constant_time_token_eq(&expected_hash, actual_hash))
+        Ok(constant_time_token_eq(&expected_hash, actual_hash)
+            && loom_scope(&existing) == loom_scope(profile))
     }
 
     pub fn mark_node_connected(&self, mut profile: NodeProfile) -> Result<(), String> {
-        restrict_cloud(&mut profile);
+        let managed = match loom_scope(&profile) {
+            Some(scope) => self
+                .storage
+                .get_node_auth_raw(&profile.node_id)?
+                .is_some_and(|(_, previous)| loom_scope(&previous) == Some(scope)),
+            None => false,
+        };
+        Self::restrict_registration(&mut profile, managed);
         // Welcome alone doesn't prove the return channel works. The node sends
         // live capacity only after receiving Welcome, including on reconnect.
-        if cloud_node(&profile.node_id).is_some() {
+        if cloud_node(&profile.node_id).is_some() || profile.node_id.starts_with("orch-loom-") {
             profile.metrics.max_concurrency = 0;
         }
         let now = self.clock.now_ms();
@@ -168,17 +262,20 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
                 active_tasks: 0,
                 ..metrics
             };
-            if !workspaces.is_empty() || cloud_node(node_id).is_some() {
+            if !workspaces.is_empty()
+                || cloud_node(node_id).is_some()
+                || node_id.starts_with("orch-loom-")
+            {
                 profile.workspaces = workspaces;
             }
-            restrict_cloud(&mut profile);
+            restrict_executor(&mut profile);
             let received = self.clock.now_ms();
             profile.last_heartbeat_ms = received;
             self.storage
                 .upsert_node(node_id, None, &profile, received)?;
             // Cloud Welcome deliberately advertises zero slots. The first live
             // heartbeat, not the handshake, can release work parked during sleep.
-            if regained_slots {
+            if regained_slots && profile.metrics.max_concurrency > 0 {
                 self.flush_assigned_queue(node_id)?;
             }
             if improved && profile.metrics.max_concurrency > 0 {

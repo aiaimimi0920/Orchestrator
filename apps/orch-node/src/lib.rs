@@ -14,9 +14,10 @@ use futures_util::StreamExt;
 pub use orch_drivers::herdr::ResidentPool;
 use orch_drivers::GenericAppManifest;
 mod discovery;
+mod managed;
 pub use discovery::{
-    auto_discover_node_profile, check_application_health, optional_env, read_git_head_branch,
-    try_discover_node_profile,
+    auto_discover_node_profile, check_application_health, discover_lan_ipv4, optional_env,
+    read_git_head_branch, restrict_managed_profile, try_discover_node_profile,
 };
 #[cfg(not(windows))]
 pub enum ResidentPool {}
@@ -83,36 +84,6 @@ impl std::fmt::Debug for NodeAgentConfig {
     }
 }
 
-/// Discovers primary outbound private LAN IPv4 via pure kernel routing lookup (zero packets transmitted).
-pub fn discover_lan_ipv4() -> (String, Vec<String>) {
-    if let Ok(explicit_seg) = std::env::var("ORCH_LAN_SEGMENT_ID") {
-        let ip = std::net::UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| {
-                s.connect("1.1.1.1:80")?;
-                s.local_addr()
-            })
-            .map(|a| a.ip().to_string())
-            .unwrap_or_else(|_| "127.0.0.1".to_string());
-        return (explicit_seg, vec![ip]);
-    }
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("1.1.1.1:80").is_ok() {
-            if let Ok(std::net::SocketAddr::V4(v4_addr)) = sock.local_addr() {
-                let ip = *v4_addr.ip();
-                if ip.is_private() {
-                    let oct = ip.octets();
-                    return (
-                        format!("lan-{}.{}.{}.0/24", oct[0], oct[1], oct[2]),
-                        vec![ip.to_string()],
-                    );
-                }
-                return (String::new(), vec![ip.to_string()]);
-            }
-        }
-    }
-    (String::new(), vec!["127.0.0.1".to_string()])
-}
-
 mod telemetry;
 use telemetry::sample_live_node_metrics;
 
@@ -126,6 +97,8 @@ pub use orch_drivers::prune_aged_session_workspaces;
 mod dispatch;
 #[cfg(test)]
 mod identity_tests;
+mod otter;
+pub use otter::run_otter;
 mod outbound;
 #[cfg(windows)]
 mod resident_control;
@@ -134,6 +107,8 @@ mod session_tests;
 mod staging;
 #[cfg(test)]
 mod traffic_tests;
+mod transport;
+use transport::{Connection, Incoming};
 
 pub async fn run_node_session_once(cfg: Arc<NodeAgentConfig>) -> Result<()> {
     let (_owner, shutdown) = watch::channel(false);
@@ -150,8 +125,17 @@ pub async fn run_node_session_until(
 
 pub async fn run_node_session_with_residents(
     cfg: Arc<NodeAgentConfig>,
+    shutdown: watch::Receiver<bool>,
+    residents: Option<Arc<ResidentPool>>,
+) -> Result<()> {
+    run_supervised_session(cfg, shutdown, residents, &mut mpsc::channel(1).1).await
+}
+
+pub async fn run_supervised_session(
+    cfg: Arc<NodeAgentConfig>,
     mut shutdown: watch::Receiver<bool>,
     residents: Option<Arc<ResidentPool>>,
+    updates: &mut mpsc::Receiver<()>,
 ) -> Result<()> {
     if *shutdown.borrow() {
         return Ok(());
@@ -159,19 +143,40 @@ pub async fn run_node_session_with_residents(
     let Some(ws_stream) = handshake::connect(&cfg, &mut shutdown).await? else {
         return Ok(());
     };
-    let (ws_tx, mut ws_rx) = ws_stream.split();
+    run_connected(
+        cfg,
+        shutdown,
+        residents,
+        updates,
+        Connection::socket(ws_stream),
+    )
+    .await
+}
 
-    let (out_tx, out_rx) = outbound::channel();
+async fn run_connected(
+    cfg: Arc<NodeAgentConfig>,
+    mut shutdown: watch::Receiver<bool>,
+    residents: Option<Arc<ResidentPool>>,
+    updates: &mut mpsc::Receiver<()>,
+    connection: Connection,
+) -> Result<()> {
+    let Connection {
+        mut reader,
+        relay,
+        out_tx,
+        mut writer,
+        mut drain,
+    } = connection;
     let active_tasks = Arc::new(AtomicU32::new(0));
     let jobs = Arc::new(dispatch::Jobs::new(
         cfg.clone(),
         out_tx.clone(),
         active_tasks.clone(),
         residents.clone(),
+        relay.clone(),
     ));
     let mut running = tokio::task::JoinSet::new();
 
-    let mut writer = tokio::spawn(outbound::write(ws_tx, out_rx));
     let captures = Arc::new(tokio::sync::Semaphore::new(4));
 
     let hb_tx = out_tx.clone();
@@ -222,7 +227,9 @@ pub async fn run_node_session_with_residents(
     loop {
         let msg = tokio::select! {
             biased;
-            _ = shutdown.wait_for(|v| *v) => break,
+            _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
+            Some(()) = updates.recv(), if !drain.pending() => Incoming::Drain,
+            _ = drain.expired() => break,
             done = running.join_next(), if !running.is_empty() => {
                 if let Some(Err(e)) = done {
                     close_error = Some(e.into());
@@ -235,35 +242,53 @@ pub async fn run_node_session_with_residents(
                 close_error = done.map_err(anyhow::Error::from).and_then(|r| r).err();
                 break;
             }
-            msg = ws_rx.next() => match msg {
-                Some(Ok(msg)) => msg,
-                Some(Err(e)) => {
-                    close_error = Some(e.into());
+            msg = reader.next() => match msg {
+                Ok(Some(msg)) => msg,
+                Err(e) => {
+                    close_error = Some(e);
                     break;
                 }
-                None => break,
+                Ok(None) => break,
             },
         };
-        let text = match msg {
-            Message::Text(t) => t,
-            Message::Close(Some(cf)) => {
-                let code_u16: u16 = cf.code.into();
-                if code_u16 == NODE_SESSION_REPLACED {
-                    close_error = Some(SessionReplaced.into());
-                } else if code_u16 == NODE_FRAME_REJECTED {
-                    close_error = Some(anyhow::anyhow!("hub rejected a node frame (4001)"));
-                }
-                break;
+        if let Incoming::OutputAck(ack) = msg {
+            if let Some(relay) = &relay {
+                relay.ack(ack);
             }
-            Message::Close(None) => break,
-            _ => continue,
-        };
-        let Ok(frame) = serde_json::from_str::<HubToNodeFrame>(&text) else {
+            continue;
+        }
+        let Incoming::Frame(frame) = msg else {
+            if !drain.pending() {
+                if let Err(e) = drain.request(&running, &residents, &out_tx).await {
+                    close_error = Some(e);
+                    break;
+                }
+            }
             continue;
         };
 
         match frame {
             HubToNodeFrame::Welcome { .. } => {}
+            HubToNodeFrame::LoomDrainAck { idle } => {
+                let ready = match drain.ack(idle, &running, &residents).await {
+                    Ok(ready) => ready,
+                    Err(e) => {
+                        close_error = Some(e);
+                        break;
+                    }
+                };
+                if ready {
+                    // If the owner discarded an in-flight update on reconnect,
+                    // recover the slot by re-registering instead of hanging.
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(10), shutdown.wait_for(|v| *v))
+                            .await;
+                    break;
+                }
+                if idle && out_tx.send(NodeToHubFrame::LoomResume).await.is_err() {
+                    break;
+                }
+            }
             HubToNodeFrame::Ping { ts_ms } => {
                 if let Err(e) = out_tx.pong(ts_ms) {
                     close_error = Some(e);
@@ -276,6 +301,9 @@ pub async fn run_node_session_with_residents(
                 upload_url,
                 latest_upload_url,
             } => {
+                if cfg.node_id.starts_with("orch-loom-") {
+                    continue;
+                }
                 staging.start(
                     cfg.clone(),
                     project_id,
@@ -408,7 +436,7 @@ pub async fn run_node_session_with_residents(
         writer.abort();
         let _ = writer.await;
     }
-    drop(ws_rx);
+    drop(reader);
     jobs.cancel_all();
     staging.close().await;
     while let Some(done) = running.join_next().await {

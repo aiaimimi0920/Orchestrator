@@ -42,6 +42,16 @@ pub(super) fn eligible(
     when: Availability,
     min_free_disk_gib: u64,
 ) -> bool {
+    // The installation uplink is a read-only adapter, not a command worker.
+    if orch_protocol::is_valid_loom_id(&node.node_id)
+        && (req.pinned_node_id.is_none()
+            && !matches!(&req.payload, TaskPayload::AppAction { action, .. } if action == "status")
+            || !req.resource_leases.is_empty()
+            || !matches!(&req.payload, TaskPayload::AppAction { app_id, action, .. }
+                if app_id == "loom" && matches!(action.as_str(), "status" | "devices" | "catalog" | "list_devices")))
+    {
+        return false;
+    }
     if orch_protocol::is_restricted_node(&node.node_id) && !ssh_request_matches(node, req) {
         return false;
     }
@@ -98,21 +108,7 @@ pub(super) fn eligible(
     }
 }
 
-/// Explicit pin and approval only: never route unrelated work to a newly paired host.
-pub fn ssh_request_matches(node: &NodeProfile, req: &SubmitTaskRequest) -> bool {
-    req.pinned_node_id.as_ref() == Some(&node.node_id)
-        && req.requires_approval
-        && req.max_retries == 0
-        && req.resource_leases.is_empty()
-        && node
-            .workspaces
-            .iter()
-            .any(|w| Some(&w.project_id) == req.project_id.as_ref())
-        && matches!(&req.payload, TaskPayload::BuildTest {command,args,env} if env.is_empty()
-            && !command.trim().is_empty() && !command.contains('\0') && command.len()<=1024
-            && args.len()<=256 && args.iter().all(|s| s.len()<=8192 && !s.contains('\0'))
-            && args.iter().map(String::len).sum::<usize>()<=65536)
-}
+pub use orch_protocol::restricted_build_matches as ssh_request_matches;
 
 pub(super) fn same_lan_with_cached_prefixes(
     owner: &NodeProfile,

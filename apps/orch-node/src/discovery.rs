@@ -126,6 +126,36 @@ pub fn optional_env(name: &str) -> Result<Option<String>> {
     }
 }
 
+/// Discovers primary outbound private LAN IPv4 via pure kernel routing lookup (zero packets transmitted).
+pub fn discover_lan_ipv4() -> (String, Vec<String>) {
+    if let Ok(explicit_seg) = std::env::var("ORCH_LAN_SEGMENT_ID") {
+        let ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| {
+                s.connect("1.1.1.1:80")?;
+                s.local_addr()
+            })
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        return (explicit_seg, vec![ip]);
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:80").is_ok() {
+            if let Ok(std::net::SocketAddr::V4(v4_addr)) = sock.local_addr() {
+                let ip = *v4_addr.ip();
+                if ip.is_private() {
+                    let oct = ip.octets();
+                    return (
+                        format!("lan-{}.{}.{}.0/24", oct[0], oct[1], oct[2]),
+                        vec![ip.to_string()],
+                    );
+                }
+                return (String::new(), vec![ip.to_string()]);
+            }
+        }
+    }
+    (String::new(), vec!["127.0.0.1".to_string()])
+}
+
 fn probe_local_tcp(default: &str, var: &str) -> Result<bool> {
     let url = app_endpoint(&builtin_base(var, default)?, "status")?;
     if std::env::var("ORCH_ASSUME_APPS_HEALTHY").as_deref() == Ok("1") {
@@ -172,11 +202,10 @@ pub async fn check_application_health(
     Ok(())
 }
 
-pub fn try_discover_node_profile(
+fn base_profile(
     explicit_node_id: Option<String>,
     projects_root: Option<&Path>,
-    apps_manifest_dir: Option<&Path>,
-) -> Result<(NodeProfile, Vec<GenericAppManifest>)> {
+) -> Result<NodeProfile> {
     let (origin, workspaces) = discover_projects(projects_root)?;
     let node_id = explicit_node_id
         .or(origin.device)
@@ -192,6 +221,67 @@ pub fn try_discover_node_profile(
     } else {
         OsFamily::Other
     };
+    let max_concurrency = std::thread::available_parallelism()
+        .map(|n| (n.get() as u32).clamp(2, 16))
+        .unwrap_or(4);
+    Ok(NodeProfile {
+        node_id: node_id.clone(),
+        display_name: node_id,
+        os,
+        tags: detect_toolchain_tags(),
+        agents: vec![],
+        apps: vec![],
+        workspaces,
+        lan: LanFingerprint {
+            lan_segment_id: String::new(),
+            local_ips: vec![],
+            peer_probe_port: None,
+            project_origin_id: origin.origin,
+        },
+        metrics: sample_live_node_metrics(
+            &NodeMetrics {
+                max_concurrency,
+                ..NodeMetrics::default()
+            },
+            0,
+            projects_root.unwrap_or_else(|| Path::new(".")),
+        ),
+        online: true,
+        last_heartbeat_ms: now_ms(),
+    })
+}
+
+pub fn restrict_managed_profile(profile: &mut NodeProfile) -> Result<()> {
+    ensure!(
+        profile.node_id.starts_with("orch-loom-") && !profile.workspaces.is_empty(),
+        "invalid managed Loom profile"
+    );
+    profile.apps.clear();
+    profile.agents.clear();
+    profile.tags.extend([
+        "loom-managed-v1".into(),
+        "loom-output-v1".into(),
+        "loom-bundle-v1".into(),
+    ]);
+    profile.metrics.max_concurrency = 1;
+    Ok(())
+}
+
+/// The pipe owner is our only peer. Do not open even a discovery socket or
+/// probe endpoints inherited from the launching desktop's environment.
+pub(super) fn otter_profile(node_id: &str, root: &Path) -> Result<NodeProfile> {
+    let mut profile = base_profile(Some(node_id.to_owned()), Some(root))?;
+    restrict_managed_profile(&mut profile)?;
+    profile.tags.push("loom-otter-v1".into());
+    Ok(profile)
+}
+
+pub fn try_discover_node_profile(
+    explicit_node_id: Option<String>,
+    projects_root: Option<&Path>,
+    apps_manifest_dir: Option<&Path>,
+) -> Result<(NodeProfile, Vec<GenericAppManifest>)> {
+    let mut profile = base_profile(explicit_node_id, projects_root)?;
     let generic_apps = apps_manifest_dir
         .map(try_load_generic_app_manifests)
         .transpose()?
@@ -241,38 +331,9 @@ pub fn try_discover_node_profile(
         });
     }
 
-    let max_concurrency = std::thread::available_parallelism()
-        .map(|n| (n.get() as u32).clamp(2, 16))
-        .unwrap_or(4);
-
-    let (lan_segment_id, local_ips) = discover_lan_ipv4();
-
-    let profile = NodeProfile {
-        node_id: node_id.clone(),
-        display_name: node_id,
-        os,
-        tags: detect_toolchain_tags(),
-        agents: detect_installed_agents(),
-        apps,
-        workspaces,
-        lan: LanFingerprint {
-            lan_segment_id,
-            local_ips,
-            peer_probe_port: None,
-            project_origin_id: origin.origin,
-        },
-        metrics: sample_live_node_metrics(
-            &NodeMetrics {
-                max_concurrency,
-                ..NodeMetrics::default()
-            },
-            0,
-            projects_root.unwrap_or_else(|| Path::new(".")),
-        ),
-        online: true,
-        last_heartbeat_ms: now_ms(),
-    };
-
+    profile.agents = detect_installed_agents();
+    profile.apps = apps;
+    (profile.lan.lan_segment_id, profile.lan.local_ips) = discover_lan_ipv4();
     Ok((profile, generic_apps))
 }
 

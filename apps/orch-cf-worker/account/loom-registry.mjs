@@ -1,11 +1,12 @@
 import {error,json} from './identity.mjs';
 
 const LOOM_ID_RE=/^loom-[a-f0-9]{64}$/;
+export const validComputeEpoch=value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value);
 const LEASE_MS=300000;
 // Same half-open interval as the WASM MCP read in src/storage/looms.rs.
 const leaseCurrent=(start,now)=>Number.isSafeInteger(start) && start>0 && start<=now && start>now-LEASE_MS;
 const FORBIDDEN_KEYS=new Set(['publicKey','subject','ticket','signature','node_token','admin_token',
-  'credential_value','secret_payload','access_token','refresh_token']);
+  'credential_value','secret_payload','access_token','refresh_token','grant_id','grantId']);
 const cleanText=(value,max)=>{
   if(typeof value!=='string') return null;
   const trimmed=value.trim();
@@ -55,12 +56,15 @@ function normalizeHost(host) {
   const apps=[], connections=[];
   for(const app of host.apps) {const parsed=normalizeApp(app); if(!parsed) return null; apps.push(parsed);}
   for(const conn of host.connections) {const parsed=normalizeConnection(conn); if(!parsed) return null; connections.push(parsed);}
+  const hasEpoch=Object.hasOwn(host,'computeEpoch');
+  if(hasEpoch && (host.isLocal || identityScope!=='registry_record' || !apps.some(a=>a.appId==='otter') ||
+      !validComputeEpoch(host.computeEpoch))) return null;
   const online=typeof host.online==='boolean' ? host.online : null;
   const lastSeenAt=host.lastSeenAt===null || host.lastSeenAt===undefined ? null :
     (Number.isSafeInteger(host.lastSeenAt) && host.lastSeenAt>0 ? host.lastSeenAt : -1);
   if(lastSeenAt===-1) return null;
   return {hostId,identityScope,name,kind,isLocal:Boolean(host.isLocal),enabled:Boolean(host.enabled),
-    online,lastSeenAt,apps,connections,canExecute:false};
+    online,lastSeenAt,apps,connections,canExecute:false,...(hasEpoch?{computeEpoch:host.computeEpoch}:{})};
 }
 export function normalizeLoomCatalog(loomId,raw,now=Date.now()) {
   if(typeof loomId!=='string' || !LOOM_ID_RE.test(loomId) || !raw || typeof raw!=='object' || Array.isArray(raw)) return null;
@@ -81,6 +85,9 @@ export function normalizeLoomCatalog(loomId,raw,now=Date.now()) {
 // This is only verified enrollment metadata and read-only catalog state in the account's existing SQLite DO.
 export class LoomRegistry {
   constructor(storage) {this.storage=storage;this.ready=false;this.tombstoneReady=false;}
+  hasDirectTable() {
+    return this.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orch_loom_direct'").toArray().length>0;
+  }
   hasTombstone(loomId) {
     const sql=this.storage.sql;
     const exists=this.tombstoneReady || (sql.exec(
@@ -120,6 +127,7 @@ export class LoomRegistry {
         record.loomId,record.bindingVersion,record.enrollmentGeneration,record.revokedAtMs,record.checkedAtMs);
       }
       if(hasReg) {
+        if(this.hasDirectTable()) sql.exec('DELETE FROM orch_loom_direct WHERE loom_id=?',record.loomId);
         sql.exec('DELETE FROM orch_loom_receipt WHERE loom_id=?',record.loomId);
         sql.exec('DELETE FROM orch_loom_catalog_access WHERE loom_id=?',record.loomId);
         sql.exec('DELETE FROM orch_loom_catalog WHERE loom_id=?',record.loomId);
@@ -194,7 +202,12 @@ export class LoomRegistry {
   enableDirectCatalog(loomId) {
     this.schema();
     this.ready=true;
+    this.storage.sql.exec(`CREATE TABLE IF NOT EXISTS orch_loom_direct (
+      loom_id TEXT PRIMARY KEY, generation INTEGER NOT NULL
+    )`);
     this.storage.sql.exec('INSERT OR REPLACE INTO orch_loom_catalog_access VALUES (?,1)',loomId);
+    this.storage.sql.exec(`INSERT OR REPLACE INTO orch_loom_direct SELECT loom_id,enrollment_generation
+      FROM orch_loom_registry WHERE loom_id=?`,loomId);
   }
   setAccess(loomId,generation,enabled) {
     const res=this.storage.transactionSync(()=>{
@@ -215,7 +228,7 @@ export class LoomRegistry {
     this.ready=true;
     return res;
   }
-  recordCatalog(loomId,rawCatalog,now=Date.now(),proof,preNormalized=null) {
+  recordCatalog(loomId,rawCatalog,now=Date.now(),proof,preNormalized=null,liveBinding=false) {
     const normalized=preNormalized ?? normalizeLoomCatalog(loomId,rawCatalog,now);
     if(!normalized) return error('资源目录格式无效。',400);
     const res=this.storage.transactionSync(()=>{
@@ -242,6 +255,11 @@ export class LoomRegistry {
         if(receipt && receipt.digest!==proof.submissionDigest) return error('同一修订的提交摘要不匹配。',409);
       }
       if(!previous || previous.catalog_revision<normalized.catalogRevision) {
+        // Never extend a legacy grant, an expired lease or an idempotent replay.
+        if(liveBinding && normalized.publishedAtMs<=now && now-normalized.publishedAtMs<30000 && this.hasDirectTable())
+          this.storage.sql.exec(`UPDATE orch_loom_registry SET last_enrolled_at=? WHERE loom_id=?
+            AND EXISTS (SELECT 1 FROM orch_loom_direct WHERE loom_id=? AND generation=?)`,
+            normalized.publishedAtMs,loomId,loomId,reg.enrollment_generation);
         this.storage.sql.exec(`INSERT INTO orch_loom_catalog
           (loom_id,catalog_revision,published_at_ms,catalog_json) VALUES (?,?,?,?)
           ON CONFLICT(loom_id) DO UPDATE SET catalog_revision=excluded.catalog_revision,

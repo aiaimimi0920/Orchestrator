@@ -1,6 +1,6 @@
 import {HubCoordinatorDo} from '../build/worker/shim.mjs';
 import {base64url,catalogPreview,configuration,error,random,receiptPreview} from './identity.mjs';
-import {receiveCatalog,receiveReceiptQuery} from './catalog-sync.mjs';
+import {receiveCatalog,receiveReceiptQuery,receiveLocalPair,receiveOtterPair} from './catalog-sync.mjs';
 import {BINDING_SUSPEND_URL,BINDING_TOMBSTONE_URL,ENROLLED_LOOMS_URL,ENROLLMENT_URL} from './enrollment.mjs';
 import {drainQueuedCloudAppTasks,handleConnectedApps,handleInternalLoomConnect,LOOM_CONNECT_INTERNAL_URL,NACCOUNT_STORE_TOKENS_URL,storeNaccountTokens} from './naccount-bridge.mjs';
 import {readBoundedBytes,readBoundedJson} from './bounded-body.mjs';
@@ -8,6 +8,7 @@ import {LoomRegistry} from './loom-registry.mjs';
 import {verifyWorkspaceBinding} from './workspace-binding.mjs';
 import {cloudAssets,CloudJoins} from './cloud-join.mjs';
 import {CloudControl} from './cloud-control.mjs';
+import {LoomOutputs} from './loom-outputs.mjs';
 
 // A distinct SQLite DO class prevents address collisions with old, caller-
 // selected HubCoordinatorDo names. The native engine still owns all mutations,
@@ -36,6 +37,7 @@ export class AccountHub {
       this.hub=new HubCoordinatorDo(ctx,{ORCH_MASTER_SECRET:base64url(scoped),ORCH_WORKSPACE:ctx.id.toString(),
         ORCH_ADMIN_TOKEN:this.internal,SNAPSHOT_BUCKET:env.SNAPSHOT_BUCKET});
       if(cloudAssets) this.cloudControl=new CloudControl(ctx.storage,env,this.workspace);
+      this.loomOutputs=new LoomOutputs(ctx.storage);
       // Restoring SQLite does not restore live sockets or necessarily the alarm.
       // Reconcile before publishing stale online state to the first reader.
       if(!ctx.getWebSockets().length) {
@@ -50,20 +52,26 @@ export class AccountHub {
           OR EXISTS(SELECT 1 FROM mcp_clients)`).toArray().length))
           await this.hub.alarm();
       }
+      await this.loomOutputs.scheduleExpiry();
     });
   }
   async fetch(req) {
     if(!this.hub) return error('工作区校验未通过，请联系管理员检查恢复点与密钥。',503);
     const parsedUrl=new URL(req.url), path=parsedUrl.pathname;
     const owner=req.headers.get('X-Orch-Owner')==='verified';
+    if(path==='/v1/loom-outputs') return this.loomOutputs.handle(req,owner);
     if(path==='/v1/cloud-control') return this.cloudControl?.handle(req,owner)??error('not found',404);
     if(path==='/v1/cloud-joins') return this.cloudJoins?.handle(req,owner,this.hub,this.internal)??error('not found',404);
     const sessionVault=owner?req.headers.get('X-Orch-Naccount-Vault'):null;
-    const sync=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|access\/([1-9]\d{0,15}))$/.exec(path);
+    const sync=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|local-pair|otter-pair|access\/([1-9]\d{0,15}))$/.exec(path);
     if(sync) {
       if(parsedUrl.search || (sync[3] && !this.preview)) return error('not found',404);
       if(!owner && sync[2]==='publish' && req.method==='PUT')
-        return receiveCatalog(req,this.looms,this.workspace,sync[1]);
+        return receiveCatalog(req,this.looms,this.workspace,sync[1],req.headers.get('X-Orch-Live-Binding'));
+      if(!owner && sync[2]==='local-pair' && req.method==='POST')
+        return receiveLocalPair(req,this,sync[1]);
+      if(!owner && sync[2]==='otter-pair' && req.method==='POST')
+        return receiveOtterPair(req,this,sync[1]);
       if(!owner && this.receipts && sync[2]==='receipt' && req.method==='POST')
         return receiveReceiptQuery(req,this.looms,this.workspace,sync[1]);
       if(owner && sync[3] && ['PUT','DELETE'].includes(req.method)) {
@@ -159,8 +167,10 @@ export class AccountHub {
     if(!this.hub) throw Error('workspace binding unavailable');
     this.cloudJoins?.expire();
     this.cloudControl?.expire();
+    this.loomOutputs.expire();
     await this.hub.alarm();
     await this.cloudControl?.scheduleExpiry();
+    await this.loomOutputs.scheduleExpiry();
   }
   webSocketMessage(ws,message){
     if(!this.hub) return ws.close(1011,'workspace unavailable');
@@ -170,7 +180,7 @@ export class AccountHub {
   webSocketError(ws,error){ return this.hub?.webSocketError(ws,error); }
 }
 
-export async function workspaceRequest(req,env,id,path,owner,vault=null) {
+export async function workspaceRequest(req,env,id,path,owner,vault=null,verifiedBinding=null) {
   // Avoid forwarding an already oversized upload to a DO. An inner 413
   // racing the ingress stream can reset the client connection instead.
   // Keep the storage-side length check and FixedLengthStream authoritative.
@@ -183,6 +193,7 @@ export async function workspaceRequest(req,env,id,path,owner,vault=null) {
   const url=new URL(req.url);
   url.pathname=path;
   const headers=new Headers();
+  if(verifiedBinding) headers.set('X-Orch-Live-Binding',verifiedBinding);
   // Do not forward cookies, user-provided internal selectors, or unneeded
   // authorization. Only delegated MCP calls carry a client bearer downstream.
   for (const k of ['Content-Type','Upgrade','Sec-WebSocket-Protocol']) {

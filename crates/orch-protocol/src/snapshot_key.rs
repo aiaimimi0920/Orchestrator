@@ -17,8 +17,7 @@ pub fn portable_file_segment(part: &str) -> bool {
     {
         return false;
     }
-    if stem.len() >= 4 {
-        let (prefix, suffix) = stem.split_at(3);
+    if let Some((prefix, suffix)) = stem.split_at_checked(3) {
         if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
             && matches!(
                 suffix,

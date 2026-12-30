@@ -171,6 +171,47 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         Ok(())
     }
 
+    pub(super) fn check_loom_delivery(
+        &self,
+        task: &TaskRecord,
+        node: Option<&NodeProfile>,
+    ) -> Result<(), String> {
+        let node = node.ok_or("missing Loom executor")?;
+        self.build_service()?.require_loom_task(node, &task.req)?;
+        if !orch_router::ssh_request_matches(node, &task.req) {
+            return Err("Loom executor project or authorization changed".into());
+        }
+        if task.req.is_resident() {
+            // The initial approval precedes route selection, so no sync plan
+            // exists yet. Check the actual assignment again before sending.
+            if task.state == TaskState::AwaitingApproval {
+                task.req.validate_resident()?;
+                if !task.req.resident_allowed_on(node) {
+                    return Err("Herdr target is no longer authorized".into());
+                }
+            } else {
+                task.validate_resident_target(node)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_preparation(
+        &self,
+        task: &mut TaskRecord,
+        now: u64,
+        reason: String,
+    ) -> Result<(), String> {
+        task.redact_grants();
+        task.state = TaskState::Failed;
+        task.updated_at_ms = now;
+        let message = format!("Dispatch preparation failed: {reason}");
+        task.summary = Some(message.clone());
+        self.storage.upsert_task(task)?;
+        self.log_committed(&task.task_id, message, now);
+        self.advance_dag_dependents(&task.task_id, task.state)
+    }
+
     /// A negative send is a known non-delivery, not a running task or a spent retry.
     pub(super) fn deliver_task(
         &self,
@@ -181,7 +222,10 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
         // Recheck on delayed delivery too: the same node_id may now run
         // an older binary or no longer authorize this project.
         let mut resident_check = Ok(());
-        if task.req.is_resident() {
+        if node_id.starts_with("orch-loom-") {
+            let row = self.storage.get_node_auth_raw(node_id)?;
+            resident_check = self.check_loom_delivery(task, row.as_ref().map(|(_, node)| node));
+        } else if task.req.is_resident() {
             let (_, node) = self
                 .storage
                 .get_node_auth_raw(node_id)?
@@ -189,14 +233,7 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
             resident_check = task.validate_resident_target(&node).map_err(str::to_owned);
         }
         if let Err(reason) = resident_check.and_then(|_| self.prepare_delivery(task, now)) {
-            task.redact_grants();
-            task.state = TaskState::Failed;
-            task.updated_at_ms = now;
-            let message = format!("Dispatch preparation failed: {reason}");
-            task.summary = Some(message.clone());
-            self.storage.upsert_task(task)?;
-            self.log_committed(&task.task_id, message, now);
-            self.advance_dag_dependents(&task.task_id, task.state)?;
+            self.fail_preparation(task, now, reason)?;
             return Ok(false);
         }
         if let TaskPayload::AgentDispatch { session_mode, .. } = &task.req.payload {

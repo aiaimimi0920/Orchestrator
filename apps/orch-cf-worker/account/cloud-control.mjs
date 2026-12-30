@@ -6,7 +6,20 @@ import {CloudProjects} from './cloud-projects.mjs';
 
 export const device=/^orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/;
 const leaf=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
-const chunk=384*1024, limit=16*1024*1024, ttl=30*60*1000;
+export const chunk=384*1024, limit=16*1024*1024, ttl=30*60*1000;
+// Pending cloud returns have no declared size yet: reserve their full budget.
+export function returnQueueFull(sql,size) {
+  const [usage]=sql.exec('SELECT COUNT(*) AS n, SUM(COALESCE(size,?)) AS bytes FROM orch_returns',limit).toArray();
+  return usage.n>=8 || usage.bytes+size>128*1024*1024;
+}
+export function initReturns(sql) {
+  sql.exec(`CREATE TABLE IF NOT EXISTS orch_returns(
+    task TEXT PRIMARY KEY, node TEXT NOT NULL, name TEXT NOT NULL, expires INTEGER NOT NULL,
+    size INTEGER, hash TEXT, next INTEGER DEFAULT 0, failure TEXT)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS orch_return_parts(
+    task TEXT NOT NULL, idx INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task,idx),
+    FOREIGN KEY(task) REFERENCES orch_returns(task) ON DELETE CASCADE)`);
+}
 const invalid=()=>error('云端操作无效。',400);
 const denied=()=>error('设备授权无效。',403);
 const conflict=()=>error('设备或任务状态已变更，请刷新。',409);
@@ -35,12 +48,7 @@ export class CloudControl {
     this.projects=new CloudProjects(this.sql,env.SNAPSHOT_BUCKET,workspace);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS orch_standby(
       id TEXT PRIMARY KEY, seen INTEGER NOT NULL, mode TEXT NOT NULL, intent TEXT, deadline INTEGER)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS orch_returns(
-      task TEXT PRIMARY KEY, node TEXT NOT NULL, name TEXT NOT NULL, expires INTEGER NOT NULL,
-      size INTEGER, hash TEXT, next INTEGER DEFAULT 0, failure TEXT)`);
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS orch_return_parts(
-      task TEXT NOT NULL, idx INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task,idx),
-      FOREIGN KEY(task) REFERENCES orch_returns(task) ON DELETE CASCADE)`);
+    initReturns(this.sql);
     this.expire();
   }
   one(query,...args) {return this.sql.exec(query,...args).toArray()[0];}
@@ -173,7 +181,7 @@ export class CloudControl {
           !name || (p.command==='cargo' && !this.projects.extended(id)) ||
           !['awaiting_approval','queued','dispatched','running','succeeded'].includes(t.state)) return invalid();
       this.expire();
-      if(this.one('SELECT count(*) AS n FROM orch_returns').n>=8) return error('回传队列已满。',429);
+      if(returnQueueFull(this.sql,limit)) return error('回传队列已满。',429);
       this.sql.exec('INSERT INTO orch_returns(task,node,name,expires) VALUES(?,?,?,?)',task,id,name,now+ttl);
       return json({pending:true});
     }

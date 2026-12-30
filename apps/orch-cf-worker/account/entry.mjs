@@ -49,7 +49,8 @@ async function route(req,env) {
     return new Response(asset.body,{headers:{'Content-Type':'application/octet-stream',
       'X-Content-Type-Options':'nosniff','Cache-Control':'public, max-age=31536000, immutable'}});
   }
-  if(req.headers.has('X-Orch-Hub-Id') || req.headers.has('X-Orch-Owner') || req.headers.has('X-Orch-Naccount-Vault')) return error('不接受客户端指定资源归属。',403);
+  if(req.headers.has('X-Orch-Hub-Id') || req.headers.has('X-Orch-Owner') || req.headers.has('X-Orch-Naccount-Vault') ||
+      req.headers.has('X-Orch-Live-Binding')) return error('不接受客户端指定资源归属。',403);
   if(path==='/v1/loom/enroll') {
     if(req.method!=='POST' || url.search) return error('未知的 Loom 登记请求。',404);
     return enroll(req,env,cfg);
@@ -91,26 +92,30 @@ async function route(req,env) {
   const machine=/^\/w\/([a-f0-9]{64})(\/.*)$/.exec(path);
   if(machine) {
     const [,id,rest]=machine;
-    const syncMatch=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt)$/.exec(rest);
+    const syncMatch=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|local-pair|otter-pair)$/.exec(rest);
+    const managedPair=bindingStatusEnabled(cfg,env) && req.method==='POST' && ['local-pair','otter-pair'].includes(syncMatch?.[2]);
     const publish=req.method==='PUT' && syncMatch?.[2]==='publish';
     const receipt=receiptPreview(cfg,env) && req.method==='POST' && syncMatch?.[2]==='receipt';
-    if(!url.search && (publish || (catalogPreview(cfg) && receipt))) {
+    if(!url.search && (publish || managedPair || (catalogPreview(cfg) && receipt))) {
       // Finish bounded ingress before DO forwarding: a DO returning 413
       // mid-stream can otherwise truncate the outer Worker's error response.
-      const {data,status}=await readBoundedBytes(req,AbortSignal.timeout(10000),receipt?RECEIPT_LIMIT:CATALOG_LIMIT,true);
+      const {data,status}=await readBoundedBytes(req,AbortSignal.timeout(10000),publish?CATALOG_LIMIT:RECEIPT_LIMIT,true);
       if(status) return error('目录请求无效。',status);
+      let verifiedBinding=null;
       if(bindingStatusEnabled(cfg,env)) {
         const check=await queryBindingStatus(env,cfg,id,syncMatch[1]);
         if(check.observation==='revoked') return error('该 Loom 绑定已在 NAccount 撤销。',403);
         if(check.observation==='not_found') return error(receipt?'未确认回执。':'未在当前工作区登记该 Loom。',404);
         if(check.observation==='denied') return error('该 Loom 绑定当前未获 NAccount 授权。',403);
         if(check.observation!=='active') return error('无法复核 Loom 绑定状态，请稍后重试。',503);
+        verifiedBinding=`${check.bindingVersion}:${check.enrollmentGeneration}`;
       }
       const bounded=new Request(req.url,{method:req.method,headers:{'Content-Type':'application/json'},body:data});
-      return workspaceRequest(bounded,env,id,rest,false);
+      return workspaceRequest(bounded,env,id,rest,false,null,verifiedBinding);
     }
     const allowed=(rest==='/v1/nodes/ws' && req.method==='GET' && req.headers.get('Upgrade')?.toLowerCase()==='websocket') ||
       (rest==='/v1/pairing/complete' && req.method==='POST') ||
+      (rest==='/v1/loom-outputs' && req.method==='POST' && !url.search) ||
       (cloudAssets && ['/v1/cloud-joins','/v1/cloud-control'].includes(rest) && req.method==='POST' && !url.search) ||
       (rest.startsWith('/v1/snapshots/') && ['GET','PUT'].includes(req.method)) ||
       (rest==='/mcp' && req.method==='POST' && req.headers.get('Authorization')?.startsWith('Bearer orch_mcp_'));

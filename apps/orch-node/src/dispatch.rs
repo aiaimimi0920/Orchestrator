@@ -46,6 +46,7 @@ pub(super) struct Jobs {
     active: Arc<AtomicU32>,
     controls: Mutex<HashMap<String, Controls>>,
     screens: Mutex<ScreenCache>,
+    relay: Option<Arc<otter::Relay>>,
     #[cfg(windows)]
     residents: Option<Arc<ResidentPool>>,
 }
@@ -56,12 +57,14 @@ impl Jobs {
         frames: outbound::Outbound,
         active: Arc<AtomicU32>,
         residents: Option<Arc<ResidentPool>>,
+        relay: Option<Arc<otter::Relay>>,
     ) -> Self {
         #[cfg(not(windows))]
         let _ = residents;
         Self {
             #[cfg(windows)]
             residents,
+            relay,
             cfg,
             frames,
             active,
@@ -251,6 +254,22 @@ impl Jobs {
         interrupt: watch::Receiver<bool>,
         logs: outbound::Logs,
     ) -> Result<ExecutionOutcome> {
+        if self.relay.is_some() || self.cfg.node_id.starts_with("orch-loom-") {
+            anyhow::ensure!(
+                restricted_build_matches(&self.cfg.profile, &task.req)
+                    && task.state == TaskState::Dispatched
+                    && task.assigned_node_id.as_ref() == Some(&self.cfg.node_id)
+                    && task.retry_count == 0
+                    && valid_task_id(&task.task_id)
+                    && matches!(task.sync_plan, Some(SyncPlan::LocalClosedLoop { .. }))
+                    && (task.req.is_resident() && self.relay.is_none()) == delegated.is_some()
+                    && task.granted_leases.is_empty(),
+                "dispatch outside approved Loom scope"
+            );
+            if let Some(relay) = &self.relay {
+                relay.authorize(&self.cfg, task)?;
+            }
+        }
         if let Some(SyncPlan::LocalClosedLoop { workspace_path }) = &task.sync_plan {
             discovery::check_workspace_binding(
                 &self.cfg.profile.workspaces,
@@ -308,6 +327,7 @@ impl Jobs {
         else {
             return Ok(cancelled());
         };
+        let output = orch_drivers::loom_output::Output::prepare(task, workspace.path())?;
         let mut result = if *cancel.borrow() {
             Ok(cancelled())
         } else {
@@ -320,11 +340,36 @@ impl Jobs {
                     delegated_mcp_token: delegated,
                     interrupt_rx: Some(interrupt),
                 },
-                cancel,
+                cancel.clone(),
                 logs.clone(),
             )
             .await
         };
+        if let (Some(output), Ok(outcome)) = (output, &mut result) {
+            if outcome.kind == ExecutionOutcomeKind::Completed && outcome.exit_code == 0 {
+                let upload = async {
+                    if let Some(relay) = &self.relay {
+                        relay.upload(output, task, &self.cfg.node_id).await
+                    } else {
+                        output
+                            .upload(
+                                task,
+                                &self.cfg.hub_http_url,
+                                &self.cfg.node_id,
+                                &self.cfg.node_token,
+                            )
+                            .await
+                    }
+                };
+                result = tokio::select! {
+                    _ = cancel.wait_for(|v| *v) => Ok(cancelled()),
+                    receipt = tokio::time::timeout(Duration::from_secs(if task.req.wants_loom_bundle() {300} else {90}), upload) => match receipt {
+                        Ok(Ok(hash)) => {outcome.summary.push_str(&format!("; SHA-256 {hash}"));result},
+                        _ => Err(anyhow::anyhow!("compiler succeeded but artifact return failed; do not replay automatically")),
+                    }
+                };
+            }
+        }
         if matches!(task.req.payload, TaskPayload::AgentDispatch { .. }) {
             let completed = result
                 .as_ref()

@@ -50,7 +50,7 @@ function loomSource(entry) {
 function loomChild(host,target,resource) {
   const otter=host.apps.find(a=>a.appId==='otter');
   const available=target?.available===true && host.online===true && host.enabled===true;
-  const busy=resource?.busy || (otter?.connected && ['running','busy'].includes(otter.executionState));
+  const busy=resource?.busy || (!host.isLocal && otter?.connected && ['running','busy'].includes(otter.executionState));
   const status=host.enabled===false?'off':host.online===false?'error':busy?'busy':!available||!resource?'pending':
     cloudUnit(resource).status;
   const health=host.enabled===false?'未启用':host.online===false?'离线':!target?'待同步':
@@ -63,7 +63,8 @@ function deviceUnits(nodes,sources) {
   const targets=new Map((state.builds?.loom_targets||[]).map(t=>[`${t.loom_id}:${t.host_id}`,t]));
   const builds=new Map((state.builds?.resources||[]).filter(r=>r.provider==='loom').map(r=>[r.id,r]));
   const direct=new Set(nodes.map(n=>n.node_id)),registered=new Map(sources.map(s=>[s.loom.loomId,s.loom]));
-  const units=nodes.map(n=>{
+  const executors=new Map(nodes.filter(n=>n.node_id.startsWith('orch-loom-')).map(n=>[n.node_id,n]));
+  const units=nodes.filter(n=>!executors.has(n.node_id)).map(n=>{
     const u=localUnit(n),loom=registered.get(n.node_id),c=cloud.get(n.node_id);
     if(c && Object.hasOwn(buildProviders,c.provider)) {
       const live=c.joined===true && ['ready','busy'].includes(c.status) && n.online && n.workspaces?.length;
@@ -78,12 +79,24 @@ function deviceUnits(nodes,sources) {
     return loom?{...u,loom,provider:'loom',type:'loom',usage:'Loom 直连',env:`${loom.label||loom.loomId} · 主机`,system:u.system+' · '+n.node_id}:u;
   });
   for(const {loom,hosts,catalog} of sources) for(const host of hosts) {
-    // The bridge pairs exactly the installation as node_id=loomId. Descendant IDs are scoped to their own Loom.
-    if(host.isLocal && direct.has(loom.loomId)) continue;
     const t=targets.get(`${loom.loomId}:${host.hostId}`);
     const target=t && t.enrollment_generation===loom.enrollmentGeneration && t.binding_version===loom.bindingVersion &&
       t.catalog_revision===catalog.catalogRevision && Number.isSafeInteger(t.expires_at) && t.expires_at>Date.now()?t:null;
-    const info=host.isLocal?{status:'readonly',health:host.enabled===false?'快照已停用':host.online===true?'快照时在线':host.online===false?'快照时离线':'在线未知',
+    if(host.isLocal && direct.has(loom.loomId)) {
+      if(!target) continue;
+      const index=units.findIndex(u=>u.raw.node_id===loom.loomId);
+      if(index>=0) units.splice(index,1);
+    }
+    const executor=executors.get(target?.node_id);
+    if(executor) {
+      const enabled=target.available && target.compute_until>Date.now() && host.enabled && host.online;
+      units.push({...localUnit(executor),key:`loom:${loom.loomId}:${host.hostId}`,loom,provider:'loom',type:'loom',
+        name:host.name||host.hostId,env:`${loom.label||loom.loomId} · ${host.isLocal?'主机':'下属设备'}`,
+        usage:host.isLocal?'Loom 计算':executor.tags?.includes('loom-managed-v1') && executor.tags.includes('loom-otter-v1')?'Otter 计算':'手工配对',
+        ...(!enabled?{verified:false,status:'off',health:target.available?'目录已过期':'通道未就绪',capacity:'—'}:{})});
+      continue;
+    }
+    const info=host.isLocal&&!target?{status:'readonly',health:host.enabled===false?'快照已停用':host.online===true?'快照时在线':host.online===false?'快照时离线':'在线未知',
       capacity:host.kind||'—',usage:'Loom 目录'}:loomChild(host,target,builds.get(target?.id));
     units.push({key:`loom:${loom.loomId}:${host.hostId}`,provider:'loom',type:'loom',raw:host,loom,catalog,
       name:host.name||host.hostId,env:`${loom.label||loom.loomId} · ${host.isLocal?'主机':'下属设备'}`,
@@ -93,13 +106,14 @@ function deviceUnits(nodes,sources) {
 }
 function loomPoolRow(u) {
   const r=u.resource,button=(op,label)=>buildButton(u.target.id,op,label);
-  const action=r?.current_job?buildButton(r.current_job,'inspect','继续处理'):
+  const pair=u.target?.compute_until>Date.now() && u.target.node_id && u.verified && u.target.available && u.status!=='busy' && !r?.current_job && !r?.queued;
+  const action=pair?button(u.raw.isLocal?'pair_loom':'otter_compute','接入计算'):r?.current_job?buildButton(r.current_job,'inspect','继续处理'):
     u.target?.available && u.verified && u.status!=='busy' && !r?.queued?button('probe_loom','编译探测'):'';
   const controls=!r?'':`<p>${esc(r.policy?.project||'未授权项目')} · ${esc(r.id)}</p><div class="n-row">
     ${!r.current_job&&!r.queued&&u.target.available?button('configure',r.policy?'修改项目授权':'项目授权'):''}
     ${r.enabled?button('disable','停用'):r.connected&&r.policy&&u.target.available?button('enable','启用'):''}</div>`;
   return poolUnitRow(u,action,`<p>${esc(u.loom.loomId)} · ${esc(u.raw.hostId)} · ${esc(dateTime(u.catalog.publishedAtMs))}</p>
-    ${loomChannels(u.raw)}${controls}`);
+    ${loomChannels(u.raw)}${pair&&!u.raw.isLocal?button('pair_loom','手工配对（仅命令）'):''}${pair?button('probe_loom','人工编译探测'):''}${controls}`);
 }
 function loomPoolHint(type,looms,sources,devices) {
   if(type!=='loom' && type!=='all') return '';
@@ -214,7 +228,7 @@ function enrollmentLoomDevices() {
   message('pool-loom-hint',hint);
   show('pool-loom-choice',devices.length>0);
   html('pool-loom-device','<option value="">全部共享设备</option>'+devices.map(u=>
-    `<option value="${esc(u.key)}">${esc(u.name)} · ${esc(u.loom.label||u.loom.loomId)} · ${u.catalog?poolStates[u.status]:'直连'}</option>`).join(''));
+    `<option value="${esc(u.key)}">${esc(u.name)} · ${esc(u.loom.label||u.loom.loomId)} · ${u.catalog?poolStates[u.status]:esc(u.usage)}</option>`).join(''));
   return devices;
 }
 function sshChoices() {
@@ -294,6 +308,7 @@ function syncEnrollmentProvider(method='orch') {
   const cloud=Object.hasOwn(buildProviders,provider),workspace=state.mode==='naccount' && !!state.account?.workspace;
   message('pool-enroll-error'); clearSecret('pool-pair');
   show('pool-cloud-fields',cloud); show('pool-loom-fields',loom); show('pool-local-fields',local);
+  show('loom-executor',false); clearSecret('loom-pair'); text('loom-command','');
   syncCloudMode(provider);
   show('pool-loom-link',loom && workspace);
   if(loom) enrollmentLoomDevices();
@@ -373,6 +388,7 @@ async function submitEnrollment(trigger) {
   } finally { $('build-provider').disabled=!!state.cloudJoining; }
 }
 function closeEnrollment() {
+  show('loom-executor',false); clearSecret('loom-pair'); text('loom-command',''); text('loom-executor-name','');
   if(state.cloudJoining) stopCloudJoin();
   syncCloudMode('');
   html('pool-ssh-target',''); text('pool-ssh-hint',''); $('pool-ssh-name').value='';

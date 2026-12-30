@@ -320,9 +320,12 @@ fn falls_back_to_lan_git_worktree_when_primary_needs_other_os_or_saturated() {
         None,
     );
     let mut req = base_req(Some("AppA"));
-    req.required_os = Some(OsFamily::Linux);
-
     let mut nodes = [pc_a, pc_b];
+    // The primary is eligible, but its 98% CPU load outweighs soft locality.
+    let saturated = router.select_node(&nodes, &req, "busy").unwrap();
+    assert_eq!(saturated.target_node_id, "pc-b");
+
+    req.required_os = Some(OsFamily::Linux);
     let decision = router.select_node(&nodes, &req, "t-2").unwrap();
     assert_eq!(decision.target_node_id, "pc-b");
     assert!(matches!(

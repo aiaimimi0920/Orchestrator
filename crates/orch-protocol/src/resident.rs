@@ -24,6 +24,10 @@ pub fn resident_tag(agent: &AgentKind, project: &str) -> String {
     format!("herdr:v1:{}:{project}", agent.as_tag())
 }
 
+pub fn resident_write_tag(project: &str) -> String {
+    format!("herdr:write:v1:agent:codex:{project}")
+}
+
 /// Opaque correlation id, NOT a capability or a terminal address.
 pub fn valid_resident_handle(handle: &str) -> bool {
     handle.strip_prefix("hc1:").is_some_and(|id| {
@@ -35,6 +39,24 @@ pub fn valid_resident_handle(handle: &str) -> bool {
 }
 
 impl SubmitTaskRequest {
+    pub fn resident_writes(&self) -> bool {
+        matches!(
+            self.payload,
+            TaskPayload::AgentDispatch {
+                session_mode: AgentSessionMode::HerdrInteractive,
+                role_template: Some(AgentRoleTemplate::Implementer),
+                ..
+            }
+        )
+    }
+    // A Loom workspace is local to its pinned executor but must never become
+    // the primary snapshot source for other nodes with the same project ID.
+    fn resident_local(&self, node: &NodeProfile, w: &crate::WorkspaceDescriptor) -> bool {
+        w.is_primary_worktree
+            || (node.node_id.starts_with("orch-loom-")
+                && self.pinned_node_id.as_ref() == Some(&node.node_id)
+                && node.tags.iter().any(|tag| tag == "loom-managed-v1"))
+    }
     pub fn is_resident(&self) -> bool {
         matches!(
             self.payload,
@@ -70,12 +92,14 @@ impl SubmitTaskRequest {
             return Err("Herdr requires operator approval and max_retries:0");
         }
         if *agent != AgentKind::Codex
-            || matches!(
-                role_template,
-                Some(AgentRoleTemplate::Implementer | AgentRoleTemplate::Verifier)
-            )
+            || matches!(role_template, Some(AgentRoleTemplate::Verifier))
+            || (self.resident_writes()
+                && !self
+                    .pinned_node_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("orch-loom-")))
         {
-            return Err("Herdr v1 supports read-only Codex review or investigation only");
+            return Err("Herdr requires Codex review/investigation or a pinned Loom implementer");
         }
         if self
             .project_id
@@ -105,6 +129,14 @@ impl SubmitTaskRequest {
         let Some(project) = &self.project_id else {
             return false;
         };
+        if self.resident_writes()
+            && (!node.node_id.starts_with("orch-loom-")
+                || self.pinned_node_id.as_ref() != Some(&node.node_id)
+                || !node.tags.iter().any(|t| t == "loom-managed-v1")
+                || !node.tags.contains(&resident_write_tag(project)))
+        {
+            return false;
+        }
         // Dedicated executable; no dependency on a second headless CLI on PATH.
         let agent_tag = agent.as_tag();
         let has_tag = node.tags.iter().any(|tag| {
@@ -117,7 +149,7 @@ impl SubmitTaskRequest {
             && node
                 .workspaces
                 .iter()
-                .any(|w| w.is_primary_worktree && &w.project_id == project)
+                .any(|w| self.resident_local(node, w) && &w.project_id == project)
     }
 }
 
@@ -152,7 +184,7 @@ impl TaskRecord {
             || self.assigned_node_id.as_ref() != Some(&node.node_id)
             || self.retry_count != 0
             || !matches!(&self.sync_plan, Some(SyncPlan::LocalClosedLoop { workspace_path })
-                if node.workspaces.iter().any(|w| w.is_primary_worktree
+                if node.workspaces.iter().any(|w| self.req.resident_local(node, w)
                     && Some(&w.project_id) == self.req.project_id.as_ref() && &w.root_path == workspace_path))
         {
             return Err("Herdr requires the original enabled project on its local worker");

@@ -3,6 +3,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "otter/pipe.rs"]
+mod otter;
+
 fn inspect(path: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_orch-node"))
         .arg("--inspect-scratch")

@@ -10,6 +10,7 @@ mod execution_tests;
 #[cfg(windows)]
 pub mod herdr;
 mod ipc;
+pub mod loom_output;
 mod manifests;
 mod output;
 mod paths;
@@ -184,6 +185,9 @@ pub fn detect_toolchain_tags() -> Vec<String> {
         ("cargo", "rust"),
         ("rustc", "rustc"),
         ("cc", "cc"),
+        ("gcc", "gcc"),
+        ("clang", "clang"),
+        ("clang++", "clang++"),
         ("g++", "cxx"),
         ("node", "node"),
         ("git", "git"),

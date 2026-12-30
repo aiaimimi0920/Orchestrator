@@ -9,10 +9,12 @@ pub(super) struct Config {
     app: String,
     pub codex: String,
     pub codex_home: String,
+    #[serde(default)]
+    pub writable_projects: std::collections::BTreeSet<String>,
     pub spaces: BTreeMap<String, String>,
 }
 
-fn normalized(path: &Path, dir: bool) -> Result<PathBuf> {
+fn normalized(path: &Path, dir: bool) -> Result<String> {
     ensure!(
         path.is_absolute()
             && path.to_str().is_some_and(|s| s
@@ -43,16 +45,31 @@ fn normalized(path: &Path, dir: bool) -> Result<PathBuf> {
             .is_some_and(|p| p.eq_ignore_ascii_case("C:\\")),
         "non-local Herdr path"
     );
-    Ok(PathBuf::from(plain))
+    Ok(plain.to_owned())
 }
 
 pub(super) fn local_dir(path: &Path) -> Result<PathBuf> {
-    normalized(path, true)
+    normalized(path, true).map(PathBuf::from)
 }
 
 impl Config {
     pub async fn load(path: &Path, profile: &NodeProfile) -> Result<Self> {
-        let path = normalized(path, false)?;
+        // A project need not have its own Space to be writable by another task.
+        // Check all declared roots before reading configuration or running tools.
+        let projects = profile
+            .workspaces
+            .iter()
+            .map(|w| local_dir(Path::new(&w.root_path)))
+            .collect::<Result<Vec<_>>>()?;
+        let private_file = |file: &Path| -> Result<String> {
+            let file = normalized(file, false)?;
+            ensure!(
+                !projects.iter().any(|p| overlap(p, Path::new(&file))),
+                "Herdr config and executables must be separate from projects"
+            );
+            Ok(file)
+        };
+        let path = private_file(path)?;
         let mut raw = String::new();
         tokio::fs::File::open(path)
             .await?
@@ -60,17 +77,19 @@ impl Config {
             .read_to_string(&mut raw)
             .await?;
         ensure!(raw.len() <= 65536, "Herdr config too large");
-        let cfg: Self =
+        let mut cfg: Self =
             toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid Herdr config"))?;
-        for exe in [&cfg.hc, &cfg.app, &cfg.codex] {
-            let path = normalized(Path::new(exe), false)?;
+        for exe in [&mut cfg.hc, &mut cfg.app, &mut cfg.codex] {
+            *exe = private_file(Path::new(exe))?;
             ensure!(
-                path.extension()
+                Path::new(exe)
+                    .extension()
                     .is_some_and(|s| s.eq_ignore_ascii_case("exe")),
                 "expected an .exe"
             );
         }
-        let home = local_dir(Path::new(&cfg.codex_home))?;
+        cfg.codex_home = normalized(Path::new(&cfg.codex_home), true)?;
+        let home = Path::new(&cfg.codex_home);
         let mut protected = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .into_iter()
@@ -85,18 +104,27 @@ impl Config {
         for p in protected {
             let p = if p.try_exists()? { local_dir(&p)? } else { p };
             ensure!(
-                !overlap(&home, &p),
+                !overlap(home, &p),
                 "provide a separate dedicated Codex home"
             );
         }
-        for workspace in &profile.workspaces {
-            let cwd = local_dir(Path::new(&workspace.root_path))?;
+        for cwd in &projects {
             ensure!(
-                !overlap(&home, &cwd),
+                !overlap(home, cwd),
                 "Codex home must be separate from projects"
             );
         }
         ensure!(!cfg.spaces.is_empty(), "missing Herdr project bindings");
+        ensure!(
+            cfg.writable_projects.is_empty()
+                || (profile.node_id.starts_with("orch-loom-")
+                    && profile.tags.iter().any(|t| t == "loom-managed-v1")
+                    && cfg
+                        .writable_projects
+                        .iter()
+                        .all(|p| cfg.spaces.contains_key(p))),
+            "writable projects require explicit managed Loom Space bindings"
+        );
         let layout = control(&cfg.app, &["ls"]).await?;
         for (project, space) in &cfg.spaces {
             let workspace = profile
@@ -109,13 +137,21 @@ impl Config {
         }
         let status = control(&cfg.hc, &["server", "status", "--json"]).await?;
         core_id(&status)?;
-        let mut args = pipe::CODEX_ARGS.to_vec();
-        args.push("--help");
-        let help = output(&cfg.codex, &args).await?;
-        ensure!(
-            help.contains("--stdio"),
-            "explicit Codex executable must support local --no-daemon app-server --stdio"
-        );
+        for writable in [false, true] {
+            if writable && cfg.writable_projects.is_empty() {
+                continue;
+            }
+            let help = read_output(
+                pipe::codex_command(&cfg.codex, &cfg.codex_home, writable)
+                    .current_dir(home)
+                    .arg("--help"),
+            )
+            .await?;
+            ensure!(
+                help.contains("--stdio"),
+                "explicit Codex executable must support local --no-daemon app-server --stdio"
+            );
+        }
         Ok(cfg)
     }
 }
@@ -127,9 +163,12 @@ fn overlap(a: &Path, b: &Path) -> bool {
 }
 
 async fn output(exe: &str, args: &[&str]) -> Result<String> {
+    read_output(environment::payload_command(exe).args(args)).await
+}
+
+async fn read_output(command: &mut tokio::process::Command) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(8), async {
-        let mut child = environment::payload_command(exe)
-            .args(args)
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -199,6 +238,7 @@ pub(super) struct Terminal {
     tag: String,
     space: String,
     tab: String,
+    pane: String,
     cwd: PathBuf,
     pid: u32,
     host: Arc<pipe::Host>,
@@ -236,30 +276,36 @@ impl Terminal {
         Ok(())
     }
 
-    async fn placed(&self, cfg: &Config) -> Result<bool> {
+    async fn visible_pane(&self, cfg: &Config) -> Result<Option<String>> {
         let layout = control(&cfg.app, &["ls"]).await?;
         let s = local_space(&layout, &self.space, &self.cwd)?;
         let tabs = s["tabs"].as_array().context("missing Herdr tabs")?;
         let mut found = tabs.iter().filter(|t| t["id"] == self.tab);
         let Some(t) = found.next() else {
-            return Ok(false);
+            return Ok(None);
         };
         ensure!(found.next().is_none(), "duplicate Herdr tab");
         let panes = t["terminals"].as_array().context("missing Herdr panes")?;
-        Ok(panes
-            .iter()
-            .filter(|p| {
-                p["terminal"] == self.address && p["pane"].as_str().is_some_and(|p| !p.is_empty())
-            })
-            .count()
-            == 1)
+        let mut matches = panes.iter().filter(|p| p["terminal"] == self.address);
+        let Some(entry) = matches.next() else {
+            return Ok(None);
+        };
+        ensure!(matches.next().is_none(), "duplicate Herdr terminal in tab");
+        let Some(pane) = entry["pane"].as_str().filter(|p| !p.trim().is_empty()) else {
+            return Ok(None);
+        };
+        ensure!(
+            panes.iter().filter(|p| p["pane"] == pane).count() == 1,
+            "duplicate Herdr pane in tab"
+        );
+        Ok(Some(pane.to_owned()))
     }
 
     pub async fn verify(&self, cfg: &Config) -> Result<()> {
         self.identity(cfg).await?;
         ensure!(
-            self.placed(cfg).await?,
-            "Herdr pane not visible in approved project"
+            self.visible_pane(cfg).await?.as_deref() == Some(self.pane.as_str()),
+            "Herdr pane changed or not visible in approved project"
         );
         Ok(())
     }
@@ -349,12 +395,13 @@ pub(super) async fn launch(
     let created = get["created_ms"]
         .as_u64()
         .context("no Herdr creation time")?;
-    let t = Terminal {
+    let mut t = Terminal {
         core,
         address: address.into(),
         name,
         space: space.into(),
         tab,
+        pane: String::new(),
         tag,
         cwd: cwd.into(),
         pid,
@@ -367,8 +414,9 @@ pub(super) async fn launch(
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        if t.placed(cfg).await? {
+        if let Some(pane) = t.visible_pane(cfg).await? {
             t.identity(cfg).await?;
+            t.pane = pane;
             return Ok((t, server));
         }
     }

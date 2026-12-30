@@ -1,14 +1,17 @@
-//! Manual handoff only. A catalog lease is not remote execution permission.
+//! Catalog presence permits pairing, never command execution by itself.
 //! Keep host names and registry IDs out of persistent records and MCP inventory.
 use super::*;
 use orch_protocol::{
     LoomCatalogState, LoomHostConnectionKind, LoomHostIdentityScope, LoomRegistrationState,
+    NodeProfile, SubmitTaskRequest,
 };
 
 #[derive(Serialize)]
 pub(super) struct Target {
     id: String,
     epoch: String,
+    node_id: String,
+    compute_until: u64,
     loom_id: String,
     host_id: String,
     binding_version: u64,
@@ -16,6 +19,8 @@ pub(super) struct Target {
     catalog_revision: u64,
     expires_at: u64,
     pub available: bool,
+    #[serde(skip)]
+    local: bool,
     #[serde(skip)]
     pub name: String,
 }
@@ -58,25 +63,48 @@ impl Service<'_> {
                 continue;
             }
             for h in d.hosts {
-                if h.is_local || h.identity_scope != LoomHostIdentityScope::RegistryRecord {
-                    continue;
-                }
+                let connection = match (h.is_local, h.identity_scope) {
+                    (true, LoomHostIdentityScope::LoomInstallation) => {
+                        LoomHostConnectionKind::Local
+                    }
+                    (false, LoomHostIdentityScope::RegistryRecord)
+                        if h.apps.iter().any(|a| a.app_id == "otter") =>
+                    {
+                        LoomHostConnectionKind::DeviceSession
+                    }
+                    _ => continue,
+                };
                 let id = format!("loom-{}", sha(format!("{}:{}", d.loom_id, h.host_id)));
-                let epoch = sha(format!(
-                    "{id}:{}:{}",
-                    d.binding_version, d.enrollment_generation
-                ));
-                let session = h.connections.iter().any(|c| {
-                    c.kind == LoomHostConnectionKind::DeviceSession
-                        && c.online == Some(true)
-                        && c.state == "active"
-                });
-                let idle = h.apps.iter().any(|a| {
-                    a.app_id == "otter"
-                        && a.connected
-                        && a.execution_state.as_deref() == Some("idle")
-                });
+                // Re-enabling the same device must not revive approvals or queued
+                // work from a withdrawn grant. Refreshes and upgrades keep the grant.
+                let scope = format!("{id}:{}:{}", d.binding_version, d.enrollment_generation);
+                let epoch = match h.compute_epoch.as_deref() {
+                    None => sha(scope), // local and legacy manually paired hosts
+                    Some(grant)
+                        if !h.is_local
+                            && grant.len() == 64
+                            && grant
+                                .bytes()
+                                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+                    {
+                        sha(format!("{scope}:{grant}"))
+                    }
+                    Some(_) => continue,
+                };
+                let session = h
+                    .connections
+                    .iter()
+                    .any(|c| c.kind == connection && c.online == Some(true) && c.state == "active");
+                let idle = h.is_local
+                    || h.apps.iter().any(|a| {
+                        a.app_id == "otter"
+                            && a.connected
+                            && a.execution_state.as_deref() == Some("idle")
+                    });
                 targets.push(Target {
+                    local: h.is_local,
+                    node_id: format!("orch-loom-{}", sha(format!("{epoch}:{}", h.is_local))),
+                    compute_until: expires_at.min(published.saturating_add(60_000)),
                     id,
                     epoch,
                     loom_id: d.loom_id.clone(),
@@ -95,18 +123,84 @@ impl Service<'_> {
 
     pub(super) fn available(&self, r: &Resource) -> bool {
         r.provider != Provider::Loom
-            || self
-                .loom_targets()
+            || self.loom_targets().iter().any(|t| {
+                t.matches(r)
+                    && t.available
+                    && matches!(self.registry.get_node_auth_raw(&t.node_id), Ok(None))
+            })
+    }
+
+    // Public /nodes and MCP inventory must not advertise withdrawn or stale capacity.
+    // Preserve raw socket state internally for disconnects and running task receipts.
+    pub(crate) fn mask_inactive_loom_nodes(&self, nodes: &mut [orch_protocol::NodeProfile]) {
+        let targets = self.loom_targets();
+        let now = self.now();
+        for n in nodes
+            .iter_mut()
+            .filter(|n| n.node_id.starts_with("orch-loom-"))
+        {
+            if !targets
                 .iter()
-                .any(|t| t.matches(r) && t.available)
+                .any(|t| t.node_id == n.node_id && t.available && now < t.compute_until)
+            {
+                n.online = false;
+                n.metrics.max_concurrency = 0;
+                n.workspaces.clear();
+            }
+        }
+    }
+
+    pub(crate) fn require_loom_executor(&self, node_id: &str) -> R<&'static str> {
+        let target = self
+            .loom_targets()
+            .into_iter()
+            .find(|t| t.node_id == node_id && t.available && self.now() < t.compute_until)
+            .ok_or("Loom device offline, busy or catalog stale")?;
+        if self.active()?.iter().any(|j| j.resource_id == target.id) {
+            return Err(CONFLICT.into());
+        }
+        Ok(if target.local { "local" } else { "otter" })
+    }
+
+    // Check the original pairing as well as the current catalog on admission,
+    // delayed delivery and every new resident turn. Manual nodes stay build-only.
+    pub(crate) fn require_loom_task(&self, node: &NodeProfile, req: &SubmitTaskRequest) -> R<()> {
+        let target = self.require_loom_executor(&node.node_id)?;
+        if (req.is_resident() || req.wants_loom_output())
+            && crate::nodes::loom_scope(node) != Some(target)
+        {
+            return Err("Herdr and output return require a managed Loom host".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn pair_loom(&self, id: &str, epoch: &str) -> R<Value> {
+        let t = self
+            .loom_targets()
+            .into_iter()
+            .find(|t| t.id == id && t.epoch == epoch)
+            .ok_or(INVALID)?;
+        self.require_loom_executor(&t.node_id)?;
+        if self.registry.get_node_auth_raw(&t.node_id)?.is_some() {
+            return Err(CONFLICT.into());
+        }
+        let code = format!("orch_loom_{}", self.clock.random_hex(24));
+        let expires_at_ms = self.now().saturating_add(120_000).min(t.expires_at);
+        self.registry.insert_pairing_code(
+            &crate::nodes::cloud_code_key(&t.node_id, &code),
+            "loom",
+            expires_at_ms,
+        )?;
+        Ok(json!({"node_id":t.node_id,"pairing_code":code,"expires_at_ms":expires_at_ms}))
     }
 
     pub(super) fn probe_loom(&self, id: &str, epoch: &str) -> R<Value> {
-        if !self
-            .loom_targets()
-            .iter()
-            .any(|t| t.id == id && t.epoch == epoch && t.available)
-        {
+        if !self.loom_targets().iter().any(|t| {
+            t.id == id
+                && t.epoch == epoch
+                && t.available
+                && matches!(self.registry.get_node_auth_raw(&t.node_id), Ok(None))
+        }) {
             return Err("Loom device unavailable; refresh the device catalog".into());
         }
         if self.active()?.iter().any(|j| j.resource_id == id) {

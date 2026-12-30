@@ -220,7 +220,11 @@ impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> OrchestratorEngine<S, N,
 
 impl<S: HubStorage, N: NodeSignalSink, C: EntropyClock> McpBackend for OrchestratorEngine<S, N, C> {
     fn list_nodes(&self) -> Result<Vec<NodeProfile>, String> {
-        self.storage.list_nodes(false)
+        let mut nodes = self.storage.list_nodes(false)?;
+        if nodes.iter().any(|n| n.node_id.starts_with("orch-loom-")) {
+            self.build_service()?.mask_inactive_loom_nodes(&mut nodes);
+        }
+        Ok(nodes)
     }
 
     fn supports_loom_domains(&self) -> bool {

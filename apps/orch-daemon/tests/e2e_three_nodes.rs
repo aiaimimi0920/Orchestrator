@@ -448,7 +448,7 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
     assert_eq!(lease_grant.account_id, "gdrive-backup");
 
     // 5. Submit 2-Step Multi-Machine DAG Pipeline with Approval Gate via MCP (`workflows_submit_dag`)!
-    // Step 1: BuildTest `rustc --version` on AppA (`windows-desktop` LocalClosedLoop)
+    // Step 1 requires AppA's primary worktree even if live CPU telemetry would prefer a LAN peer.
     // Step 2 (depends on Step 1 + `requires_approval: true`): Trigger `custom-render` IPC on `windows-laptop` (`LanGitWorktree`)!
     let dag_rpc: JsonRpcResponse = client
         .post(format!("{base_url}/mcp"))
@@ -468,7 +468,7 @@ async fn end_to_end_three_nodes_dag_approval_cancel_cooldown_and_scoped_mcp() {
                             "task": {
                                 "title": "Step 1: Verify rustc on Desktop",
                                 "project_id": "AppA",
-                                "affinity": "prefer_local",
+                                "affinity": "pin_local_only",
                                 "required_tags": ["rust"],
                                 "payload": {
                                     "kind": "build_test",

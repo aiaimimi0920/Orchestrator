@@ -49,6 +49,339 @@ fn probe(t: &Value) -> Value {
 }
 
 #[test]
+fn only_managed_local_herdr_can_resume_and_drain_requires_idle() {
+    exercise_managed_herdr(false);
+}
+
+#[test]
+fn signed_otter_supports_outputs_writable_herdr_and_resume_but_manual_local_does_not() {
+    exercise_managed_herdr(true);
+}
+
+fn exercise_managed_herdr(otter: bool) {
+    let h = engine();
+    let mut local = domain('a').hosts[0].clone();
+    local.host_id = "local".into();
+    local.is_local = true;
+    local.identity_scope = LoomHostIdentityScope::LoomInstallation;
+    local.connections[0].kind = LoomHostConnectionKind::Local;
+    local.apps.clear();
+    h.storage.0.borrow_mut().looms[0].hosts.push(local);
+    if otter {
+        h.storage.0.borrow_mut().looms[0].hosts[0].compute_epoch = Some("a".repeat(64));
+    }
+    let targets = &h.build_service().unwrap().dashboard().unwrap()["loom_targets"];
+    let local = targets[1]["node_id"].as_str().unwrap();
+    let remote = targets[0]["node_id"].as_str().unwrap();
+    let (host, manual) = if otter {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+    let register = |id: &str, writable: &str| {
+        let mut profile = NodeProfile {
+            node_id: id.into(),
+            display_name: "unit".into(),
+            os: OsFamily::Windows,
+            tags: vec![
+                "loom-managed-v1".into(),
+                "loom-output-v1".into(),
+                "loom-bundle-v1".into(),
+                resident_write_tag(writable),
+                resident_tag(&AgentKind::Codex, "demo"),
+            ],
+            agents: vec![AgentKind::Codex],
+            apps: vec![],
+            lan: LanFingerprint {
+                lan_segment_id: "test".into(),
+                local_ips: vec![],
+                peer_probe_port: None,
+                project_origin_id: None,
+            },
+            workspaces: vec![WorkspaceDescriptor {
+                project_id: "demo".into(),
+                root_path: "C:/demo".into(),
+                is_primary_worktree: true,
+                git_branch: None,
+                lan_git_url: None,
+            }],
+            metrics: NodeMetrics::default(),
+            online: true,
+            last_heartbeat_ms: 1,
+        };
+        if id == remote {
+            profile.tags.push("loom-otter-v1".into());
+        }
+        if id == manual {
+            profile.tags.retain(|tag| tag != "loom-managed-v1");
+        }
+        if h.storage.get_node_auth_raw(id).unwrap().is_none() {
+            let target = if id == local {
+                &targets[1]
+            } else {
+                &targets[0]
+            };
+            let pair = h
+                .build_service()
+                .unwrap()
+                .manage(json!({
+                    "action":"pair_loom", "id":target["id"], "epoch":target["epoch"]
+                }))
+                .unwrap();
+            let code = pair["pairing_code"].as_str().unwrap();
+            let complete = |p: &NodeProfile| {
+                h.complete_pairing(CompletePairingRequest {
+                    pairing_code: code.into(),
+                    profile: p.clone(),
+                })
+            };
+            let mut forged = profile.clone();
+            if id == manual {
+                forged.tags.push("loom-managed-v1".into());
+            } else {
+                // The account Worker marks this exact digest after checking
+                // the installation proof. A manual code cannot claim it.
+                assert!(complete(&profile).is_err());
+                let key = crate::nodes::cloud_code_key(id, code);
+                let scope = if id == local { "local" } else { "otter" };
+                let mut inner = h.storage.0.borrow_mut();
+                let expiry = inner.pairing_codes.remove(&key).unwrap();
+                inner.pairing_codes.insert(format!("{key}:{scope}"), expiry);
+                forged.tags.retain(|t| t != "loom-managed-v1");
+            }
+            assert!(complete(&forged).is_err());
+            let mut wrong_scope = profile.clone();
+            if id == local {
+                wrong_scope.tags.push("loom-otter-v1".into());
+            } else {
+                wrong_scope.tags.retain(|tag| tag != "loom-otter-v1");
+            }
+            if id != manual {
+                assert!(complete(&wrong_scope).is_err());
+            }
+            let paired = complete(&profile).unwrap();
+            assert!(h.storage.0.borrow().pairing_codes.is_empty());
+            assert!(h
+                .node_credentials_match(id, &paired.node_token, &profile)
+                .unwrap());
+            assert!(!h
+                .node_credentials_match(id, &paired.node_token, &forged)
+                .unwrap());
+            if id != manual {
+                assert!(!h
+                    .node_credentials_match(id, &paired.node_token, &wrong_scope)
+                    .unwrap());
+            }
+            assert!(complete(&profile).is_err());
+        }
+        h.mark_node_connected(profile.clone()).unwrap();
+        h.update_heartbeat(id, profile.metrics, profile.workspaces, 10)
+            .unwrap();
+    };
+    register(manual, "demo");
+    assert!(h
+        .storage
+        .get_node_auth_raw(manual)
+        .unwrap()
+        .unwrap()
+        .1
+        .tags
+        .is_empty());
+    register(host, "other");
+    let req = |id: &str| {
+        serde_json::from_value::<SubmitTaskRequest>(json!({"title":"review","project_id":"demo","pinned_node_id":id,
+        "payload":{"kind":"agent_dispatch","agent":"codex","prompt":"check","session_mode":"herdr_interactive"}})).unwrap()
+    };
+    assert!(h.dispatch_task(req(manual)).is_err());
+    let implement = |id: &str| {
+        let mut r = req(id);
+        if let TaskPayload::AgentDispatch { role_template, .. } = &mut r.payload {
+            *role_template = Some(AgentRoleTemplate::Implementer);
+        }
+        r
+    };
+    assert!(h.dispatch_task(implement(manual)).is_err());
+    assert!(h.dispatch_task(implement(host)).is_err());
+    register(host, "demo");
+    let output = |id: &str, name: &str| {
+        serde_json::from_value::<SubmitTaskRequest>(json!({"title":"compile","project_id":"demo","pinned_node_id":id,
+        "required_tags":["loom-output-v1"],"payload":{"kind":"build_test","command":"rustc","args":["lib.rs","-o",name],"env":{}}})).unwrap()
+    };
+    assert!(h.dispatch_task(output(manual, "out.obj")).is_err());
+    let mut command = output(manual, "out.obj");
+    command.required_tags.clear();
+    assert_eq!(
+        h.dispatch_task(command).unwrap().state,
+        TaskState::AwaitingApproval
+    );
+    let mut bundle = output(host, "out.obj");
+    bundle.required_tags.push("loom-bundle-v1".into());
+    assert!(h.dispatch_task(bundle.clone()).is_err());
+    bundle.required_tags.remove(0);
+    assert_eq!(
+        h.dispatch_task(bundle).unwrap().req.loom_output(),
+        Some("orch-out.zip")
+    );
+    for bad in [
+        "../old",
+        "C:/other",
+        ".hidden",
+        "-flag",
+        "a:b",
+        "CON",
+        "dir\\file",
+    ] {
+        assert!(h.dispatch_task(output(host, bad)).is_err(), "{bad}");
+    }
+    let build = h.dispatch_task(output(host, "out.obj")).unwrap();
+    assert_eq!(build.state, TaskState::AwaitingApproval);
+    assert_eq!(build.req.loom_output(), Some("out.obj"));
+    let mut wrong = req(host);
+    wrong.max_retries = 1;
+    assert!(h.dispatch_task(wrong).is_err());
+    let node = || h.storage.get_node_with_token_hash(host).unwrap().unwrap().1;
+    assert!(!node().workspaces[0].is_primary_worktree);
+    let delayed = h.dispatch_task(req(host)).unwrap();
+    assert_eq!(delayed.state, TaskState::AwaitingApproval);
+    let rec = h.dispatch_task(implement(host)).unwrap();
+    assert_eq!(rec.state, TaskState::AwaitingApproval);
+    let t = h
+        .approve_task_internal(
+            &rec.task_id,
+            ApproveTaskRequest {
+                approved: true,
+                reason: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(t.state, TaskState::Dispatched);
+    h.drain_loom(host).unwrap();
+    assert_eq!(node().metrics.max_concurrency, 1);
+    let session = t.session.as_ref().unwrap().session_id.clone().unwrap();
+    assert!(valid_resident_handle(&session));
+    let finish = |task: &TaskRecord| {
+        h.apply_attempt_update(
+            Some(host),
+            &task.task_id,
+            Some(task.attempt()),
+            TaskState::Succeeded,
+            Some(0),
+            None,
+            Some(session.clone()),
+            30,
+        )
+        .unwrap()
+    };
+    finish(&t);
+    let next = || {
+        h.continue_task_internal(
+            &rec.task_id,
+            ContinueTaskRequest {
+                message: "next".into(),
+            },
+        )
+    };
+    let turn = next().unwrap();
+    assert_eq!(turn.state, TaskState::Dispatched);
+    assert_eq!(
+        turn.session.as_ref().unwrap().session_id.as_ref(),
+        Some(&session)
+    );
+    finish(&turn);
+    h.drain_loom(host).unwrap();
+    h.update_heartbeat(host, NodeMetrics::default(), node().workspaces, 40)
+        .unwrap();
+    assert_eq!(node().metrics.max_concurrency, 0);
+    h.handle_node_frame(host, NodeToHubFrame::LoomResume)
+        .unwrap();
+    assert_eq!(node().metrics.max_concurrency, 0);
+    h.update_heartbeat(host, NodeMetrics::default(), node().workspaces, 41)
+        .unwrap();
+    assert_eq!(node().metrics.max_concurrency, 1);
+    h.drain_loom(host).unwrap();
+    register(host, "other");
+    assert_eq!(node().metrics.max_concurrency, 1);
+    assert!(next().is_err());
+    register(host, "demo");
+    let index = if otter { 0 } else { 1 };
+    h.storage.0.borrow_mut().looms[0].hosts[index].enabled = false;
+    assert!(next().is_err());
+    h.storage.0.borrow_mut().looms[0].hosts[index].enabled = true;
+    if otter {
+        h.handle_node_disconnect(host).unwrap();
+        let approve_stale = |id: &str| {
+            let approved = h
+                .approve_task_internal(
+                    id,
+                    ApproveTaskRequest {
+                        approved: true,
+                        reason: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(approved.state, TaskState::Failed);
+            assert_eq!(
+                h.storage.get_task_state(id).unwrap(),
+                Some(TaskState::Failed)
+            );
+        };
+        let mut peer = h.storage.0.borrow_mut().looms[0].hosts.remove(index);
+        approve_stale(&build.task_id);
+        peer.compute_epoch = Some("b".repeat(64));
+        h.storage.0.borrow_mut().looms[0].hosts.insert(index, peer);
+        let refreshed = &h.build_service().unwrap().dashboard().unwrap()["loom_targets"];
+        assert_ne!(refreshed[0]["node_id"], host);
+        assert_eq!(refreshed[1]["node_id"], local);
+        approve_stale(&delayed.task_id);
+        assert!(h.dispatch_task(req(host)).is_err());
+    }
+    h.clock.0.set(60_003);
+    assert!(next().is_err());
+}
+
+#[test]
+fn local_and_otter_pairing_is_scoped_fresh_and_exclusive_with_handoff() {
+    let h = engine();
+    let mut local = domain('a').hosts[0].clone();
+    local.host_id = "device-000-local".into();
+    local.is_local = true;
+    local.identity_scope = LoomHostIdentityScope::LoomInstallation;
+    local.connections[0].kind = LoomHostConnectionKind::Local;
+    local.apps.clear();
+    h.storage.0.borrow_mut().looms[0].hosts.push(local);
+    let s = h.build_service().unwrap();
+    let targets = &s.dashboard().unwrap()["loom_targets"];
+    let (child, host, other) = (&targets[0], &targets[1], &targets[2]);
+    assert_eq!(host["host_id"], "device-000-local");
+    assert_ne!(child["node_id"], host["node_id"]);
+    assert_ne!(child["node_id"], other["node_id"]);
+    let pair = |t: &Value| s.manage(json!({"action":"pair_loom","id":t["id"],"epoch":t["epoch"]}));
+    for t in [host, child] {
+        let issued = pair(t).unwrap();
+        assert_eq!(issued["node_id"], t["node_id"]);
+        assert!(issued["pairing_code"]
+            .as_str()
+            .unwrap()
+            .starts_with("orch_loom_"));
+    }
+    h.storage.0.borrow_mut().looms[0].hosts[0].apps[0].execution_state = Some("running".into());
+    assert!(pair(child).is_err());
+    assert!(pair(host).is_ok());
+    h.storage.0.borrow_mut().looms[0].enrollment_generation += 1;
+    assert!(pair(host).is_err());
+    assert!(s
+        .require_loom_executor(child["node_id"].as_str().unwrap())
+        .is_err());
+    s.manage(probe(other)).unwrap();
+    assert!(pair(other).is_err());
+    let fresh = &s.dashboard().unwrap()["loom_targets"][1];
+    assert_ne!(host["node_id"], fresh["node_id"]);
+    h.clock.0.set(60_002);
+    assert!(pair(fresh).is_err());
+    assert!(s.manage(probe(fresh)).is_ok());
+}
+
+#[test]
 fn scoped_handoff_requires_current_loom_and_otter_but_never_enqueues_shell_work() {
     let h = engine();
     let s = h.build_service().unwrap();
