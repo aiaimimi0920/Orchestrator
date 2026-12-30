@@ -66,6 +66,12 @@ if(process.argv[2]==='--writer') {
         recovered.exec('PRAGMA query_only=ON');
         assert.equal(recovered.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
         const r=registry(recovered);
+        for(const live of [null,'1:2','1:1']) {
+          const req=request(id,'receipt',query);
+          if(live) req.headers.set('X-Orch-Live-Binding',live);
+          const checked=await receiveReceiptQuery(req,r,workspace,id,true);
+          assert.equal(checked.status,live!=='1:1'?409:phase==='before'?404:200);
+        }
         const ack=await receiveReceiptQuery(request(id,'receipt',query),r,workspace,id);
         assert.equal(ack.status,phase==='before'?404:200);
         if(phase==='after') assert.deepEqual(await ack.json(),{recorded:true,catalogRevision:1});

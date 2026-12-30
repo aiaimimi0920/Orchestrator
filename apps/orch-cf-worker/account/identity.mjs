@@ -7,6 +7,8 @@ const loopback = origin => /^http:\/\/(?:127\.0\.0\.1|localhost):[1-9]\d{0,4}$/.
 export const catalogPreview = cfg => cfg?.local===true && loopback(cfg.issuer);
 export const receiptPreview = (cfg,env) => catalogPreview(cfg) && env.ORCH_TEST_CATALOG_RECEIPTS==='1';
 export const bindingStatusEnabled = (cfg,env) => !!cfg && env?.NACCOUNT_ORCH_BINDING_STATUS==='1';
+export const receiptEnabled = (cfg,env) => receiptPreview(cfg,env) ||
+  (cfg?.local===false && cfg.issuer===ISSUER && bindingStatusEnabled(cfg,env));
 const encoder = new TextEncoder();
 export const base64url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
   .replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');

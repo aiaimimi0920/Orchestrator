@@ -245,15 +245,16 @@ export class LoomRegistry {
       const previous=this.storage.sql.exec(
         'SELECT catalog_revision,published_at_ms,catalog_json FROM orch_loom_catalog WHERE loom_id = ?',loomId).toArray()[0];
       const snapshot=JSON.stringify(normalized.hosts);
-      if(previous?.catalog_revision===normalized.catalogRevision &&
-          (previous.published_at_ms!==normalized.publishedAtMs || previous.catalog_json!==snapshot))
-        return error('同一目录修订包含不同快照。',409);
+      if(previous?.catalog_revision===normalized.catalogRevision) {
+        const receipt=this.storage.sql.exec('SELECT digest FROM orch_loom_receipt WHERE loom_id=?',loomId).toArray()[0];
+        // The digest covers the original timestamp, even after the edge capped a fast clock.
+        if(receipt && proof.submissionDigest && receipt.digest!==proof.submissionDigest) return error('同一修订的提交摘要不匹配。',409);
+        const exactReplay=liveBinding && receipt && receipt.digest===proof.submissionDigest;
+        if(previous.catalog_json!==snapshot || (!exactReplay && previous.published_at_ms!==normalized.publishedAtMs))
+          return error('同一目录修订包含不同快照。',409);
+      }
       if(previous && (previous.catalog_revision>normalized.catalogRevision || previous.published_at_ms>normalized.publishedAtMs))
         return error('资源目录修订代际已过期。',409);
-      if(previous?.catalog_revision===normalized.catalogRevision && proof.submissionDigest) {
-        const receipt=this.storage.sql.exec('SELECT digest FROM orch_loom_receipt WHERE loom_id=?',loomId).toArray()[0];
-        if(receipt && receipt.digest!==proof.submissionDigest) return error('同一修订的提交摘要不匹配。',409);
-      }
       if(!previous || previous.catalog_revision<normalized.catalogRevision) {
         // Never extend a legacy grant, an expired lease or an idempotent replay.
         if(liveBinding && normalized.publishedAtMs<=now && now-normalized.publishedAtMs<30000 && this.hasDirectTable())

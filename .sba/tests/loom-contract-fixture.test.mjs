@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { enroll, ENROLLMENT_URL, validEnrollmentInput, verifiedEnrollment } from '../../apps/orch-cf-worker/account/enrollment.mjs';
 import { LoomRegistry, normalizeLoomCatalog } from '../../apps/orch-cf-worker/account/loom-registry.mjs';
-import {catalogPreview,configuration,receiptPreview} from '../../apps/orch-cf-worker/account/identity.mjs';
+import {catalogPreview,configuration,receiptEnabled,receiptPreview} from '../../apps/orch-cf-worker/account/identity.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/loom-naccount-v1.json', import.meta.url), 'utf8'));
 
@@ -23,6 +23,13 @@ test('catalog writes require both a loopback audience and loopback issuer',()=>{
   delete env.NACCOUNT_TEST_ISSUER;
   assert.equal(catalogPreview(configuration(env)),false);
   assert.equal(receiptPreview(configuration(env),env),false);
+  assert.equal(receiptEnabled(configuration(env),env),false);
+  delete env.ORCH_TEST_CATALOG_RECEIPTS;
+  env.NACCOUNT_ORCH_BINDING_STATUS='1';
+  assert.equal(receiptEnabled(configuration(env),env),true);
+  assert.equal(catalogPreview(configuration(env)),false);
+  env.ORCH_APP_ORIGIN='http://127.0.0.1:9999';
+  assert.equal(receiptEnabled(configuration(env),env),false);
 });
 
 function ed25519SpkiFromRaw(raw) {

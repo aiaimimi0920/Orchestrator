@@ -1,4 +1,4 @@
-import {authHeaders,bindingStatusEnabled,catalogPreview,configuration,error,json,receiptPreview} from './identity.mjs';
+import {authHeaders,bindingStatusEnabled,configuration,error,json,receiptEnabled} from './identity.mjs';
 import {authRoute,session} from './session.mjs';
 import {workspaceRequest} from './workspace.mjs';
 import {enroll,queryBindingStatus,reconcileWorkspaceBindings} from './enrollment.mjs';
@@ -100,8 +100,8 @@ async function route(req,env) {
     const syncMatch=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|local-pair|otter-pair)$/.exec(rest);
     const managedPair=bindingStatusEnabled(cfg,env) && req.method==='POST' && ['local-pair','otter-pair'].includes(syncMatch?.[2]);
     const publish=req.method==='PUT' && syncMatch?.[2]==='publish';
-    const receipt=receiptPreview(cfg,env) && req.method==='POST' && syncMatch?.[2]==='receipt';
-    if(!url.search && (publish || managedPair || (catalogPreview(cfg) && receipt))) {
+    const receipt=receiptEnabled(cfg,env) && req.method==='POST' && syncMatch?.[2]==='receipt';
+    if(!url.search && (publish || managedPair || receipt)) {
       // Finish bounded ingress before DO forwarding: a DO returning 413
       // mid-stream can otherwise truncate the outer Worker's error response.
       const {data,status}=await readBoundedBytes(req,AbortSignal.timeout(10000),publish?CATALOG_LIMIT:RECEIPT_LIMIT,true);

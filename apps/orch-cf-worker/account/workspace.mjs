@@ -1,5 +1,5 @@
 import {HubCoordinatorDo} from '../build/worker/shim.mjs';
-import {base64url,catalogPreview,configuration,error,random,receiptPreview} from './identity.mjs';
+import {base64url,catalogPreview,configuration,error,random,receiptEnabled} from './identity.mjs';
 import {receiveCatalog,receiveReceiptQuery,receiveLocalPair,receiveOtterPair} from './catalog-sync.mjs';
 import {BINDING_SUSPEND_URL,BINDING_TOMBSTONE_URL,ENROLLED_LOOMS_URL,ENROLLMENT_URL} from './enrollment.mjs';
 import {drainQueuedCloudAppTasks,handleConnectedApps,handleInternalLoomConnect,LOOM_CONNECT_INTERNAL_URL,NACCOUNT_STORE_TOKENS_URL,storeNaccountTokens} from './naccount-bridge.mjs';
@@ -23,7 +23,7 @@ export class AccountHub {
     const cfg=configuration(env);
     this.cfg=cfg;
     this.preview=catalogPreview(cfg);
-    this.receipts=receiptPreview(cfg,env);
+    this.receipts=receiptEnabled(cfg,env);
     ctx.blockConcurrencyWhile(async()=>{
       const enc=new TextEncoder();
       const key=await crypto.subtle.importKey('raw',enc.encode(env.ORCH_MASTER_SECRET),
@@ -74,7 +74,7 @@ export class AccountHub {
       if(!owner && sync[2]==='otter-pair' && req.method==='POST')
         return receiveOtterPair(req,this,sync[1]);
       if(!owner && this.receipts && sync[2]==='receipt' && req.method==='POST')
-        return receiveReceiptQuery(req,this.looms,this.workspace,sync[1]);
+        return receiveReceiptQuery(req,this.looms,this.workspace,sync[1],!this.preview);
       if(owner && sync[3] && ['PUT','DELETE'].includes(req.method)) {
         const {value,status}=await readBoundedJson(req,AbortSignal.timeout(10000),64);
         if(status || !value || Array.isArray(value) || typeof value!=='object' || Object.keys(value).length)

@@ -77,12 +77,14 @@ async function verifyInstallation(value,loomId,signed) {
   return crypto.subtle.verify('Ed25519',cached.publicKey,signature,encoder.encode(signed));
 }
 
-export async function receiveReceiptQuery(req,registry,workspace,loomId) {
+export async function receiveReceiptQuery(req,registry,workspace,loomId,requireLive=false) {
   const {value,status}=await readBoundedJson(req,AbortSignal.timeout(10000),RECEIPT_LIMIT);
   if(status) return error('回执请求无效。',status);
   if(!hasExactKeys(value,RECEIPT_KEYS) ||
       ![value.bindingVersion,value.enrollmentGeneration,value.catalogRevision].every(positive) ||
       !validHandle(value.submissionDigest)) return error('回执请求无效。',400);
+  if(requireLive && req.headers.get('X-Orch-Live-Binding')!==`${value.bindingVersion}:${value.enrollmentGeneration}`)
+    return error('登记版本已变化。',409);
   const signed=JSON.stringify(['loom.catalog.receipt.v1',new URL(req.url).origin,workspace,loomId,
     value.bindingVersion,value.enrollmentGeneration,value.catalogRevision,value.submissionDigest]);
   if(!await verifyInstallation(value,loomId,signed)) return error('未确认回执。',404);
@@ -159,7 +161,9 @@ export async function receiveCatalog(req,registry,workspace,loomId,verifiedBindi
   const {catalog,bindingVersion,enrollmentGeneration}=value;
   if(catalog?.protocol!=='loom.domain_catalog.v1' || catalog.loomId!==loomId ||
       !positive(catalog.catalogRevision) || !positive(catalog.publishedAtMs)) return error('目录版本无效。',400);
-  const now=Date.now(), clean=normalizeLoomCatalog(loomId,catalog,now);
+  // A live machine proof may lead edge time by at most the pairing window.
+  // Verify the original signed fields; never persist a future lease or timestamp.
+  const now=Date.now(), clean=normalizeLoomCatalog(loomId,catalog,now+(verifiedBinding?30000:0));
   if(!clean || !projected(catalog,clean) || !validCatalogTopology(clean.hosts)) return error('目录资源无效。',400);
   const signed=JSON.stringify(['loom.catalog.publish.v1',new URL(req.url).origin,workspace,loomId,
     bindingVersion,enrollmentGeneration,catalog]);
@@ -168,5 +172,6 @@ export async function receiveCatalog(req,registry,workspace,loomId,verifiedBindi
   if(!verified) return error('目录签名无效。',403);
   const submissionDigest=await digest(signed);
   if(verifiedBinding && verifiedBinding!==`${bindingVersion}:${enrollmentGeneration}`) return error('登记版本已变化。',409);
+  clean.publishedAtMs=Math.min(clean.publishedAtMs,now);
   return registry.recordCatalog(loomId,catalog,now,{bindingVersion,enrollmentGeneration,submissionDigest},clean,!!verifiedBinding);
 }

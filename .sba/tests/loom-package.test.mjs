@@ -70,13 +70,13 @@ async function pairing(t,scope) {
     assert.equal(registry.enroll({loomId,label:'fixture',bindingVersion:4,enrollmentGeneration:2,lastEnrolledAt:Date.now()}).status,200);
     return registry;
   };
-  const publish=(hosts=catalog.hosts,tamper)=>{
-    const snapshot={protocol:'loom.domain_catalog.v1',loomId,catalogRevision:target.catalog_revision,publishedAtMs:Date.now(),hosts:structuredClone(hosts)};
+  const publish=(hosts=catalog.hosts,tamper,publishedAtMs=Date.now(),live='4:2')=>{
+    const snapshot={protocol:'loom.domain_catalog.v1',loomId,catalogRevision:target.catalog_revision,publishedAtMs,hosts:structuredClone(hosts)};
     const signed=JSON.stringify(['loom.catalog.publish.v1',origin,workspace,loomId,4,2,snapshot]);
     const signature=sign(null,Buffer.from(signed),privateKey).toString('base64');
     tamper?.(snapshot);
     return receiveCatalog(new Request(`${origin}/v1/looms/${loomId}/publish`,{method:'PUT',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({bindingVersion:4,enrollmentGeneration:2,publicKey:body.publicKey,catalog:snapshot,signature})}),ctx.looms,workspace,loomId,'4:2');
+      body:JSON.stringify({bindingVersion:4,enrollmentGeneration:2,publicKey:body.publicKey,catalog:snapshot,signature})}),ctx.looms,workspace,loomId,live);
   };
   const check=async r=>{
     assert.equal(r.status,200);assert.equal(r.headers.get('Cache-Control'),'no-store');
@@ -86,6 +86,24 @@ async function pairing(t,scope) {
   };
   return {db,call,body,host,target,catalog,proof,ctx,check,enroll,publish};
 }
+
+test('live catalogs cap bounded clock lead at first receipt, retaining the signed replay identity',async t=>{
+  const {catalog,enroll,publish}=await pairing(t,'otter');
+  const registry=enroll(),{loomId,enrollmentGeneration}=catalog;
+  assert.equal(registry.setAccess(loomId,enrollmentGeneration,true).status,200);
+  const now=Date.now(),sent=now+28000;
+  t.mock.method(Date,'now',()=>now);
+  assert.equal((await publish(undefined,null,sent,null)).status,400);
+  assert.equal((await publish(undefined,null,now+30001)).status,400);
+  assert.equal((await publish(undefined,c=>c.publishedAtMs--,sent)).status,403);
+  assert.equal((await publish(undefined,null,sent)).status,200);
+  const read=()=>registry.getResources(loomId).json();
+  assert.equal((await read()).publishedAtMs,now);
+  Date.now.mock.mockImplementation(()=>now+40000);
+  assert.equal((await publish(undefined,null,sent)).status,200);
+  assert.equal((await publish(undefined,null,sent-1)).status,409);
+  assert.equal((await read()).publishedAtMs,now);
+});
 
 test('installation proof only pairs the current local host, once, against a live binding',async t=>{
   const {call,body,host,target,check}=await pairing(t,'local');
