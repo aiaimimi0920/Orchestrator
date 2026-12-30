@@ -2,7 +2,7 @@
 <html lang="zh-CN" class="neuro-root" data-neuro-mode="dark" data-auth-state="gate">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; script-src 'sha256-ykXnt9Xpu5kI63yetZ4tqzNxa+/FLmYaaziLizOSJYs=' 'sha256-pNOxA30E1aifGMX0yhsTFQJOMiBMGzeOvFqHsbEQ9RU='; style-src 'sha256-+s9BuMu2ssHGgK30V6R4kUnRNoFtju4TX2KW+37PyW4='; img-src data:; manifest-src data:; connect-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; script-src 'sha256-ykXnt9Xpu5kI63yetZ4tqzNxa+/FLmYaaziLizOSJYs=' 'sha256-cFPrsvaREOD3kA4GnH32TOwcPOdMXbvI2i3h2hehUmg='; style-src 'sha256-+s9BuMu2ssHGgK30V6R4kUnRNoFtju4TX2KW+37PyW4='; img-src data:; manifest-src data:; connect-src 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0b0e14">
@@ -4466,9 +4466,12 @@ async function listApplications() {
     label.title=row.targets.map(t=>t.join(' · ')).join('\n');
     button.type='button';button.className='n-button';button.textContent='撤销';
     button.onclick=()=>guarded(button,async()=>{
-      if(!await confirmAction('撤销应用授权',label.textContent) || rev!==state.rev || account!==state.account) return;
+      // guarded starts a new action revision, distinct from the list request.
+      const actionRev=state.rev;
+      if(account!==state.account || state.page!=='settings') return;
+      if(!await confirmAction('撤销应用授权',label.textContent) || actionRev!==state.rev || account!==state.account) return;
       await request('/auth/application/revoke',{method:'POST',body:{project:row.project,revision:row.revision}});
-      if(rev===state.rev) await listApplications();
+      if(actionRev===state.rev && account===state.account && state.page==='settings') await listApplications();
     });
     line.append(label,button);list.append(line);
   }

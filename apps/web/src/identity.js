@@ -62,9 +62,12 @@ async function listApplications() {
     label.title=row.targets.map(t=>t.join(' · ')).join('\n');
     button.type='button';button.className='n-button';button.textContent='撤销';
     button.onclick=()=>guarded(button,async()=>{
-      if(!await confirmAction('撤销应用授权',label.textContent) || rev!==state.rev || account!==state.account) return;
+      // guarded starts a new action revision, distinct from the list request.
+      const actionRev=state.rev;
+      if(account!==state.account || state.page!=='settings') return;
+      if(!await confirmAction('撤销应用授权',label.textContent) || actionRev!==state.rev || account!==state.account) return;
       await request('/auth/application/revoke',{method:'POST',body:{project:row.project,revision:row.revision}});
-      if(rev===state.rev) await listApplications();
+      if(actionRev===state.rev && account===state.account && state.page==='settings') await listApplications();
     });
     line.append(label,button);list.append(line);
   }
