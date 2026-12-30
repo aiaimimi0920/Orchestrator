@@ -1,14 +1,16 @@
 import {cookie,digest,error,json,random,readCookie,redirect,redeem,validHandle} from './identity.mjs';
 import {encryptSessionToken,NACCOUNT_STORE_TOKENS_URL} from './naccount-bridge.mjs';
 import {cloudAssets} from './cloud-join.mjs';
+import {applicationStore,cleanObjects} from './application-store.mjs';
 
 // One object per random browser credential, not one global auth bottleneck.
 // Transactional TAKE is atomic even for simultaneous callbacks. No upstream tokens
 // or profile identifiers are persisted; the alarm deletes expired state.
 export class BrowserGrant {
-  constructor(ctx) { this.storage=ctx.storage; }
+  constructor(ctx,env) { this.storage=ctx.storage; this.bucket=env?.SNAPSHOT_BUCKET; }
   async fetch(req) {
     const path=new URL(req.url).pathname;
+    if(path.startsWith('/application/')) return json(await applicationStore(this.storage,path.slice(13),await req.json()));
     if(path.startsWith('/compute/')) {
       const input=await req.json();
       return json(await this.storage.transaction(async tx=>{
@@ -55,7 +57,11 @@ export class BrowserGrant {
     if(path==='/parent') return json(record && record.expires>Date.now()?record.data.workspace:null);
     return json(record && record.expires>Date.now()?record.data:null);
   }
-  async alarm() { await this.storage.deleteAll(); }
+  async alarm() {
+    const blobs=await this.storage.get('blobs');
+    if(blobs) return cleanObjects(this.storage,this.bucket,blobs);
+    await this.storage.deleteAll();
+  }
 }
 
 export async function grant(env,kind,id,action,data) {

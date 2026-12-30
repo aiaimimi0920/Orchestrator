@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$TestExe,
     [Parameter(Mandatory)][string]$LanIp,
     [Parameter(Mandatory)][ValidatePattern('^C:\\[a-zA-Z0-9._\\-]+\\rustc\.exe\z')][string]$PeerRustc,
-    [ValidateRange(1024,65535)][int]$Port=8766
+    [ValidateRange(1024,65535)][int]$Port=8766,
+    [switch]$Forge
 )
 $ErrorActionPreference='Stop'
 $base='C:\Users\Public\nas_home\AI\GameEditor\linshi'
@@ -20,7 +21,7 @@ $task="OrchNative-$run"
 $opts=@('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ClearAllForwardings=yes','-o','ForwardAgent=no','-o','ConnectTimeout=8')
 function Remote([scriptblock]$Code) {
     $src="`$ErrorActionPreference='Stop';`$ProgressPreference='SilentlyContinue';`$d='$dir';`$id='$run';`$name='$task';`$test='$exeSha';`$peerHash='$peerSha';if(`$env:COMPUTERNAME -cne '$Computer'){throw 'wrong peer'};"+$Code.ToString()
-    $src="[Console]::OutputEncoding=[Text.UTF8Encoding]::new(`$false);`$rust='$PeerRustc';"+$src
+    $src="[Console]::OutputEncoding=[Text.UTF8Encoding]::new(`$false);`$rust='$PeerRustc';`$forgeMode=`$$([bool]$Forge);`$nodeHash='$nodeHash';"+$src
     $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($src))
     $reply=ssh.exe -T @opts $Peer "powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded"
     if($LASTEXITCODE){$reply | Where-Object {$_ -match '^fixture failure: [a-z0-9_]+\.rs:\d+:\d+\z'} | Write-Warning;throw 'peer setup or verification failed'}
@@ -34,6 +35,8 @@ if($LASTEXITCODE -or $inventory -cnotcontains "${case}: test"){throw 'missing na
 $script=Join-Path $PSScriptRoot 'loom-smoke-otter-peer.py'
 $exeSha=(Get-FileHash -LiteralPath $TestExe).Hash.ToLowerInvariant()
 $peerSha=(Get-FileHash -LiteralPath $script).Hash
+$nodeHash=''
+if($Forge){$nodePath=(Get-Command node.exe).Source;$nodeHash=(Get-FileHash -LiteralPath $nodePath).Hash}
 Write-Host "PC2 isolated fixture: $installation run $run"
 Remote {
     $parent=Get-Item -LiteralPath (Split-Path $d)
@@ -51,6 +54,10 @@ foreach($file in @(@($script,'peer.py'),@($TestExe,'paired.exe'))){
     scp.exe -q @opts $file[0] "${Peer}:$($dir.Replace('\','/'))/$($file[1])"
     if($LASTEXITCODE){throw 'peer copy failed'}
 }
+if($Forge){
+    scp.exe -q @opts $nodePath "${Peer}:$($dir.Replace('\','/'))/node.exe"
+    if($LASTEXITCODE){throw 'peer runtime copy failed'}
+}
 $started=$false
 $oldTemp,$oldTmp=$env:TEMP,$env:TMP
 try {
@@ -60,6 +67,10 @@ try {
         $py=Join-Path (Split-Path (Get-Command python.exe).Source) 'pythonw.exe'
         if(!(Test-Path -LiteralPath $rust) -or $py -notmatch '^C:\\[a-z0-9._\\-]+\\pythonw.exe$' -or !(Test-Path -LiteralPath $py)){throw 'missing local tools'}
         $action=New-ScheduledTaskAction -Execute $py -WorkingDirectory $d -Argument "-I -B -u $d\peer.py native-ui $id $test $rust"
+        if($forgeMode){
+            if((Get-FileHash -LiteralPath "$d\node.exe").Hash -cne $nodeHash){throw 'runtime mismatch'}
+            $action=New-ScheduledTaskAction -Execute $py -WorkingDirectory $d -Argument "-I -B -u $d\peer.py receive $id $test $rust paired"
+        }
         $owner=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
         $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 14) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName $name -Action $action -Principal $owner -Settings $settings | Out-Null
@@ -73,7 +84,8 @@ try {
         } finally { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
     }
     $started=$true
-    node "$PSScriptRoot/loom-three-repo-smoke.mjs" --otter-test-exe $TestExe --otter-proof --otter-ssh $Peer $Computer $installation $run --otter-lan $LanIp $Port --otter-native-ui
+    $scenario=if($Forge){'--forge-physical'}else{'--otter-native-ui'}
+    node "$PSScriptRoot/loom-three-repo-smoke.mjs" --otter-test-exe $TestExe --otter-proof --otter-ssh $Peer $Computer $installation $run --otter-lan $LanIp $Port $scenario
     if($LASTEXITCODE){throw 'native UI proof incomplete; check receipts before another run'}
 } finally {
     $env:TEMP,$env:TMP=$oldTemp,$oldTmp

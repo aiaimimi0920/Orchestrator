@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
-import { frames, receiver } from './wire.mjs';
+import { frames, receiver, encode, seal, sha } from './wire.mjs';
 
 export function client(origin, token, headers = {}) {
   const url = new URL(origin);
@@ -13,24 +13,51 @@ export function client(origin, token, headers = {}) {
     (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === '127.0.0.1'))
   )
     throw Error('invalid endpoint');
-  return async (path, input) => {
+  const request = async (path, input) => {
+    const binary = Buffer.isBuffer(input);
     const res = await fetch(origin.replace(/\/$/, '') + path, {
       method: input ? 'POST' : 'GET',
       redirect: 'error',
-      signal: AbortSignal.timeout(8000),
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', ...headers },
-      body: input ? JSON.stringify(input) : undefined,
+      signal: AbortSignal.timeout(binary ? 30000 : 8000),
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': binary ? 'application/octet-stream' : 'application/json',
+        ...headers,
+      },
+      body: binary ? input : input ? JSON.stringify(input) : undefined,
     });
     if (!res.ok)
       throw Object.assign(Error(`HTTP ${res.status} ${path.split('?')[0]}`), { status: res.status });
     return res.json();
   };
+  if (url.pathname.startsWith('/auth/application') || token.startsWith('orch_application_')) {
+    const m =
+      origin === url.origin + '/auth/application' &&
+      /^orch_application_([a-f0-9]{64})\.([a-f0-9-]{36})\.[\w-]{43}$/.exec(token);
+    if (!m) throw Error('invalid application token');
+    request.workspace = m[1];
+    request.project = m[2];
+  }
+  return request;
 }
 
-export async function dispatch(hub, policy, input, progress, alive, signal) {
-  const id = randomBytes(16).toString('hex'),
+async function transport(hub, key, id, input) {
+  if (!hub.project) return frames(key, id, input);
+  if (input.scope !== hub.project) throw Error('application project mismatch');
+  const data = encode(input);
+  if (data.length <= 16000) return frames(key, id, input);
+  if (data.length > 16 * 1024 * 1024) throw Error('compute input too large');
+  const bytes = Buffer.from(seal(key, 'object:' + id, data), 'base64url');
+  const { capability, size } = await hub('/objects', bytes);
+  if (size !== bytes.length || !/^orch_object_[\w.-]{180,220}$/.test(capability))
+    throw Error('invalid upload receipt');
+  return frames(key, id, { capability, size, digest: sha(bytes) });
+}
+
+export async function dispatch(hub, policy, input, progress, alive, signal, attach, resume) {
+  const id = resume?.dispatch ?? randomBytes(16).toString('hex'),
     read = receiver(policy.key, id),
-    blocks = frames(policy.key, id, input);
+    blocks = resume ? [[]] : await transport(hub, policy.key, id, input);
   let last,
     answer,
     submitMs = 0,
@@ -54,15 +81,27 @@ export async function dispatch(hub, policy, input, progress, alive, signal) {
     };
     let receipt;
     const sent = Date.now();
-    try {
-      receipt = await hub('/v1/task-submissions', { action: 'submit', key, task });
-    } catch (e) {
-      if (e.status && e.status < 500) throw e;
-      receipt = await hub('/v1/task-submissions', { action: 'lookup', key });
-    }
+    if (resume) {
+      const previous = await hub('/v1/tasks/' + resume.task);
+      if (
+        previous.task_id !== resume.task ||
+        previous.req?.payload?.args?.[0] !== 'task.mjs' ||
+        !previous.req.payload.args[1]?.startsWith(id + '.')
+      )
+        throw Error('invalid saved task');
+      task.payload.args = previous.req.payload.args;
+      receipt = { key, task: previous };
+    } else
+      try {
+        receipt = await hub('/v1/task-submissions', { action: 'submit', key, task });
+      } catch (e) {
+        if (e.status && e.status < 500) throw e;
+        receipt = await hub('/v1/task-submissions', { action: 'lookup', key });
+      }
     submitMs += Date.now() - sent;
     const item = receipt.task,
       r = item.req;
+    if (hub.project && !resume) task.payload.args.push('scope:' + hub.project);
     if (
       receipt.key !== key ||
       !/^task_[a-z0-9_-]+$/.test(item.task_id) ||
@@ -85,6 +124,7 @@ export async function dispatch(hub, policy, input, progress, alive, signal) {
     let after = 0,
       terminal = false;
     try {
+      if (executing && !resume && attach) await attach(last, id);
       // A policy is an explicit owner opt-in to this one installed adapter only.
       if (item.state === 'awaiting_approval' && policy.approveEvaluator === true)
         await hub(path + '/approve', { approved: true });
@@ -92,7 +132,7 @@ export async function dispatch(hub, policy, input, progress, alive, signal) {
         signal?.throwIfAborted();
         await alive();
         if (Date.now() > end) throw Error('evaluation deadline');
-        const state = await hub(path);
+        const state = await hub(path + (hub.project ? '?wait=1' : ''));
         if (state.assigned_node_id && state.assigned_node_id !== policy.node)
           throw Error('unexpected assignment');
         terminal = ['failed', 'cancelled', 'succeeded'].includes(state.state);
@@ -113,8 +153,9 @@ export async function dispatch(hub, policy, input, progress, alive, signal) {
               const event = read(row.message.trim());
               if (!event) continue;
               if (answer) throw Error('duplicate result');
-              if (event.progress) await progress(event.progress);
-              else if (event.report) answer = event;
+              if (event.progress) {
+                if (!resume || event.progress.step > (resume.step ?? 0)) await progress(event.progress);
+              } else if (event.report) answer = event;
               else throw Error('invalid receipt');
             }
             if (rows.length < 64) break;
@@ -125,8 +166,19 @@ export async function dispatch(hub, policy, input, progress, alive, signal) {
             throw Error('invalid completion');
           break;
         }
-        await wait(state.state === 'awaiting_approval' ? 1000 : executing ? 150 : 80, undefined, { signal });
+        const delay =
+          state.state === 'awaiting_approval'
+            ? 1500
+            : !executing
+              ? 80
+              : Math.min(2000, 150 + Math.floor((Date.now() - sent) / 10));
+        if (!hub.project || !['running', 'dispatched'].includes(state.state))
+          await wait(delay, undefined, { signal });
       }
+    } catch (e) {
+      // A new leader may already be following this exact execution.
+      if (e.fenced) terminal = true;
+      throw e;
     } finally {
       if (!terminal) await hub(path + '/cancel', {});
     }

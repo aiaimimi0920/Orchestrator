@@ -31,15 +31,25 @@ function submission(t,targets) {
   return safe;
 }
 
-export async function evaluationApi(req,path,search,s,forward,track) {
+export async function evaluationApi(req,path,search,s,forward,track,control) {
   const denied=()=>error('未授权此评测操作。',403),post=req.method==='POST';
   const send=(target,body,query='')=>forward(new Request(new URL(target+query,req.url),body?{
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}),target);
   const task=/^\/v1\/tasks\/(task_[sw][a-f0-9]{32})(\/events|\/approve|\/cancel)?$/.exec(path);
-  if(search && (post || task?.[2]!=='/events' || !/^\?after_seq=\d{1,16}&limit=64$/.test(search))) return denied();
+  const watch=control && !post && task && !task[2] && search==='?wait=1';
+  if(search && !watch && (post || task?.[2]!=='/events' || !/^\?after_seq=\d{1,16}&limit=64$/.test(search))) return denied();
   if(task && !s.tasks.includes(task[1])) return denied();
   if(!post) {
-    if(task && (!task[2] || task[2]==='/events')) return send(path,null,search);
+    if(task && (!task[2] || task[2]==='/events')) {
+      const r=await send(path,null,search);
+      if(watch && !await control('read')) return denied();
+      if(control && !task[2] && r.ok && s.active.includes(task[1])) {
+        const status=await r.json();
+        if(['failed','cancelled','succeeded'].includes(status.state)) await control('settle',{task:task[1]});
+        return json(status);
+      }
+      return r;
+    }
     if(path!=='/v1/nodes') return denied();
     const r=await send(path);if(!r.ok) return r;
     const rows=[];
@@ -54,12 +64,23 @@ export async function evaluationApi(req,path,search,s,forward,track) {
   const {value:v}=await readBoundedJson(req,AbortSignal.timeout(10000),32768);
   if(!v || typeof v!=='object' || Array.isArray(v)) return denied();
   if(task?.[2]==='/cancel') return send(path,{});
-  if(task?.[2]==='/approve' && v.approved===true) return send(path,{approved:true});
+  if(task?.[2]==='/approve' && v.approved===true) {
+    if(control) {
+      if(s.active.length>=s.limit) for(const id of s.active) {
+        const r=await send('/v1/tasks/'+id);
+        if(r.ok && ['failed','cancelled','succeeded'].includes((await r.json()).state)) await control('settle',{task:id});
+      }
+      if(!await control('approve',{task:task[1]})) return error('评测并发已满。',429);
+    }
+    return send(path,{approved:true});
+  }
   if(path!=='/v1/task-submissions' || typeof v.key!=='string' || !/^[a-f0-9]{32}$/.test(v.key)) return denied();
   const input={key:v.key,action:v.action};
   if(v.action==='submit') {
     const t=submission(v.task,s.targets);if(!t) return denied();
-    if(s.tasks.length>=64) return error('本次评测授权任务已满。',429);
+    if(!control && s.tasks.length>=64) return error('本次评测授权任务已满。',429);
+    if(control && !/^[a-f0-9]{32}\.0\.1\./.test(t.payload.args[1])) return denied();
+    if(control) t.payload.args.push('scope:'+s.project);
     const nodes=await send('/v1/nodes');if(!nodes.ok) return nodes;
     if(!(await nodes.json()).some(n=>n.node_id===t.pinned_node_id && n.online &&
       Math.abs(Date.now()-n.last_heartbeat_ms)<=60000 && eligible(n,t.project_id))) return denied();

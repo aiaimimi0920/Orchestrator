@@ -198,8 +198,8 @@ function renderRoute(focus = false) {
   text('settings-proto-pill',location.protocol==='https:'?'HTTPS':'回环开发');
   show('settings-apps-row',authed && state.mode==='naccount' && !!state.account?.workspace);
   show('settings-workspace-row',!!state.account?.workspace);
-  show('cli-authorize',!!state.account?.cloudLaunch);
-  if(page!=='settings') { $('cli-code').value=''; $('cli-direct').checked=false; }
+  show('cli-authorize',authed && state.mode==='naccount' && !!state.account?.workspace);
+  if(page!=='settings' || !authed) { $('cli-code').value=''; $('cli-direct').checked=false; text('application-grants',''); }
   text('settings-workspace-id',state.account?.workspace||'—');
   document.querySelector('[data-action="disconnect"]').hidden=!authed;
   const localLogin = !authed && state.mode === 'local-admin';

@@ -96,7 +96,13 @@ export async function singleDispatch(context) {
     } else {
       await connect(false);
       proof=await submit();
-      if(process.argv.includes('--forge-evaluation')) {
+      if(process.argv.includes('--forge-physical')) {
+        assert.ok(peer?.lan && peer.mode==='paired');
+        await (await import('./loom-forge.mjs')).physicalProof(context,device,node,peer);
+      } else if(process.argv.includes('--forge-application')) {
+        assert.ok(!peer);
+        await (await import('./loom-forge.mjs')).applicationProof(context,device,node,proof);
+      } else if(process.argv.includes('--forge-evaluation')) {
         assert.ok(!peer,'Forge test only supports the isolated native loopback fixture');
         const {exercise}=await import('../../../Forge/tests/orch-e2e.js');
         const {challenge}=await import('../../apps/orch-compute/authorize.mjs');
@@ -124,7 +130,7 @@ export async function singleDispatch(context) {
     assert.deepEqual((await targets()).map(t=>t.host_id),[local.host_id]);
     await until('executor offline',async()=>!(await api('nodes')).some(n=>n.node_id===node && n.online));
     assert.equal((await call(uplink+'disconnect',{})).status,'unregistered');
-    downloads.verify(digest,0,1,0);
+    downloads.verify(digest,0,1,process.argv.includes('--forge-physical')?1:0);
     if(!peer?.lan) lan.verify([device],digest,size,{cached:true});
     if(peer?.lan) {
       await lan.close();

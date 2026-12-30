@@ -58,14 +58,16 @@ export async function choose(snapshot, here, nodes, history = {}) {
     warm = (history.warm ?? []).filter((w) => w.at > now - 30000).map((w) => w.job);
   const hasCapacity = capacityFor(here, roster, eligible, jobs, now);
   const live = (j, i) => j.leases[i]?.until > now;
-  if (
-    here.status !== 'idle' ||
-    jobs.some((j) => Object.values(j.leases).some((l) => l.until > now && l.unitId === here.id))
-  )
-    return;
+  const occupied = jobs.flatMap((j) =>
+    Object.values(j.leases)
+      .filter((l) => l.until > now && l.unitId === here.id)
+      .map(() => j),
+  );
+  const exclusive = (j) => [j.requirements?.policy, j.requirements?.type].includes('benchmark');
+  if (here.status !== 'idle' || occupied.length >= (here.slots ?? 1) || occupied.some(exclusive)) return;
   await orderQueue(jobs, now, here, warm, roster, eligible);
   for (const j of jobs) {
-    if (!eligible(j, here)) continue;
+    if (!eligible(j, here) || (exclusive(j) && (occupied.length || here.active))) continue;
     const r = j.requirements;
     const preferred =
       now - j.created < 30000 ? { preferCloud: 'cloud', preferLocal: 'local' }[r.policy] : null;
@@ -115,9 +117,25 @@ export async function choose(snapshot, here, nodes, history = {}) {
       now,
     )[0]?.id;
     history.defer = undefined;
+    const extra = [];
+    if (
+      jobs.length === 1 &&
+      nodes.length === 1 &&
+      j.kind === 'job' &&
+      !exclusive(j) &&
+      r.type === 'standard' &&
+      (r.steps ?? 1) === 1 &&
+      !j.attempts[index]
+    ) {
+      const free = Math.min(4, here.slots - Math.max(occupied.length, here.active ?? 0));
+      for (let x = index + 1; x < j.total && extra.length + 1 < free; x++)
+        if (!j.parts[x] && !j.leases[x] && !j.attempts[x])
+          extra.push({ index: x, token: crypto.randomUUID() });
+    }
     return {
       begin: {
         op: 'begin',
+        ...(extra.length ? { extra } : {}),
         job: j.id,
         rev: j.rev,
         index,

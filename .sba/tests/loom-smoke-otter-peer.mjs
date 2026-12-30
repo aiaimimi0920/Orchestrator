@@ -168,6 +168,7 @@ export async function physicalPeer(options,{otterTestExe,children,packages,call,
         assert.equal(await request({op:'stage',source}),createHash('sha256').update(source).digest('hex'));
       },
       inspect:()=>request({op:'inspect'}),
+      prepare:(key,image,files)=>request({op:'evaluator',key,image,files}),
       async verify(cache,digest) {
         const size=verifyCaches(cache,[],digest,'1.0.0');
         assert.equal(await request({op:'verify',digest}),size);

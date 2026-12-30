@@ -4,6 +4,8 @@ import { sha } from './wire.mjs';
 import { client, dispatch } from './hub.js';
 import { choose, learn, telemetry } from './plan.js';
 import { gce } from './gce.js';
+import { applicationClient, artifacts } from './managed.mjs';
+import { historyStore } from './history.mjs';
 
 const allTypes = [
   'standard',
@@ -17,6 +19,8 @@ const allTypes = [
 ];
 const idFor = (node) =>
   sha('orch.unit.v1:' + node).replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12}).*$/, '$1-$2-5$3-8$4-$5');
+const activeOn = (running, node) =>
+  [...running].filter(([id, r]) => (r.host ?? id) === node).map(([, r]) => r);
 const infra = {
   status: 'infra',
   score: 0,
@@ -55,6 +59,14 @@ export function projectUnits(policies, hosts, history, running, now) {
     }
     history.set(node, h);
     const { hints, slow } = telemetry(metrics, h, now);
+    const active = activeOn(running, node);
+    const slots = Math.min(
+      policy.slots ?? 1,
+      metrics.max_concurrency,
+      hints.pressure || managed
+        ? 1
+        : Math.max(1, Math.floor((metrics.free_mem_mib - 1024) / (Math.max(1024, memoryMB) + 256))),
+    );
     h.slow = slow;
     const environment = sha(JSON.stringify([profiles, dependencies]));
     units.push({
@@ -65,12 +77,14 @@ export function projectUnits(policies, hosts, history, running, now) {
       types: policy.types ?? allTypes,
       languages: policy.languages ?? ['python', 'cpp', 'rust'],
       memoryMB,
+      slots,
+      hourlyMicros: policy.hourlyMicros,
       calibrations,
       status: policy.paused
         ? 'paused'
         : offline
           ? 'offline'
-          : running.has(node) || metrics.active_tasks >= metrics.max_concurrency
+          : active.some((r) => r.exclusive) || Math.max(active.length, metrics.active_tasks) >= slots
             ? 'busy'
             : 'idle',
       inventory: { environment, profiles: Object.keys(profiles), dependencies, segmented: true, ...hints },
@@ -129,21 +143,48 @@ export function controller(
       !p.node ||
       !p.workspace ||
       !p.nodeBinary ||
+      !Number.isInteger(p.memoryMB) ||
+      p.memoryMB < 1 ||
+      p.memoryMB > 4096 ||
+      (p.trustGroup !== undefined &&
+        (typeof p.trustGroup !== 'string' || !/^[\w.-]{1,64}$/.test(p.trustGroup))) ||
+      (p.hourlyMicros !== undefined &&
+        (!Number.isSafeInteger(p.hourlyMicros) || p.hourlyMicros < 0 || p.hourlyMicros > 1e10)) ||
+      !Number.isInteger(p.slots ?? 1) ||
+      (p.slots ?? 1) < 1 ||
+      p.slots > 16 ||
       !Object.keys(p.profiles).length ||
       Object.values(p.profiles).some((v) => !/^sha256:[a-f0-9]{64}$/.test(v)) ||
       !['local', 'cloud'].includes(p.location)
     )
       throw Error('invalid policy');
   }
+  const cache = artifacts();
+  const store =
+    config.application &&
+    config.hubTokenFile &&
+    historyStore(config.hubTokenFile + '.timing.sqlite', config.project);
   const history = new Map(),
     owner = Symbol(),
     power = new Map();
+  if (store) for (const p of policies) history.set(p.node, store.load(p));
   let published = 0,
     signature = '';
+  let previous;
+  const leader = config.leader ?? crypto.randomUUID();
+  const send = exchange;
+  exchange = async (body) => {
+    try {
+      return await send({ ...body, leader });
+    } catch (e) {
+      if (e.status === 409 && ['renew', 'progress'].includes(body.op)) e.fenced = true;
+      throw e;
+    }
+  };
   async function run(policy, h, plan, input, signal) {
     const { job, index, token } = plan.begin,
       point = { job, index, token };
-    let renewal = Date.now() + (input.leaseSeconds === 45 ? 10000 : 25000);
+    let renewal = plan.resume ? 0 : Date.now() + (input.leaseSeconds === 45 ? 10000 : 25000);
     const alive = async () => {
       if (Date.now() < renewal) return;
       await exchange({ op: 'renew', ...point });
@@ -151,6 +192,7 @@ export function controller(
     };
     let result;
     const started = Date.now();
+    const share = !plan.resume && cache.prepare(policy, input);
     try {
       result = await dispatch(
         hub,
@@ -159,8 +201,11 @@ export function controller(
         (data) => exchange({ op: 'progress', ...data, ...point }),
         alive,
         signal,
+        async (task, dispatch) => exchange({ op: 'attach', ...point, task, dispatch }),
+        plan.resume,
       );
     } catch (e) {
+      if (e.fenced) return;
       if (e.cancelled) {
         await exchange({ op: 'cancel', ...point });
         return;
@@ -171,7 +216,9 @@ export function controller(
     }
     const { task, report, hit, checked, samples } = result;
     await exchange({ op: 'complete', ...point, task, report });
+    if (share && report.status === 'ok') share(result);
     if (samples) learn(h, result, job, Date.now());
+    if (store) store.save(policy, h);
     observe({
       job,
       index,
@@ -179,6 +226,7 @@ export function controller(
       status: report.status,
       hit,
       checked,
+      peer: result.peer,
       samples,
       elapsedMs: Date.now() - started,
       submitMs: result.submitMs,
@@ -186,23 +234,40 @@ export function controller(
       blocks: result.blocks,
     });
   }
+  function launch(p, h, plan, input, exclusive) {
+    const stop = new AbortController(),
+      id = plan.begin.token;
+    const promise = run(p, h, plan, input, stop.signal)
+      .catch((e) => observe({ error: e.status ?? e.message }))
+      .finally(() => {
+        running.delete(id);
+        activity.notify();
+      });
+    running.set(id, { ...plan.begin, host: p.node, exclusive, promise, stop, owner });
+  }
   async function tick() {
     const now = Date.now(),
       hosts = await hub('/v1/nodes');
     const units = projectUnits(policies, hosts, history, running, now);
     const current = JSON.stringify(units);
     const publish = current !== signature || now - published > 10000;
-    let snapshot = await exchange({ op: 'sync', nodes: publish ? units : undefined });
+    const update = await exchange({
+      op: 'sync',
+      nodes: publish ? units : undefined,
+      cursor: previous?.cursor,
+    });
+    if (!update.unchanged) previous = update;
+    const snapshot = { now: update.now, jobs: structuredClone(previous.jobs) };
     if (publish) {
       signature = current;
       published = now;
     }
-    for (const [node, active] of running) {
+    for (const active of running.values()) {
       if (active.owner !== owner) continue;
       const { job, index, token } = active;
       if (
         !snapshot.jobs.some((j) => j.id === job && j.leases[index]?.token === token) ||
-        !units.some((n) => n.id === idFor(node))
+        !units.some((n) => n.id === idFor(active.host))
       )
         active.stop.abort();
     }
@@ -210,6 +275,7 @@ export function controller(
       ...n,
       seen: snapshot.now - Math.max(0, now - n.heartbeat),
       environment: n.inventory.environment,
+      active: hosts.find((host) => idFor(host.node_id) === n.id)?.metrics.active_tasks,
     }));
     for (const [node, driver] of cloud) {
       const n = roster.find((n) => n.id === idFor(node));
@@ -230,7 +296,7 @@ export function controller(
               j.total,
         );
       const busy =
-        running.has(node) ||
+        activeOn(running, node).length > 0 ||
         n?.status === 'busy' ||
         snapshot.jobs.some((j) =>
           Object.values(j.leases).some((l) => l.unitId === idFor(node) && l.until > snapshot.now),
@@ -250,41 +316,82 @@ export function controller(
         );
       }
     }
-    for (const n of roster) {
-      const p = policies.find((p) => idFor(p.node) === n.id),
-        h = history.get(p.node);
-      if (running.has(p.node) || n.status !== 'idle') continue;
-      for (const peer of roster) {
-        for (const job of snapshot.jobs) {
-          const match = Object.entries(job.leases).find(
-            ([, l]) => l.unitId === peer.id && l.until > snapshot.now,
-          );
-          if (match) {
-            peer.status = 'busy';
-            peer.lease = { job: job.id, index: Number(match[0]), duration: match[1].leaseSeconds };
-            break;
-          }
+    const exclusive = (j) => [j.requirements.policy, j.requirements.type].includes('benchmark');
+    for (const j of snapshot.jobs)
+      for (const [index, lease] of Object.entries(j.leases)) {
+        if (lease.until <= snapshot.now) continue;
+        const n = roster.find((n) => n.id === lease.unitId);
+        if (!n) continue;
+        n.lease = { job: j.id, index: Number(index), duration: lease.leaseSeconds };
+        n.used = (n.used ?? 0) + 1;
+        if (n.used >= n.slots || exclusive(j)) n.status = 'busy';
+        if (!lease.task || running.has(lease.token) || lease.environment !== n.environment) continue;
+        const p = policies.find((p) => idFor(p.node) === n.id);
+        launch(
+          p,
+          history.get(p.node),
+          { begin: { job: j.id, index: Number(index), token: lease.token }, resume: lease },
+          { problem: { steps: j.requirements.steps }, leaseSeconds: lease.leaseSeconds },
+          exclusive(j),
+        );
+      }
+    // Round robin: fill a first slot everywhere before adding parallelism.
+    rounds: for (let slot = 0; slot < Math.max(0, ...roster.map((n) => n.slots)); slot++)
+      for (const n of roster) {
+        const p = policies.find((p) => idFor(p.node) === n.id),
+          h = history.get(p.node);
+        const active = activeOn(running, p.node);
+        n.active = Math.max(n.active ?? 0, active.length);
+        if (n.active >= n.slots || n.status !== 'idle' || active.some((a) => a.exclusive)) continue;
+        const plan = await choose(snapshot, n, roster, h);
+        if (!plan || plan.defer) continue;
+        let input;
+        try {
+          input = await exchange(plan.begin);
+        } catch (e) {
+          if (e.status !== 409) throw e;
+          previous = undefined;
+          activity.notify();
+          break rounds;
         }
+        if (!input.exhausted) {
+          const { claim } = input;
+          delete input.claim;
+          const j = snapshot.jobs.find((j) => j.id === plan.begin.job);
+          input.pythonChecked = plan.pythonChecked;
+          input.image = p.profiles[input.problem.profile];
+          input.environment = n.environment;
+          launch(p, h, plan, input, exclusive(j));
+          if (!claim) break rounds;
+          j.rev = claim.rev;
+          j.leases[plan.begin.index] = claim.lease;
+          j.state = 'running';
+          j.lastClaimedAt = claim.lease.started;
+          delete j.queueTurn;
+          j.attempts[plan.begin.index] = (j.attempts[plan.begin.index] ?? 0) + 1;
+          const carry = snapshot.jobs.find((j) => j.id === plan.begin.carry);
+          if (carry) {
+            carry.rev = claim.carryRev;
+            carry.queueTurn = j.lastClaimedAt;
+          }
+          n.used = (n.used ?? 0) + 1;
+          for (const { index, test, lease } of claim.batch ?? []) {
+            const begin = { job: j.id, index, token: lease.token };
+            launch(
+              p,
+              h,
+              { begin },
+              { ...input, index, test, resume: undefined, pythonChecked: undefined },
+              false,
+            );
+            j.leases[index] = lease;
+            j.attempts[index] = 1;
+            n.used++;
+          }
+          if (n.used >= n.slots || exclusive(j)) n.status = 'busy';
+          n.lease = { job: j.id, index: plan.begin.index, duration: input.leaseSeconds };
+        } else break rounds;
       }
-      const plan = await choose(snapshot, n, roster, h);
-      if (!plan || plan.defer) continue;
-      const input = await exchange(plan.begin);
-      if (!input.exhausted) {
-        input.pythonChecked = plan.pythonChecked;
-        input.image = p.profiles[input.problem.profile];
-        input.environment = n.environment;
-        const stop = new AbortController();
-        const promise = run(p, h, plan, input, stop.signal)
-          .catch((e) => observe({ error: e.status ?? e.message }))
-          .finally(() => {
-            running.delete(p.node);
-            activity.notify();
-          });
-        running.set(p.node, { ...plan.begin, promise, stop, owner });
-        n.status = 'busy';
-      }
-      if (n !== roster.at(-1)) snapshot = await exchange({ op: 'sync' });
-    }
     return { pending: snapshot.jobs.length, running: running.size };
   }
   return {
@@ -299,12 +406,17 @@ export function controller(
 }
 
 export function connect(config, observe, running, cloud, activity) {
-  const hub = client(
-      config.hub,
-      config.hubTokenFile ? readFileSync(config.hubTokenFile, 'utf8').trim() : config.hubToken,
-    ),
+  const hub = applicationClient(config),
     forge = client(config.forge, config.binding, { 'X-Orch-Project': config.project });
-  return controller(config, hub, (input) => forge('/api/orch', input), observe, running, cloud, activity);
+  return controller(
+    { ...config, leader: crypto.randomUUID() },
+    hub,
+    (input) => forge('/api/orch', input),
+    observe,
+    running,
+    cloud,
+    activity,
+  );
 }
 export function pool(configs, observe) {
   if (
@@ -355,7 +467,7 @@ if (import.meta.main) {
   while (!stopped) {
     try {
       const { pending } = await c.tick();
-      await c.idle(pending ? 350 : 2500);
+      await c.idle(pending ? 700 : 5000);
     } catch (e) {
       console.error('compute sync failed', e.status ?? 'transport');
       await wait(2500);

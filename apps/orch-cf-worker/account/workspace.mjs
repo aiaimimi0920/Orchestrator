@@ -17,6 +17,7 @@ export class AccountHub {
   constructor(ctx,env) {
     this.looms=new LoomRegistry(ctx.storage);
     this.storage=ctx.storage;
+    this.taskWaiters=new Map();
     this.env=env;
     this.workspace=ctx.id.toString();
     const cfg=configuration(env);
@@ -138,6 +139,19 @@ export class AccountHub {
       return this.looms.getResources(loomId,this.preview);
     }
     if (owner) {
+      const watch=req.method==='GET' && parsedUrl.search==='?wait=1' && /^\/v1\/tasks\/(task_[sw][a-f0-9]{32})$/.exec(path);
+      if(watch){
+        const id=watch[1];
+        // Only a wake-up hint. The native coordinator authenticates the socket,
+        // persists the event and remains the sole source of the returned state.
+        if(this.taskWaiters.size<64 && !this.taskWaiters.has(id) && this.storage.sql.exec(
+          `SELECT 1 FROM tasks WHERE task_id=? AND state IN ('running','dispatched')`,id).toArray().length)
+          await new Promise(resolve=>{
+            const finish=()=>{clearTimeout(timer);this.taskWaiters.delete(id);resolve();};
+            const timer=setTimeout(finish,3000);this.taskWaiters.set(id,finish);
+          });
+        parsedUrl.search='';req=new Request(parsedUrl,req);
+      }
       req=new Request(req);
       req.headers.set('Authorization',`Bearer ${this.internal}`);
       req.headers.delete('X-Orch-Naccount-Vault');
@@ -172,9 +186,12 @@ export class AccountHub {
     await this.cloudControl?.scheduleExpiry();
     await this.loomOutputs.scheduleExpiry();
   }
-  webSocketMessage(ws,message){
+  async webSocketMessage(ws,message){
     if(!this.hub) return ws.close(1011,'workspace unavailable');
-    return this.hub.webSocketMessage(ws,message);
+    const result=await this.hub.webSocketMessage(ws,message);
+    if(this.taskWaiters.size && typeof message==='string' && message.length<=262144)
+      for(const [id,wake] of this.taskWaiters) if(message.includes(id)) wake();
+    return result;
   }
   webSocketClose(ws,code,reason,clean){ return this.hub?.webSocketClose(ws,code,reason,clean); }
   webSocketError(ws,error){ return this.hub?.webSocketError(ws,error); }

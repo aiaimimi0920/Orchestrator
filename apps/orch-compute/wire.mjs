@@ -2,6 +2,36 @@ import { createCipheriv, createDecipheriv, randomBytes, createHash } from 'node:
 import { gzipSync, gunzipSync } from 'node:zlib';
 
 export const sha = (data) => createHash('sha256').update(data).digest('hex');
+// Preserve source and SDK insertion order. Never include runtime parameters, cases or results.
+export function buildIdentity(t) {
+  const p = t.problem;
+  const standard =
+    t.leaseSeconds === 45 &&
+    ['dev', 'official'].includes(t.stage) &&
+    p.profile === 'standard' &&
+    p.type === 'standard' &&
+    p.policy !== 'benchmark' &&
+    (p.steps ?? 1) === 1;
+  const key = sha(
+    JSON.stringify([
+      t.scope,
+      t.owner,
+      standard ? t.version : t.job,
+      t.environment,
+      t.image,
+      t.source.language,
+      t.source.files,
+      p.sdk,
+      p.dependencies,
+      p.timeMs,
+    ]),
+  );
+  return {
+    key,
+    transfer:
+      standard && ['cpp', 'rust'].includes(t.source.language) && !!t.scope && !!t.owner && !!t.version,
+  };
+}
 export function seal(key, purpose, data) {
   const iv = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', Buffer.from(key, 'hex'), iv);

@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evaluator.judge import evaluate
-from evaluator.sandbox import timings
+from evaluator.sandbox import timings, startup_budget
 from evaluator.verify import pin_local_engine
 
 
@@ -44,6 +44,8 @@ def main():
     task = request["task"]
     image = task["image"]
     pin_local_engine()
+    if standard_claim(task, image):
+        startup_budget.set(25)
     trace = []
     timings.set(trace)
     cache = {"exe": request["cache"]} if request["cache"] else {}

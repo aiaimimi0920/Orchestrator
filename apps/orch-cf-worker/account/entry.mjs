@@ -7,6 +7,7 @@ import {readBoundedBytes} from './bounded-body.mjs';
 import {CATALOG_LIMIT,RECEIPT_LIMIT} from './catalog-sync.mjs';
 import {cloudAssets} from './cloud-join.mjs';
 import {computeRoute} from './compute-access.mjs';
+import {applicationRoute} from './application-access.mjs';
 export {BrowserGrant} from './session.mjs';
 export {AccountHub} from './workspace.mjs';
 // Keep old instances intact across migration, but expose no public route to them.
@@ -33,6 +34,8 @@ async function route(req,env) {
     if(path==='/auth/session' && req.method==='GET') return json({mode:'naccount',configured:false,session:null});
     return cfg?error('请使用已登记的工作区域名。',421):error('NAccount 登录未配置。',503);
   }
+  if(path.startsWith('/auth/application/')) return applicationRoute(req,env,cfg,
+    (request,workspace,target)=>workspaceRequest(request,env,workspace,target,true));
   if(path.startsWith('/auth/compute/') || path.startsWith('/auth/evaluation/')) {
     if(!cloudAssets && path.startsWith('/auth/compute/')) return error('not found',404);
     return computeRoute(req,env,cfg,async (request,workspace,target)=>{

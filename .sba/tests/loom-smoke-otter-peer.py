@@ -332,6 +332,22 @@ def command(msg, tray=False):
         file = cache / (sha + '.exe')
         require(digest(file) == sha)
         return file.stat().st_size
+    if op == 'evaluator':
+        require(not tray and load(run / 'ready.json')['mode'] == 'paired')
+        require(re.fullmatch('[a-f0-9]{64}', msg['key']) and re.fullmatch('sha256:[a-f0-9]{64}', msg['image']))
+        expected = {'engine.py', 'task.mjs', 'wire.mjs', 'calibrate.py'} | {
+            'evaluator/' + f + '.py' for f in ('__init__', 'guest', 'judge', 'sandbox', 'verify')}
+        require(set(msg['files']) == expected)
+        (local(build) / 'evaluator').mkdir()
+        for name, data in msg['files'].items():
+            with (build / name).open('xb') as f:
+                f.write(base64.b64decode(data, validate=True))
+        path = run / 'evaluator.json'
+        save(path, dict(key=msg['key'], profiles={'standard': msg['image']},
+                        python=str(local(system / 'wsl.exe')), wslDistro='ForgeNode'))
+        with (build / 'compute.path').open('x', encoding='utf-8') as f:
+            f.write(str(path))
+        return str(local(root / 'node.exe'))
     if op == 'stage':
         if tray:
             require((run / 'done-resume').exists() and not (run / 'prompt-revoke').exists())
@@ -459,7 +475,7 @@ def exchange(port, host=None):
         save(config, dict(msg, profile=str(profile), projects=str(build.parent), origin=origin, stop=str(stop)))
         started = True
         print('true', flush=True)
-        while line := sys.stdin.readline(8192):
+        while line := sys.stdin.readline(262144):
             msg = json.loads(line)
             print(json.dumps(command(msg, tray)), flush=True)
             if msg['op'] == 'stop':
