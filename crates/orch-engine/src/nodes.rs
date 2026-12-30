@@ -30,7 +30,8 @@ fn restrict_executor(profile: &mut NodeProfile) {
         profile.metrics.max_concurrency = if profile.tags.iter().any(|s| s == "loom:draining") {
             0
         } else {
-            profile.metrics.max_concurrency.min(1)
+            let slots = orch_protocol::evaluator_policy(profile).map_or(1, |(n, _)| n);
+            profile.metrics.max_concurrency.min(slots)
         };
     } else if !profile.node_id.starts_with("orch-cloud-") {
         return;

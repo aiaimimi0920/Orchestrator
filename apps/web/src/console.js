@@ -201,6 +201,7 @@ function renderRoute(focus = false) {
   show('cli-authorize',authed && state.mode==='naccount' && !!state.account?.workspace);
   if(page!=='settings' || !authed) { $('cli-code').value=''; $('cli-direct').checked=false; text('application-grants',''); }
   text('settings-workspace-id',state.account?.workspace||'—');
+  if (page==='settings' && authed && location.hash.startsWith('#settings/app.')) pendingEvaluator();
   document.querySelector('[data-action="disconnect"]').hidden=!authed;
   const localLogin = !authed && state.mode === 'local-admin';
   const naccountLogin = !authed && state.mode === 'naccount';

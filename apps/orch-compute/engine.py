@@ -46,6 +46,17 @@ def main():
     pin_local_engine()
     if standard_claim(task, image):
         startup_budget.set(25)
+        settings = request.get('pool')
+        if settings and 1 <= settings['limit'] <= 16:
+            from evaluator.sandbox import SandboxPool, pool
+            ledger = settings['ledger']
+            if ledger is None:
+                private = Path.home() / '.orch-pool'
+                private.mkdir(mode=0o700, exist_ok=True)
+                if private.is_symlink() or private.stat().st_mode & 0o077:
+                    raise ValueError('unsafe pool directory')
+                ledger = private / (settings['id']+'.sqlite')
+            pool.set(SandboxPool(ledger, settings['limit']))
     trace = []
     timings.set(trace)
     cache = {"exe": request["cache"]} if request["cache"] else {}

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { evaluationTargets } from '../orch-cf-worker/account/evaluation-access.mjs';
+import { personalPolicy } from './personal-policy.mjs';
 
 export function challenge(hub, policies, application) {
   const url = new URL(hub);
@@ -66,14 +67,22 @@ export function challenge(hub, policies, application) {
 
 if (import.meta.main) {
   const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+  if (config.personal) personalPolicy(config);
   if (!config.hubTokenFile || config.hubToken) throw Error('expected a new private hubTokenFile');
   const grant = challenge(
     config.hub,
     config.policies,
     config.application && { ...config.application, project: config.project },
   );
-  console.log('在 Hub 设置中核对节点、工作区与程序路径，确认以下公开授权码：\n' + grant.code);
+  if (process.argv[3] === '--browser') {
+    if (!config.application || config.hub !== 'https://orch.yamiyu.com/auth/application') throw Error('invalid personal origin');
+    const { spawnSync } = await import('node:child_process');
+    const url = 'https://orch.yamiyu.com/#settings/' + encodeURIComponent(grant.code);
+    const result = spawnSync('C:/Windows/explorer.exe', [url], { windowsHide: true });
+    if (result.error) throw result.error;
+  } else console.log('在 Hub 设置中核对节点、工作区与程序路径，确认以下公开授权码：\n' + grant.code);
   for (;;) {
+    if (Date.now() > Number(grant.code.split('.')[1])) throw Error('authorization expired');
     await wait(2500);
     const result = await grant.exchange();
     if (!result) continue;

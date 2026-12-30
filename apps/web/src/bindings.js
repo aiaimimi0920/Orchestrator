@@ -86,7 +86,7 @@ document.addEventListener('click',e=>{
       ()=>message('notice','未获得剪贴板权限，请手动复制。')); return;
   }
   const run={approve:()=>taskDecision(action,id),reject:()=>taskDecision(action,id),cancel:()=>taskDecision(action,id),
-    build:()=>buildAction(id,value),'app-list':listApplications,
+    build:()=>buildAction(id,value),'app-list':listApplications,'forge-pair':pairEvaluator,
     terminal:()=>pullTerminal(id),interrupt:()=>interruptTurn(id),release:()=>releaseResident(id),
     'catalog-allow':()=>catalogDecision(action,id,value),'catalog-withdraw':()=>catalogDecision(action,id,value),
     clone:()=>cloneTask(id),review:()=>markReviewed(id,true),reopen:()=>markReviewed(id,false),

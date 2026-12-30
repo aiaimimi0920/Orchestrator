@@ -9,10 +9,12 @@ Loom 本机由 daemon 按需安装并托管 `orch-node`。按[方案 C](LOOM_NAC
 1. Orch AccountHub 配置 `NACCOUNT_ORCH_BINDING_STATUS=1`、有效的绑定状态查询服务端凭据和同一 NAccount 发行方。未能复核当前绑定时不会自动配对。使用与当前 Worker 配套的 Loom 和 `orch-node` 构建。
 2. 在受信发布环境运行 `node scripts/loom-package.mjs <binary> <platform> <version> <new-output>`，通过标准输入提供 Ed25519 私钥 PEM，不放在参数、目录或日志中。平台为 `windows`、`linux` 或 `macos` 加 `-x86_64` 或 `-aarch64`；版本为三段整数；二进制上限 64 MiB。平台必须与实际可执行文件一致，目标端 `--loom-probe` 检查协议与平台。本次仅实测 Windows x86_64。
 3. 在 HTTPS 静态源的 `/orch-packages/` 下先发布 `<sha256>.bin`，再发布 `<platform>.json`，允许直接读取及 Range，不依赖跳转。清单签名对应紧凑 UTF-8 JSON 数组 `["orch.loom-node.v1",platform,version,size,sha256]`，字节长度为整数，摘要为小写十六进制，签名为标准 Base64。没有 ZIP、安装脚本或清单指定的下载地址。
-4. 在 **Loom daemon 进程** 配置 `LOOM_ORCH_PACKAGE_ORIGIN`（HTTPS 源，不含路径）和 `LOOM_ORCH_PACKAGE_KEY`（独立分发的原始 32 字节 Ed25519 公钥，标准 Base64，不是 PEM 或 DER）。不接受调用方提供公钥。未配置时仍可连接和发布目录，不允许启用执行器。本仓库不含正式私钥或预设生产发布源。
+4. 在 **Loom daemon 进程** 配置 `LOOM_ORCH_PACKAGE_ORIGIN`（HTTPS 源，不含路径）和 `LOOM_ORCH_PACKAGE_KEY`（独立分发的原始 32 字节 Ed25519 公钥，标准 Base64，不是 PEM 或 DER）。不接受调用方提供公钥。未配置时仍可连接和发布目录，不允许启用执行器。
 5. 在 **Otter 进程** 独立配置 `OTTER_ORCH_PACKAGE_KEY`，值与上述公钥相同。只用同时支持 `--loom-probe` 和 `--otter-probe` 的执行器，不要给 Otter 配置发布源。需要新版 Otter，已发布的 `v0.3.9` 不含此接收端。
 
 ### 静态源发布和回读
+
+正式实例 `https://orch.yamiyu.com` 由 SpringBok 随 Worker 一起发布。仅在发布机首次建钥时使用 `scripts/New-LoomRelease.ps1 -InitializePublisher -Version <version>`；后续省略 `-InitializePublisher`，使用原用户的 DPAPI 发布密钥。把签名目录内的原始二进制按摘要发布到独立不可变 Git 提交，更新 `.sba/loom-release.json` 的提交、签名清单和公钥。部署时先验证签名、大小和摘要，客户端公钥另经可信通道核对，不从下载站自举。只将公钥与清单提交到主干，严禁提交私钥或使用测试密钥。更新原实例时保留现有主密钥与管理令牌，并通过受管密钥配置提供 `NACCOUNT_ORCH_CLIENT_SECRET`；部署后再运行下方 `check`。
 
 发布机独立配置与 Loom 相同的 `LOOM_ORCH_PACKAGE_KEY` 公钥。将签名目录放在站点目录外，指定**已存在**、受信、禁止其他写者的本地站点根目录（不是 `orch-packages` 子目录）。示例：
 

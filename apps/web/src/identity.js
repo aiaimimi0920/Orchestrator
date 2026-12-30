@@ -1,4 +1,25 @@
 let identitySeq=0;
+async function pairEvaluator() {
+  const account=state.account,rev=state.rev;
+  if(!account?.workspace || state.page!=='settings' || !navigator.clipboard) validation('请在已登录的安全页面操作。');
+  if(!await confirmAction('配对本机评测节点','接入码可注册节点，5 分钟内仅用于本机 Orch 配对。') || account!==state.account || rev!==state.rev) return;
+  const r=await request('/v1/pairing/codes',{method:'POST',body:{label:'Forge evaluator',ttl_secs:300}});
+  if(account!==state.account || rev!==state.rev) return;
+  if(!/^orch_pair_[a-f0-9]{24}$/.test(r.pairing_code) || !(r.expires_at_ms>Date.now())) validation('配对回执无效');
+  await navigator.clipboard.writeText(account.workspace+'.'+r.pairing_code);
+  message('notice','已复制本机接入码 · 5 分钟内有效');
+}
+function pendingEvaluator() {
+  if(state.page!=='settings' || !state.account?.workspace || !location.hash.startsWith('#settings/app.')) return;
+  const raw=location.hash.slice(10);
+  history.replaceState(null,'','/#settings');
+  if(raw.length>6000) return;
+  let code;
+  try { code=decodeURIComponent(raw); } catch { return; }
+  if(code.length>3700 || /[\x00-\x1f\x7f]/.test(code) || code.split('.')[3]!==state.account.workspace) return;
+  $('cli-code').value=code;
+  $('cli-code').focus();
+}
 async function authorizeCompute() {
   const code=val('cli-code'),rev=state.rev,account=state.account;
   if(!account?.workspace || state.page!=='settings') return;

@@ -446,6 +446,27 @@ test('only initialize staging expiry in a new dedicated bucket; do not rewrite c
   assert.equal(stagingPlan([expiry, other]), 'ready'); // no write
 });
 
+test('Loom service is mandatory on the canonical deployment and not passed to build tools or other instances', async () => {
+  const {ops}=createMockOps();
+  let sent;
+  ops.buildAndPublishWorker=async ({secretsMap})=>{sent=secretsMap;};
+  const request={schemaVersion:3,taskId:`dc-${'a'.repeat(32)}`,action:'deploy',repository:'example/Orchestrator',
+    sourceSha:SHA_V1,applicationId:manifestRaw.id,applicationVersion:manifestRaw.version,environment:'prod',previous:null};
+  const run=(configuration,env)=>executeSbaRequest({repoRoot,manifest:manifestRaw,request:{...request,configuration},env,ops});
+  const original=buildGeneratedConfig(), canonical={...original,workersSubdomain:'vmjcv666',workerOrigin:'https://orch-prod-hub.vmjcv666.workers.dev'};
+  assert.equal((await run(canonical,WRITE_ENV)).errorCode,'ORCH_LOOM_SERVICE_INVALID');
+  assert.equal(sent,undefined);
+  const env={...WRITE_ENV,NACCOUNT_ORCH_CLIENT_SECRET:'b'.repeat(64)};
+  assert.equal(toolEnvironment(env).NACCOUNT_ORCH_CLIENT_SECRET,undefined);
+  const result=await run(canonical,env);
+  assert.equal(sent.NACCOUNT_ORCH_BINDING_STATUS,'1');
+  assert.equal(sent.NACCOUNT_ORCH_CLIENT_ID,'orchestrator-loom-service');
+  assert.equal(sent.NACCOUNT_ORCH_CLIENT_SECRET,env.NACCOUNT_ORCH_CLIENT_SECRET);
+  assert.equal(JSON.stringify(result).includes(env.NACCOUNT_ORCH_CLIENT_SECRET),false);
+  await run(original,env);
+  assert.deepEqual(Object.keys(sent),['ORCH_MASTER_SECRET']);
+});
+
 test('wrong origin, wrong bucket and a target created while compiling never reach publication', async () => {
   const request = { schemaVersion: 3, taskId: `dc-${'a'.repeat(32)}`, action: 'deploy',
     repository: 'example/Orchestrator', sourceSha: SHA_V1, applicationId: manifestRaw.id,

@@ -234,6 +234,7 @@ export function renderConsole(h, ui) {
               placeholder: '粘贴 CLI 或应用授权码', maxLength: 3700 }),
             h(Button, { type: 'submit', compact: true }, '核对授权'))),
         h('div',{className:'setting-row'},h('span',{className:'setting-label'},'Forge 应用授权'),
+          h(Button,{type:'button',compact:true,'data-action':'forge-pair'},'复制本机接入码'),
           h(Button,{type:'button',compact:true,'data-action':'app-list'},'查看授权')),
         h('div',{id:'application-grants'})),
       h('div', { className: 'settings-card' },

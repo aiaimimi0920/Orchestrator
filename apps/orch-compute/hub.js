@@ -13,12 +13,13 @@ export function client(origin, token, headers = {}) {
     (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === '127.0.0.1'))
   )
     throw Error('invalid endpoint');
-  const request = async (path, input) => {
+  const request = async (path, input, signal) => {
     const binary = Buffer.isBuffer(input);
+    const deadline = AbortSignal.timeout(binary || path === '/watch' ? 30000 : 8000);
     const res = await fetch(origin.replace(/\/$/, '') + path, {
       method: input ? 'POST' : 'GET',
       redirect: 'error',
-      signal: AbortSignal.timeout(binary ? 30000 : 8000),
+      signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
       headers: {
         Authorization: 'Bearer ' + token,
         'Content-Type': binary ? 'application/octet-stream' : 'application/json',

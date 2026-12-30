@@ -3,6 +3,7 @@ import { sha } from './wire.mjs';
 import { client, dispatch } from './hub.js';
 import { applicationClient, artifacts } from './managed.mjs';
 import { projectUnits, pool } from './controller.js';
+import { personalNode } from './personal.mjs';
 
 const samples = {
   python: { 'main.py': 'print(6*7)' },
@@ -56,7 +57,7 @@ export async function warmup(hub, project, policies, observe = () => {}) {
           AbortSignal.timeout(150000),
         );
         if (r.report.status !== 'ok' || r.report.score !== 1 || (index && !r.hit))
-          throw Error('runtime or cache check failed: ' + language);
+          throw Error(`runtime or cache check failed: ${language} #${index + 1} (${r.report.status}, hit=${!!r.hit})`);
         save?.(r);
         observe({ node: p.node, language, task: r.task, hit: r.hit, peer: !!r.peer });
       }
@@ -91,7 +92,11 @@ if (import.meta.main) {
       configs = Array.isArray(data) ? data : [data];
     if (configs.some((c) => c.gce)) throw Error('paid nodes are not allowed');
     pool(configs);
-    for (const config of configs) await preflight(config, (row) => console.log(JSON.stringify(row)));
+    for (const config of configs) {
+      const owner = await personalNode(config);
+      try { await preflight(config, (row) => console.log(JSON.stringify(row))); }
+      finally { await owner?.stop(); }
+    }
     console.log('PASS binding, application, inventory, sandbox, toolchain and cache');
   } catch (e) {
     console.error(

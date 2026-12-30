@@ -91,6 +91,10 @@ pub async fn run_otter(args: &[String]) -> Result<()> {
     }
     let options = parse(args)?;
     let mut profile = discovery::otter_profile(options.node, options.projects)?;
+    ensure!(
+        options.herdr.is_none() || orch_protocol::evaluator_policy(&profile).is_none(),
+        "evaluators cannot host Herdr"
+    );
     // Do not follow a linked parent even when the scratch leaf is not yet present.
     for dir in options
         .scratch

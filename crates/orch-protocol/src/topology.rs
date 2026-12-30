@@ -236,8 +236,24 @@ impl crate::SubmitTaskRequest {
     }
 }
 
+/// Only dedicated evaluators can advertise parallel Loom slots.
+pub fn evaluator_policy(node: &NodeProfile) -> Option<(u32, &str)> {
+    let tag = node
+        .tags
+        .iter()
+        .find_map(|s| s.strip_prefix("loom-eval-v1:"))?;
+    let (count, binary) = tag.split_once(':')?;
+    let count = count.parse::<u32>().ok()?;
+    ((1..=16).contains(&count) && !binary.is_empty()).then_some((count, binary))
+}
+
 /// Both scheduler and executor enforce the same pinned, approved scope.
 pub fn restricted_build_matches(node: &NodeProfile, req: &crate::SubmitTaskRequest) -> bool {
+    if evaluator_policy(node).is_some_and(|(_,binary)|
+        req.wants_loom_output() || req.retry_on_disconnect || !matches!(&req.payload,
+            crate::TaskPayload::BuildTest {command,args,..} if command==binary && (3..=7).contains(&args.len()) && args[0]=="task.mjs")) {
+        return false;
+    }
     if req.wants_loom_output()
         && (req.loom_output().is_none()
             || !node.tags.iter().any(|s| s == "loom-managed-v1")

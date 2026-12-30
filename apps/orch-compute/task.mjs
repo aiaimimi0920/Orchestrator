@@ -4,7 +4,7 @@ import { isAbsolute, dirname, delimiter } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
-import { seal, open, encode, decode, sha, buildIdentity } from './wire.mjs';
+import { seal, open, encode, decode, sha, buildIdentity, downloadObject } from './wire.mjs';
 
 // A dedicated WSL distribution need not mount the Windows drive. Supply only
 // the installed adapter files, before the separate, untrusted job on stdin.
@@ -28,20 +28,7 @@ async function material(input, origin, key, id) {
     !/^orch_object_[\w.-]{180,220}$/.test(input.capability)
   )
     throw Error();
-  const r = await fetch(origin + '/auth/application/objects', {
-    redirect: 'error',
-    signal: AbortSignal.timeout(30000),
-    headers: { Authorization: 'Bearer ' + input.capability },
-  });
-  if (!r.ok || Number(r.headers.get('Content-Length')) !== input.size || r.headers.has('Content-Encoding'))
-    throw Error();
-  const bytes = Buffer.alloc(input.size);
-  let n = 0;
-  for await (const data of r.body) {
-    bytes.set(data, n);
-    n += data.length;
-  }
-  if (n !== bytes.length || sha(bytes) !== input.digest) throw Error();
+  const bytes = await downloadObject(origin + '/auth/application/objects', input);
   return decode(open(key, 'object:' + id, bytes.toString('base64url')));
 }
 
@@ -72,8 +59,10 @@ async function run([header, ...chunks]) {
     wslDistro,
     cacheMB = 128,
     cacheEntries = 32,
+    sandboxPool = 0,
   } = JSON.parse(readFileSync(path, 'utf8'));
   if (
+    !Number.isInteger(sandboxPool) || sandboxPool < 0 || sandboxPool > 16 ||
     !Number.isInteger(cacheMB) ||
     cacheMB < 1 ||
     cacheMB > 2048 ||
@@ -150,7 +139,8 @@ async function run([header, ...chunks]) {
     child.on('close', resolve);
   });
   child.stdin.on('error', () => child.kill());
-  child.stdin.end(prelude + JSON.stringify({ task, cache }));
+  const pool = sandboxPool ? { limit: sandboxPool, ledger: wslDistro ? null : path + '.pool.sqlite', id: sha(path) } : null;
+  child.stdin.end(prelude + JSON.stringify({ task, cache, pool }));
   let sequence = 0,
     done = false;
   for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {

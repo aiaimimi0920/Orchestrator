@@ -7,9 +7,26 @@ import {applicationStore,cleanObjects} from './application-store.mjs';
 // Transactional TAKE is atomic even for simultaneous callbacks. No upstream tokens
 // or profile identifiers are persisted; the alarm deletes expired state.
 export class BrowserGrant {
+  cursor=random();
+  listeners=new Set();
+  async signal(path,{cursor}) {
+    if(path==='/publish') {
+      this.cursor=random();
+      for(const resolve of this.listeners) resolve();
+    } else if(cursor===this.cursor) {
+      if(this.listeners.size>=8) return json({busy:true});
+      await new Promise(resolve=>{
+        const finish=()=>{ clearTimeout(timer);this.listeners.delete(finish);resolve(); };
+        const timer=setTimeout(finish,20000);
+        this.listeners.add(finish);
+      });
+    }
+    return json({cursor:this.cursor});
+  }
   constructor(ctx,env) { this.storage=ctx.storage; this.bucket=env?.SNAPSHOT_BUCKET; }
   async fetch(req) {
     const path=new URL(req.url).pathname;
+    if(path==='/publish' || path==='/watch') return this.signal(path,await req.json());
     if(path.startsWith('/application/')) return json(await applicationStore(this.storage,path.slice(13),await req.json()));
     if(path.startsWith('/compute/')) {
       const input=await req.json();

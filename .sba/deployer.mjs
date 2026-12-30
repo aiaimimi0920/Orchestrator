@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildWorker, prepareWrangler, releaseIdFor, toolEnvironment, trustedSource, workerConfig } from './worker-package.mjs';
 import { cleanupPreview, deleteAndConfirm, inventoryContains, matchesPreviewInventory } from './preview-cleanup.mjs';
+import { stagePinnedRelease } from './loom-assets.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { effectivePrefix, stagingPlan } from './staging-lifecycle.mjs';
 import { recoveryId, matchesFirstPublish, sameEmptyBucket } from './first-publish-recovery.mjs';
@@ -343,6 +344,7 @@ export function createProductionOps({ repoRoot, env, transport = safeFetch, retr
         try {
           const config=workerConfig(repoRoot, configuration, releaseId);
           buildWorker(repoRoot, buildEnv,{config,dir:tempDir});
+          if (secretsMap.NACCOUNT_ORCH_BINDING_STATUS === '1') await stagePinnedRelease(config);
           wrangler = prepareWrangler(repoRoot, buildEnv);
           writeFileSync(generatedWranglerPath, JSON.stringify(config));
           execFileSync(process.execPath, [wrangler, ...args, '--dry-run', '--outdir', join(tempDir, 'dry-run')], options);
@@ -492,6 +494,16 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
     }
 
     const { cfToken, masterSecret } = requireWriteSecrets(env);
+    const secretsMap = { ORCH_MASTER_SECRET: masterSecret };
+    if (cfg.workerName === 'orch-prod-hub' && cfg.workersSubdomain === 'vmjcv666' &&
+        browserOrigin === 'https://orch.yamiyu.com' && ['deploy','update'].includes(request.action)) {
+      const service = env.NACCOUNT_ORCH_CLIENT_SECRET;
+      if (typeof service !== 'string' || !/^[a-f0-9]{64}$/.test(service) ||
+          [masterSecret, cfToken, env.ORCH_ADMIN_TOKEN].includes(service))
+        throw new SbaExecutionAbort('failed','ORCH_LOOM_SERVICE_INVALID','validate-secrets');
+      Object.assign(secretsMap, { NACCOUNT_ORCH_CLIENT_SECRET: service,
+        NACCOUNT_ORCH_CLIENT_ID: 'orchestrator-loom-service', NACCOUNT_ORCH_BINDING_STATUS: '1' });
+    }
     if (!ops && !trustedSource(repoRoot, env, request)) {
       throw new SbaExecutionAbort('failed','ORCH_SOURCE_UNVERIFIED','verify-checkout');
     }
@@ -520,9 +532,7 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
             }
             await driver.ensureStagingLifecycle({ ...cfg, cfToken });
           },
-          secretsMap: {
-            ORCH_MASTER_SECRET: masterSecret,
-          },
+          secretsMap,
         });
         recordCheck('worker-published', true, t0);
 
@@ -579,9 +589,7 @@ export async function executeSbaRequest({ repoRoot, manifest, request, env, ops 
           await requireBaseline();
           await driver.ensureStagingLifecycle({ ...cfg, cfToken });
         },
-        secretsMap: {
-          ORCH_MASTER_SECRET: masterSecret,
-        },
+        secretsMap,
       });
       recordCheck('worker-published', true, t0);
 

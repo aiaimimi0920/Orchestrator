@@ -38,7 +38,7 @@ export function candidateReport() {
   const template=key=>declaration.fields.find(f=>f.path.length===1 && f.path[0]===key)?.template;
   if(template('hubDefaultId')!=='{instance}' ||
      template('workerOrigin')!=='https://orch-{instance}-hub.{subdomain:runtime}.workers.dev' ||
-     JSON.stringify(declaration.applicationSecrets)!=='["ORCH_ADMIN_TOKEN","ORCH_MASTER_SECRET"]')
+     JSON.stringify(declaration.applicationSecrets)!=='["ORCH_ADMIN_TOKEN","ORCH_MASTER_SECRET","NACCOUNT_ORCH_CLIENT_SECRET"]')
     throw Error('review-required: preview declaration changed');
   function draft(instance,secretAlias) {
     const workerOrigin=template('workerOrigin').replace('{instance}',instance).replace('{subdomain:runtime}','fixture');

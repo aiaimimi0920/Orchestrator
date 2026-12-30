@@ -28,7 +28,7 @@ function base64(s,len) {
   check(bytes.length===len && bytes.toString('base64')===s,'invalid signing data');
   return bytes;
 }
-function parse(bytes,target,key) {
+export function parseManifest(bytes,target,key) {
   const m=JSON.parse(bytes.toString('utf8'));
   const {protocol,platform,version,size,sha256,signature}=m;
   check(protocol==='orch.loom-node.v1' && platform===target && Object.keys(m).length===6 &&
@@ -43,7 +43,7 @@ function parse(bytes,target,key) {
 function candidate(source,platform,key) {
   check(typeof platform==='string' && /^(windows|linux|macos)-(x86_64|aarch64)$/.test(platform),'invalid platform');
   const dir=directory(source);
-  const manifest=parse(read(join(dir,platform+'.json'),4096),platform,key);
+  const manifest=parseManifest(read(join(dir,platform+'.json'),4096),platform,key);
   const binary=read(join(dir,manifest.sha256+'.bin'),manifest.size);
   check(binary.length===manifest.size && createHash('sha256').update(binary).digest('hex')===manifest.sha256,'package digest mismatch');
   return {manifest,binary};
@@ -65,7 +65,7 @@ export function publish(source,platform,webRoot,key) {
   mkdirSync(lock); // One publisher across platforms, including identical blobs.
   try {
     if(lstatSync(index,{throwIfNoEntry:false})) {
-      const old=parse(read(index,4096),platform,key);
+      const old=parseManifest(read(index,4096),platform,key);
       check(revision(m)>revision(old) || (m.version===old.version && m.sha256===old.sha256 && m.size===old.size),
         'downgrade or conflicting release');
     }
@@ -96,7 +96,7 @@ export async function checkOrigin(source,platform,origin,key,request=fetch) {
   check(url.protocol==='https:' && [url.origin,url.origin+'/'].includes(origin),'expected HTTPS origin without credentials or path');
   const {manifest:m,binary}=candidate(source,platform,key);
   const base=url.origin+'/orch-packages/',blob=base+m.sha256+'.bin';
-  const remote=parse(await get(base+platform+'.json',4096,false,request),platform,key);
+  const remote=parseManifest(await get(base+platform+'.json',4096,false,request),platform,key);
   check(remote.signature===m.signature,'source is not serving this release');
   check((await get(blob,m.size,true,request)).equals(binary.subarray(0,1)),'invalid range response');
   check((await get(blob,m.size,false,request)).equals(binary),'remote binary mismatch');

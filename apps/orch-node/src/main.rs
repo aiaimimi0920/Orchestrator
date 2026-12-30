@@ -108,6 +108,8 @@ async fn run(args: &[String]) -> Result<()> {
     let mut node_id_override = optional_env("ORCH_NODE_ID")?;
     let mut node_token = optional_env("ORCH_NODE_TOKEN")?;
     let mut pair_code = None;
+    let mut dedicated = false;
+    let mut supervised = false;
     let mut state_file = PathBuf::from(".tmp/orch-node-credentials.json");
     let mut projects_root = None;
     let mut herdr_config: Option<PathBuf> = None;
@@ -130,6 +132,11 @@ async fn run(args: &[String]) -> Result<()> {
             i + 1
         );
         match args[i].as_str() {
+            "--evaluator" if matches!(args[i + 1].as_str(), "only" | "supervised") => {
+                supervised = args[i + 1] == "supervised";
+                dedicated = true;
+                i += 2;
+            }
             "--hub" if i + 1 < args.len() => {
                 hub_url = args[i + 1].clone();
                 i += 2;
@@ -205,6 +212,21 @@ async fn run(args: &[String]) -> Result<()> {
         );
         orch_node::restrict_managed_profile(&mut profile)?;
     }
+    if dedicated {
+        anyhow::ensure!(
+            !managed
+                && projects_root.is_some()
+                && apps_dir.is_none()
+                && lan_sources.is_empty()
+                && node_token.is_none()
+                && orch_node::restrict_evaluator(&mut profile)?,
+            "invalid evaluator configuration"
+        );
+    }
+    anyhow::ensure!(
+        herdr_config.is_none() || orch_protocol::evaluator_policy(&profile).is_none(),
+        "evaluators cannot host Herdr"
+    );
     for (project, source) in lan_sources {
         orch_drivers::validate_lan_git_source(source)?;
         let ws = profile
@@ -251,6 +273,9 @@ async fn run(args: &[String]) -> Result<()> {
             "{}",
             serde_json::json!({"event":"node_paired","node_id":profile.node_id,"state_file":state_file})
         );
+        if supervised {
+            return Ok(());
+        }
     }
 
     let cfg = Arc::new(NodeAgentConfig {
@@ -265,7 +290,7 @@ async fn run(args: &[String]) -> Result<()> {
     let mut attempt = 0u32;
     let (stop, mut shutdown) = tokio::sync::watch::channel(false);
     let (updates, mut drain) = tokio::sync::mpsc::channel(1);
-    if managed {
+    if managed || supervised {
         let owner = stop.clone();
         std::thread::Builder::new()
             .name("loom-owner".into())

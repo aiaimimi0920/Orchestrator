@@ -13,7 +13,8 @@
   ],
   "applicationSecrets": [
     "ORCH_ADMIN_TOKEN",
-    "ORCH_MASTER_SECRET"
+    "ORCH_MASTER_SECRET",
+    "NACCOUNT_ORCH_CLIENT_SECRET"
   ],
   "defaults": {
     "hubDefaultId": "default"

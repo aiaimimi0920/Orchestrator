@@ -4,8 +4,9 @@ import { sha } from './wire.mjs';
 import { client, dispatch } from './hub.js';
 import { choose, learn, telemetry } from './plan.js';
 import { gce } from './gce.js';
-import { applicationClient, artifacts } from './managed.mjs';
+import { applicationClient, artifacts, sharedArtifact, watchApplication } from './managed.mjs';
 import { historyStore } from './history.mjs';
+import { personalNode } from './personal.mjs';
 
 const allTypes = [
   'standard',
@@ -63,7 +64,7 @@ export function projectUnits(policies, hosts, history, running, now) {
     const slots = Math.min(
       policy.slots ?? 1,
       metrics.max_concurrency,
-      hints.pressure || managed
+      hints.pressure || (managed && !host.tags.some((s) => s.startsWith('loom-eval-v1:')))
         ? 1
         : Math.max(1, Math.floor((metrics.free_mem_mib - 1024) / (Math.max(1024, memoryMB) + 256))),
     );
@@ -192,8 +193,9 @@ export function controller(
     };
     let result;
     const started = Date.now();
-    const share = !plan.resume && cache.prepare(policy, input);
+    let share;
     try {
+      if (!plan.resume) share = await sharedArtifact(cache, hub, config.binding, policy, input, observe);
       result = await dispatch(
         hub,
         policy,
@@ -216,7 +218,7 @@ export function controller(
     }
     const { task, report, hit, checked, samples } = result;
     await exchange({ op: 'complete', ...point, task, report });
-    if (share && report.status === 'ok') share(result);
+    if (share && report.status === 'ok') await share(result);
     if (samples) learn(h, result, job, Date.now());
     if (store) store.save(policy, h);
     observe({
@@ -250,10 +252,11 @@ export function controller(
       hosts = await hub('/v1/nodes');
     const units = projectUnits(policies, hosts, history, running, now);
     const current = JSON.stringify(units);
-    const publish = current !== signature || now - published > 10000;
+    const publish = current !== signature || now - published >= 8000;
     const update = await exchange({
       op: 'sync',
       nodes: publish ? units : undefined,
+      wake: publish ? hub.wake : undefined,
       cursor: previous?.cursor,
     });
     if (!update.unchanged) previous = update;
@@ -405,10 +408,10 @@ export function controller(
   };
 }
 
-export function connect(config, observe, running, cloud, activity) {
+export function connect(config, observe = () => {}, running, cloud, activity = wakeable()) {
   const hub = applicationClient(config),
     forge = client(config.forge, config.binding, { 'X-Orch-Project': config.project });
-  return controller(
+  const controllerClient = controller(
     { ...config, leader: crypto.randomUUID() },
     hub,
     (input) => forge('/api/orch', input),
@@ -417,6 +420,8 @@ export function connect(config, observe, running, cloud, activity) {
     cloud,
     activity,
   );
+  controllerClient.watch = (signal) => watchApplication(hub, activity, observe, signal);
+  return controllerClient;
 }
 export function pool(configs, observe) {
   if (
@@ -436,6 +441,7 @@ export function pool(configs, observe) {
     clients = configs.map((c) => connect(c, observe, running, c.gce ? gce(c.gce) : undefined, activity));
   return {
     idle: activity.idle,
+    watch: (signal) => Promise.all(clients.map((c) => c.watch(signal))),
     async tick() {
       let pending = 0,
         failed;
@@ -456,22 +462,33 @@ export function pool(configs, observe) {
 }
 if (import.meta.main) {
   const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+  if (Array.isArray(cfg) && cfg.some((c) => c.personal)) throw Error('expected one personal configuration');
   const c = pool(Array.isArray(cfg) ? cfg : [cfg], (e) =>
     console.log(JSON.stringify(e.error ? { event: 'compute_fault', status: Number(e.error) || 0 } : e)),
   );
   let stopped = false;
+  const owner = await personalNode(cfg);
+  const stop = new AbortController();
+  owner?.closed.then(() => {
+    if (!stopped) { stopped = true; process.exitCode = 1; stop.abort(); }
+  });
+  const watching = c.watch(stop.signal);
   for (const signal of ['SIGINT', 'SIGTERM'])
     process.once(signal, () => {
       stopped = true;
+      stop.abort();
     });
   while (!stopped) {
     try {
       const { pending } = await c.tick();
-      await c.idle(pending ? 700 : 5000);
+      // Idle refresh is for the 20s leader lease and missed notifications only.
+      await c.idle(pending ? 700 : 8500);
     } catch (e) {
       console.error('compute sync failed', e.status ?? 'transport');
       await wait(2500);
     }
   }
   await c.drain();
+  await owner?.stop();
+  await watching;
 }

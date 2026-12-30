@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "id": "orchestrator-hub",
   "name": "Orchestrator 分布式资源与多 Agent 编排中枢",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "entrypoint": "springbok.mjs",
   "runtime": {
     "runner": "ubuntu-24.04",
@@ -33,7 +33,8 @@
   "secrets": [
     "ORCH_CLOUDFLARE_API_TOKEN",
     "ORCH_ADMIN_TOKEN",
-    "ORCH_MASTER_SECRET"
+    "ORCH_MASTER_SECRET",
+    "NACCOUNT_ORCH_CLIENT_SECRET"
   ],
   "repairs": [
     {

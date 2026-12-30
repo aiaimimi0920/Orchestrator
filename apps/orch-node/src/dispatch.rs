@@ -145,7 +145,14 @@ impl Jobs {
             screens.buffers.remove(&id);
             screens.order.retain(|k| k != &id);
         }
-        self.active.fetch_add(1, Ordering::Relaxed);
+        let prior = self.active.fetch_add(1, Ordering::Relaxed);
+        let over_limit =
+            evaluator_policy(&self.cfg.profile).is_some_and(|(slots, _)| prior >= slots);
+        if over_limit {
+            self.controls.lock().expect("task controls")[&id]
+                .cancel
+                .send_replace(true);
+        }
         let jobs = self.clone();
         let attempt = task.attempt();
         running.spawn(async move {
@@ -254,7 +261,11 @@ impl Jobs {
         interrupt: watch::Receiver<bool>,
         logs: outbound::Logs,
     ) -> Result<ExecutionOutcome> {
-        if self.relay.is_some() || self.cfg.node_id.starts_with("orch-loom-") {
+        anyhow::ensure!(!*cancel.borrow(), "task cancelled or capacity exceeded");
+        if self.relay.is_some()
+            || self.cfg.node_id.starts_with("orch-loom-")
+            || evaluator_policy(&self.cfg.profile).is_some()
+        {
             anyhow::ensure!(
                 restricted_build_matches(&self.cfg.profile, &task.req)
                     && task.state == TaskState::Dispatched

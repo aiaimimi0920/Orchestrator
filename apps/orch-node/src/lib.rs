@@ -17,7 +17,7 @@ mod discovery;
 mod managed;
 pub use discovery::{
     auto_discover_node_profile, check_application_health, discover_lan_ipv4, optional_env,
-    read_git_head_branch, restrict_managed_profile, try_discover_node_profile,
+    read_git_head_branch, restrict_evaluator, restrict_managed_profile, try_discover_node_profile,
 };
 #[cfg(not(windows))]
 pub enum ResidentPool {}

@@ -1,0 +1,12 @@
+{
+  "source": "1a084930e719d84beeb071d703d86c33c9495ca7",
+  "publisher": "cHdE890WQp1/9+pv/NFKw9Ur0LnCxtON051THoWjk+8=",
+  "manifest": {
+    "protocol": "orch.loom-node.v1",
+    "platform": "windows-x86_64",
+    "version": "0.5.3",
+    "size": 7363584,
+    "sha256": "4843d75180783480f21f2c335205f64bf7e16fb265adf10c9feb0ff7e5664319",
+    "signature": "rS+QcNYEAB4wXk85ruTeAqGNH9njOTBk7sy8BkcZVLhn+JbuXz3HsNSwC01FdXjEqIM+Q9VEGcGM8OHiCvOZBA=="
+  }
+}

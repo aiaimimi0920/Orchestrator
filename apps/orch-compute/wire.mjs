@@ -2,6 +2,32 @@ import { createCipheriv, createDecipheriv, randomBytes, createHash } from 'node:
 import { gzipSync, gunzipSync } from 'node:zlib';
 
 export const sha = (data) => createHash('sha256').update(data).digest('hex');
+export async function downloadObject(url, { size, digest, capability }, request = fetch) {
+  const headers = { Authorization: 'Bearer ' + capability, 'X-Transfer-Id': randomBytes(32).toString('base64url') };
+  const bytes = Buffer.alloc(size);
+  let n = 0;
+  for (let attempt = 0; attempt < 5 && n < size; attempt++) {
+    const part = n ? { ...headers, Range: `bytes=${n}-` } : headers;
+    const res = await request(url, { headers: part, redirect: 'error', signal: AbortSignal.timeout(30000) })
+      .catch(() => null);
+    if (!res) continue;
+    if (res.status !== (n ? 206 : 200) || res.headers.has('Content-Encoding') ||
+        Number(res.headers.get('Content-Length')) !== size - n ||
+        (n && res.headers.get('Content-Range') !== `bytes ${n}-${size-1}/${size}`))
+      throw Error('invalid object range');
+    const stream = res.body.getReader();
+    for (;;) {
+      const chunk = await stream.read().catch(() => null);
+      if (!chunk || chunk.done) break;
+      bytes.set(chunk.value, n);
+      n += chunk.value.length;
+    }
+  }
+  if (n !== size || sha(bytes) !== digest) throw Error('incomplete object');
+  const ack = await request(url + '/finish', { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(8000) });
+  if (!ack.ok || !(await ack.json()).finished) throw Error('object acknowledgment failed');
+  return bytes;
+}
 // Preserve source and SDK insertion order. Never include runtime parameters, cases or results.
 export function buildIdentity(t) {
   const p = t.problem;

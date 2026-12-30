@@ -258,6 +258,10 @@ pub fn restrict_managed_profile(profile: &mut NodeProfile) -> Result<()> {
     );
     profile.apps.clear();
     profile.agents.clear();
+    if restrict_evaluator(profile)? {
+        profile.tags.push("loom-managed-v1".into());
+        return Ok(());
+    }
     profile.tags.extend([
         "loom-managed-v1".into(),
         "loom-output-v1".into(),
@@ -265,6 +269,43 @@ pub fn restrict_managed_profile(profile: &mut NodeProfile) -> Result<()> {
     ]);
     profile.metrics.max_concurrency = 1;
     Ok(())
+}
+
+pub fn restrict_evaluator(profile: &mut NodeProfile) -> Result<bool> {
+    if let [ws] = &profile.workspaces[..] {
+        let root = Path::new(&ws.root_path);
+        if let Some(raw) = read_small(&root.join("compute.slots"), 1024)? {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Policy {
+                slots: u32,
+                binary: String,
+            }
+            let Policy { slots, binary } = serde_json::from_str(&raw)?;
+            ensure!(
+                (1..=16).contains(&slots)
+                    && matches!(ws.project_id.as_str(), "build" | "Judge")
+                    && Path::new(&binary).is_absolute()
+                    && !binary.chars().any(char::is_control)
+                    && matches!(
+                        Path::new(&binary).file_name().and_then(|s| s.to_str()),
+                        Some("node" | "node.exe")
+                    )
+                    && read_small(&root.join("compute.path"), 4096)?.is_some()
+                    && metadata_without_link(&root.join("task.mjs"))?.is_some_and(|m| m.is_file()),
+                "invalid evaluator policy"
+            );
+            profile.metrics.max_concurrency = slots.min(profile.metrics.max_concurrency);
+            profile.agents.clear();
+            profile.apps.clear();
+            profile.tags.push(format!(
+                "loom-eval-v1:{}:{binary}",
+                profile.metrics.max_concurrency
+            ));
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The pipe owner is our only peer. Do not open even a discovery socket or

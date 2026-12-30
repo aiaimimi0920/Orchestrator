@@ -12,14 +12,22 @@ export async function applicationStore(storage,action,a) {
       await tx.put('index',index);await tx.put(k,a);return true;
     }
     if(!s) return null;
+    if(action==='publisher') return {revision:s.revision,key:s.key};
     if(action==='remove') {
       if(a.revision!==s.revision) return false;
       delete index[project];await tx.put('index',index);await tx.delete(k);return true;
     }
-    if(action==='consume') {
+    if(['consume','range','finish'].includes(action)) {
       if(!s.key || a.revision!==s.revision) return false;
       const blobs=await tx.get('blobs')??{};
       if(!(blobs[a.name]>now)) return false;
+      const transfer='transfer:'+a.name,lock=await tx.get(transfer);
+      if(lock && lock.id!==a.id) return false;
+      if(action==='range') {
+        if((lock?.attempts??0)>=6) return false;
+        await tx.put(transfer,{id:a.id,attempts:(lock?.attempts??0)+1});return true;
+      }
+      if(action==='finish' && !lock) return false;
       blobs[a.name]=now;await tx.put('blobs',blobs);await tx.setAlarm(Math.min(...Object.values(blobs))+5000);return true;
     }
     if(action==='exchange') {
@@ -45,9 +53,16 @@ export async function applicationStore(storage,action,a) {
         }
       } else if(action==='settle') {
         s.active=s.active.filter(id=>id!==a.task);
+      } else if(action==='cache' || action==='lookup') {
+        const blobs=await tx.get('blobs')??{};
+        if(action==='lookup') return blobs[a.name]>now;
+        if(blobs[a.name]) return false;
+        if(Object.keys(blobs).filter(n=>n.startsWith('compiled/')).length>=64) return false;
+        blobs[a.name]=now+86400000;
+        await tx.put('blobs',blobs);await tx.setAlarm(Math.min(...Object.values(blobs))+5000);
       } else if(action==='object') {
         const blobs=await tx.get('blobs')??{};
-        if(Object.keys(blobs).length>=64 || blobs[a.name]) return false;
+        if(Object.keys(blobs).filter(n=>n.startsWith('evaluation/')).length>=64 || blobs[a.name]) return false;
         blobs[a.name]=now+1800000;
         await tx.put('blobs',blobs);await tx.setAlarm(Math.min(...Object.values(blobs))+5000);
       } else return false;
@@ -61,7 +76,10 @@ export async function cleanObjects(storage,bucket,blobs) {
   if(expired.length) await bucket.delete(expired);
   await storage.transaction(async tx=>{
     const current=await tx.get('blobs')??{};
-    for(const name of expired) delete current[name];
+    for(const name of expired) {
+      delete current[name];
+      if(name.startsWith('evaluation/')) await tx.delete('transfer:'+name);
+    }
     await tx.put('blobs',current);
     if(Object.keys(current).length) await tx.setAlarm(Math.min(...Object.values(current))+5000);
   });
