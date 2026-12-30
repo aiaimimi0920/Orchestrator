@@ -231,7 +231,7 @@ export function renderConsole(h, ui) {
             h('label', { className: 'setting-label', htmlFor: 'cli-code' }, 'CLI 授权')),
           h('div', { className: 'setting-control' },
             h(Input, { id: 'cli-code', autoComplete: 'off', spellCheck: false, compact: true, required: true,
-              placeholder: '粘贴 orch login 授权码', maxLength: 57 }),
+              placeholder: '粘贴 CLI 授权码', maxLength: 3563 }),
             h(Button, { type: 'submit', compact: true }, '核对授权')))),
       h('div', { className: 'settings-card' },
         h('div', { className: 'setting-row' },

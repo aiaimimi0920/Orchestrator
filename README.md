@@ -1,5 +1,7 @@
 # Orchestrator
 
+[Forge 计算单元接入、调度策略与联合验收](docs/FORGE_COMPUTE.md)
+
 **全栈 Rust 分布式开发资源、多 Agent 与跨平台账号编排中枢（Pure Task & Resource Router）。**
 
 Orchestrator 定位于纯粹的控制面与路由器：自身不执行重编译或代码生成，而是将接入的多台电脑（如 Windows 台式机、笔记本、Linux 主机）、异构编码 Agent（`Codex`、`Claude Code`、`Gemini CLI`）、本机受控应用（`Loom`、`Beaver` 及任意声明式应用）与跨平台资源账号池（`Google`、`Google Drive`、`Cloudflare`）整合在统一的 API 与 **MCP Server** 之下。

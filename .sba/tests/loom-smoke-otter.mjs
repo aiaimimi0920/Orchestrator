@@ -51,7 +51,7 @@ export async function checkOtter({daemon,user,orchOrigin,orchRoot,home,children,
   assert.equal(local.host_id,localId);
   if(process.argv.includes('--otter-proof')) {
     const {singleDispatch}=await import('./loom-smoke-otter-dispatch.mjs');
-    return singleDispatch({call,api,status,change,until,targets,devices,local,daemon,home,packages,rustc,cache,otterTestExe,children});
+    return singleDispatch({user,orchOrigin,call,api,status,change,until,targets,devices,local,daemon,home,packages,rustc,cache,otterTestExe,children});
   }
   const downloads=observeDownloads(packages,cache);
   const lan=await otterLan(home,daemon.origin);

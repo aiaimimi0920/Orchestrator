@@ -2,13 +2,16 @@ let identitySeq=0;
 async function authorizeCompute() {
   const code=val('cli-code'),rev=state.rev,account=state.account;
   if(!account?.cloudLaunch || state.page!=='settings') return;
-  if(!/^\d{13}\.[\w-]{43}$/.test(code) || Number(code.slice(0,13))<=Date.now()) validation('请检查授权码或重新执行 orch login。');
+  const evaluation=code.startsWith('eval.'),challenge=evaluation?code.slice(5,62):code;
+  if(!/^\d{13}\.[\w-]{43}$/.test(challenge) || Number(challenge.slice(0,13))<=Date.now()) validation('请检查授权码或重新生成。');
   const prompt=`${account.label} · ${account.workspace.slice(0,12)}… · ${code.slice(-8)}\n仅确认自己终端生成的码。允许 CLI 查看云端设备、回传产物及日志，分发源码、提交并批准它自己的云端编译任务（可执行代码并产生费用）。最长 1 小时，退出网页即失效。`;
   const direct=$('cli-direct').checked;
   const extra=direct?'\n另允许列出直连设备与项目，在已有工作区提交 Cargo 构建，须网页审批。':'';
-  if(!await confirmAction('授权 CLI 计算',prompt+extra) || rev!==state.rev || account!==state.account ||
+  const evaluationPrompt=`${account.label} · ${account.workspace.slice(0,12)}… · ${challenge.slice(-8)}\n仅确认自己生成的码。允许控制器查看以下节点，提交、批准、取消并读取自己的 task.mjs 评测任务（会执行代码，可能产生费用）。仅限可信专用工作区，最多 64 个任务，最长 1 小时，退出网页即失效。\n${code.slice(63).split(';').join('\n')}`;
+  if(!await confirmAction(evaluation?'授权专用评测': '授权 CLI 计算',evaluation?evaluationPrompt:prompt+extra) || rev!==state.rev || account!==state.account ||
       code!==val('cli-code') || direct!==$('cli-direct').checked) return;
-  const r=await request('/auth/compute/authorize',{method:'POST',body:{code,scope:'compute',direct}});
+  const r=await (evaluation?request('/auth/evaluation/authorize',{method:'POST',body:{code,scope:'evaluation'}}):
+    request('/auth/compute/authorize',{method:'POST',body:{code,scope:'compute',direct}}));
   if(rev!==state.rev) return;
   if(r?.authorized!==true || !Number.isSafeInteger(r.expires)) throw Error('授权回执无效');
   $('cli-code').value='';$('cli-direct').checked=false;message('notice',`已授权 CLI，等待终端领取 · 到期 ${dateTime(r.expires)}`);

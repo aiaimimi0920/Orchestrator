@@ -2,6 +2,7 @@ import {digest,error,json,random,readCookie,validHandle} from './identity.mjs';
 import {grant,realm,session} from './session.mjs';
 import {readBoundedJson} from './bounded-body.mjs';
 import {device,outputPath} from './cloud-control.mjs';
+import {evaluationTargets,evaluationApi} from './evaluation-access.mjs';
 
 const denied=()=>error('未授权此计算操作。',403);
 const expired=()=>error('计算授权已失效。',401);
@@ -13,7 +14,8 @@ const projectActions=['project_missing','project_put','stage','project_status'];
 // The browser enters a public challenge. Only its originating CLI holds the
 // verifier. Polling unknown challenges never allocates persistent state.
 export async function computeRoute(req,env,cfg,forward) {
-  const url=new URL(req.url),path=url.pathname.slice('/auth/compute'.length),post=req.method==='POST';
+  const url=new URL(req.url),evaluation=url.pathname.startsWith('/auth/evaluation/'),scope=evaluation?'evaluation':'compute';
+  const path=url.pathname.slice(6+scope.length),post=req.method==='POST';
   const h=req.headers,auth=h.get('Authorization');
   if(url.origin!==cfg.origin || (!post && req.method!=='GET') || h.has('Upgrade') ||
     [...h.keys()].some(k=>k.toLowerCase().startsWith('x-orch-') && k.toLowerCase()!=='x-orch-session')) return denied();
@@ -22,30 +24,38 @@ export async function computeRoute(req,env,cfg,forward) {
     const s=await session(req,env,cfg);
     if(!s || s.guard!==h.get('X-Orch-Session')) return denied();
     if(!s.expires) return error('请重新登录后授权。',409);
-    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),256);
-    const code=value?.code,now=Date.now(),until=Number(typeof code==='string'?codePattern.exec(code)?.[1]:NaN);
-    if(!(until>now && until<=now+330000) || value.scope!=='compute') return error('授权码格式错误或已过期。',400);
+    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:256);
+    const targets=evaluation?evaluationTargets(value?.code):null;
+    const code=targets?value.code.slice(5,62):value?.code;
+    const now=Date.now(),until=Number(typeof code==='string'?codePattern.exec(code)?.[1]:NaN);
+    if(!(until>now && until<=now+330000) || value.scope!==scope || (evaluation && !targets)) return error('授权码格式错误或已过期。',400);
     const parent=env.BROWSER_GRANT.idFromName('session:'+readCookie(req,cfg,'session')).toString();
     const expires=Math.min(now+3600000,s.expires);
-    const ok=await grant(env,'compute',code,'compute/offer',{workspace:s.workspace,parent,realm:realm(cfg),until,expires,direct:value.direct===true});
+    const grantId=evaluation?code+'.'+await digest(value.code.slice(63)):code;
+    const ok=await grant(env,scope,grantId,'compute/offer',{workspace:s.workspace,parent,realm:realm(cfg),until,expires,
+      ...(evaluation?{targets}:{direct:value.direct===true})});
     return ok?json({authorized:true,expires}):error('授权码已使用。',409);
   }
   if(h.has('Cookie') || h.has('X-Orch-Session') || h.has('Origin')) return denied();
   const exchange=path==='/exchange' && post && !url.search;
   let code,token;
   if(exchange) {
-    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),256);
+    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:256);
     if(auth || !validHandle(value?.proof) || !Number.isSafeInteger(value.until) ||
         value.until<=Date.now() || value.until>Date.now()+330000) return denied();
-    code=value.until+'.'+await digest(`orch-cli:${cfg.origin}:${value.until}:${value.proof}`);
+    if(evaluation && (typeof value.targets!=='string' || value.targets.length>3500)) return denied();
+    const prefix=evaluation?`orch-evaluation:${value.targets}`:'orch-cli';
+    code=value.until+'.'+await digest(`${prefix}:${cfg.origin}:${value.until}:${value.proof}`);
+    if(evaluation) code+='.'+await digest(value.targets);
     token=random();
   } else {
-    const match=/^Bearer orch_compute_(\d{13}\.[A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/.exec(auth||'');
+    const pattern=evaluation?/^Bearer orch_evaluation_(\d{13}\.[\w-]{43}\.[\w-]{43})\.([\w-]{43})$/:/^Bearer orch_compute_(\d{13}\.[A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/;
+    const match=pattern.exec(auth||'');
     if(!match) return expired();
     [,code,token]=match;
   }
   const claim={realm:realm(cfg),key:await digest(token)};
-  const call=(action,data)=>grant(env,'compute',code,'compute/'+action,{...claim,...data});
+  const call=(action,data)=>grant(env,scope,code,'compute/'+action,{...claim,...data});
   const s=await call(exchange?'exchange':'read');
   if(exchange && s===null) return json({pending:true},202);
   if(!s) return expired();
@@ -54,7 +64,8 @@ export async function computeRoute(req,env,cfg,forward) {
   const check=await parent.fetch('https://grant.internal/parent');
   if(!check.ok || await check.json()!==s.workspace || s.expires<=Date.now()) return expired();
   if(exchange || (path==='/session' && !post && !url.search)) return json({workspace:s.workspace,expires:s.expires,
-    scope:'compute',direct:s.direct===true,...(exchange?{token:`orch_compute_${code}.${token}`}:{})});
+    scope,direct:s.direct===true,...(evaluation?{targets:s.targets}:{}),...(exchange?{token:`orch_${scope}_${code}.${token}`}:{})});
+  if(evaluation) return evaluationApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),ids=>call('track',{ids,manual:false}));
   return computeApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),(ids,manual)=>call('track',{ids,manual}));
 }
 

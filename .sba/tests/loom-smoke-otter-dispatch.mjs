@@ -41,7 +41,12 @@ export async function singleDispatch(context) {
       console.log('PASS local Loom native TLS listener, pinned identity and management denial');
     }
     // The Loom WebSocket itself has a control-only NodeProfile, not a build workspace.
-    const controls=(await api('nodes')).filter(n=>n.online);
+    // The initial TLS proof can outlive workerd's idle HTTP connection. Only
+    // retry this read, never admission, approval or submission.
+    const controls=(await api('nodes').catch(error=>{
+      if(error.cause?.code!=='ECONNRESET') throw error;
+      return api('nodes');
+    })).filter(n=>n.online);
     assert.ok(controls.length===1 && controls[0].tags.includes('loom') && controls[0].workspaces.length===0 &&
       controls[0].node_id!==local.node_id,'expected only the Loom uplink before admission');
     device=peer?await physicalPeer(peer,context,lan):await loopback(context,lan);
@@ -91,6 +96,27 @@ export async function singleDispatch(context) {
     } else {
       await connect(false);
       proof=await submit();
+      if(process.argv.includes('--forge-evaluation')) {
+        assert.ok(!peer,'Forge test only supports the isolated native loopback fixture');
+        const {exercise}=await import('../../../Forge/tests/orch-e2e.js');
+        const {challenge}=await import('../../apps/orch-compute/authorize.mjs');
+        const {client}=await import('../../apps/orch-compute/hub.js');
+        const hub=context.orchOrigin+'/auth/evaluation';
+        const grant=challenge(hub,[{node,workspace:'build',nodeBinary:process.execPath}]);
+        assert.equal(await grant.exchange(),null);
+        const offer=await context.user.call('/auth/evaluation/authorize',{method:'POST',body:{code:grant.code,scope:'evaluation'}});
+        assert.equal(offer.status,200);
+        const {token}=await grant.exchange(),scoped=client(hub,token);
+        await assert.rejects(scoped('/v1/builds'),{status:403});
+        await assert.rejects(scoped('/v1/tasks/'+proof.taskId),{status:403});
+        await assert.rejects(scoped('/v1/task-submissions',{key:'a'.repeat(32),action:'submit',task:{}}),{status:403});
+        await exercise({node,projects:device.projects,api:async(path,body)=>{
+          await device.heartbeat();
+          return scoped(path,body);
+        }});
+        await scoped('/logout',{});
+        await assert.rejects(scoped('/v1/nodes'),{status:401});
+      }
     }
     await device.stop();
     if(peer && peer.mode!=='ephemeral') Object.assign(direct,{persistedIdentity:true,localGrantRevoked:true});

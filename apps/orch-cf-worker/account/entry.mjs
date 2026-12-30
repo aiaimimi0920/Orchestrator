@@ -33,8 +33,8 @@ async function route(req,env) {
     if(path==='/auth/session' && req.method==='GET') return json({mode:'naccount',configured:false,session:null});
     return cfg?error('请使用已登记的工作区域名。',421):error('NAccount 登录未配置。',503);
   }
-  if(path.startsWith('/auth/compute/')) {
-    if(!cloudAssets) return error('not found',404);
+  if(path.startsWith('/auth/compute/') || path.startsWith('/auth/evaluation/')) {
+    if(!cloudAssets && path.startsWith('/auth/compute/')) return error('not found',404);
     return computeRoute(req,env,cfg,async (request,workspace,target)=>{
       if(target==='/v1/builds' && bindingStatusEnabled(cfg,env) && !(await reconcileWorkspaceBindings(env,cfg,workspace)).ok)
         return error('无法复核 Loom 绑定状态。',503);
