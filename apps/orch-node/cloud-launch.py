@@ -17,6 +17,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,9 +31,9 @@ client = urllib.request.build_opener(NoRedirect())
 client.addheaders = [("User-Agent", "Orchestrator-Cloud-Launcher/1.0")]
 
 
-def fetch(url, limit, body=None):
+def fetch(url, limit, body=None, timeout=30):
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"} if body else {})
-    with client.open(req, timeout=30) as response:
+    with client.open(req, timeout=timeout) as response:
         data = response.read(limit + 1)
         if response.status != 200 or len(data) > limit:
             raise SystemExit("Orch: invalid Hub response")
@@ -45,7 +46,7 @@ def install(origin, root, pin):
         raise SystemExit("Orch: invalid executable path")
     if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == pin:
         return path
-    data = fetch(origin + "/orch-node-" + pin, 24 * 1024 * 1024)
+    data = fetch(origin + "/orch-node-" + pin, 24 * 1024 * 1024, timeout=90)
     if hashlib.sha256(data).hexdigest() != pin:
         raise SystemExit("Orch: executable checksum mismatch")
     with tempfile.NamedTemporaryFile(dir=root, delete=False) as temp:
@@ -60,7 +61,7 @@ def claim(base, node_id):
     deadline = time.monotonic() + 600
     pin = None
     while time.monotonic() < deadline:
-        reply = json.loads(fetch(base + "/v1/cloud-joins", 1024, body))
+        reply = json.loads(fetch(base + "/v1/cloud-joins", 1024, body, timeout=min(60, max(1, deadline - time.monotonic()))))
         if not isinstance(reply, dict):
             break
         code = reply.get("pairing_code")
@@ -84,7 +85,7 @@ def recover(base, node_id, attempt, state):
     deadline = time.monotonic() + 600
     pin = None
     while time.monotonic() < deadline:
-        reply = json.loads(fetch(base + '/v1/cloud-control', 1024, body))
+        reply = json.loads(fetch(base + '/v1/cloud-control', 1024, body, timeout=min(60, max(1, deadline - time.monotonic()))))
         if pin and reply == {'restored': True}:
             with tempfile.NamedTemporaryFile(dir=state.parent, mode='w', encoding='utf-8') as temp:
                 json.dump(dict(hub_url=base, node_id=node_id, node_token=token), temp)
@@ -248,21 +249,43 @@ def stage_project(root, project, read=None, cache=None):
         os.close(fd)
 
 
-def cargo_link(parent, info):
-    # Cargo normally hardlinks its executable from the same profile's deps/.
+@contextmanager
+def child_dir(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def cargo_link(parent, leaf, info):
+    # Verify the second link within this profile; never follow a pathname
+    # supplied by a depfile, or read file contents from the intermediate tree.
     if info.st_nlink != 2:
         return False
-    deps = os.open('deps', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
-        with os.scandir(deps) as entries:
+        with child_dir(parent, 'deps') as deps, os.scandir(deps) as entries:
             for i, entry in enumerate(entries):
-                if i > 8192:
+                if i >= 8192:
                     break
                 if entry.inode() == info.st_ino and os.path.samestat(entry.stat(follow_symlinks=False), info):
                     return True
-        return False
-    finally:
-        os.close(deps)
+    except FileNotFoundError:
+        pass  # Cargo 1.100 may omit deps/ entirely.
+    with child_dir(parent, 'build') as build, child_dir(build, leaf) as package, os.scandir(package) as entries:
+        for i, entry in enumerate(entries):
+            if i >= 8192:
+                break
+            if not re.fullmatch('[a-f0-9]{16}', entry.name):
+                continue
+            try:
+                with child_dir(package, entry.name) as unit, child_dir(unit, 'out') as out:
+                    sibling = os.stat(leaf.replace('-', '_'), dir_fd=out, follow_symlinks=False)
+                    if os.path.samestat(sibling, info):
+                        return True
+            except FileNotFoundError:
+                continue  # Another unit of the same package.
+    return False
 
 
 def read_output(root, job):
@@ -283,7 +306,7 @@ def read_output(root, job):
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or not 0 < info.st_size <= 16*1024*1024
                     or not job['created_at_ms']-5000 <= info.st_mtime_ns//1000000 <= job['updated_at_ms']+5000
-                    or (info.st_nlink != 1 and not (cargo and cargo_link(fd, info)))):
+                    or (info.st_nlink != 1 and not (cargo and cargo_link(fd, leaf, info)))):
                 raise ValueError('unsafe or stale output')
             data = f.read(info.st_size+1)
             if len(data) != info.st_size or info.st_ctime_ns != os.fstat(raw).st_ctime_ns:
@@ -433,6 +456,7 @@ def launch(base, node_id, pin, mode=None, attempt=None):
     lock = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     os.set_inheritable(lock, True)
+    print('Orch stage: verifying node', flush=True)
     binary = install(origin, root, pin)
     args = [str(binary), "--hub", base, "--node-id", node_id, "--projects-root", str(root / "projects"),
             "--scratch-dir", str(root / "scratch"), "--state-file", str(state)]
@@ -446,11 +470,14 @@ def launch(base, node_id, pin, mode=None, attempt=None):
         raise SystemExit("Orch: oversized network configuration")
     args[1:1] = ["--cloud-network", "-"]
     if attempt is not None and not state.exists():
+        print('Orch stage: requesting recovery', flush=True)
         recover(base, node_id, attempt, state)
     elif not state.exists():
+        print('Orch stage: requesting device code', flush=True)
         payload += (claim(base, node_id) + "\n").encode()
         args.extend(["--pair-code", "-"])
     env_vars = {k: os.environ[k] for k in ('HOME','PATH','LANG','LC_ALL','RUSTUP_HOME','CARGO_HOME') if k in os.environ}
+    print('Orch stage: starting node', flush=True)
     if mode == '--managed':
         standby = {'codex_cloud': 1800, 'antigravity_remote': 3600, 'muse_vm': 900}
         return supervise(base, node_id, root, args, payload, env_vars, lock, standby[provider])

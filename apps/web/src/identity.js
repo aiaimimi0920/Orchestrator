@@ -34,12 +34,17 @@ async function authorizeCompute() {
     $('cli-code').value='';message('notice','已授权 Forge，等待控制器领取');
     return listApplications();
   }
-  const evaluation=code.startsWith('eval.'),challenge=evaluation?code.slice(5,62):code;
+  const evaluation=code.startsWith('eval.'),life=code.startsWith('life.'),challenge=evaluation||life?code.slice(5,62):code;
+  const pin=life?code.slice(63):null;
+  if(life && (code[62]!=='.' || !/^orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-[\w][\w.-]{0,79}$/.test(pin) ||
+      /^orch-cloud-antigravity_remote-[a-f0-9]{32}-outside-of-project$/i.test(pin))) validation('请检查云设备编号。');
   if(!evaluation && !account.cloudLaunch) validation('此工作区未启用云端编译。');
   if(!/^\d{13}\.[\w-]{43}$/.test(challenge) || Number(challenge.slice(0,13))<=Date.now()) validation('请检查授权码或重新生成。');
-  const prompt=`${account.label} · ${account.workspace.slice(0,12)}… · ${code.slice(-8)}\n仅确认自己终端生成的码。允许 CLI 查看云端设备、回传产物及日志，分发源码、提交并批准它自己的云端编译任务（可执行代码并产生费用）。最长 1 小时，退出网页即失效。`;
+  const prompt=`${account.label} · ${account.workspace.slice(0,12)}… · ${challenge.slice(-8)}\n仅确认自己终端生成的码。允许 CLI 查看云端设备、回传产物及日志，分发源码、提交并批准它自己的云端编译任务（可执行代码并产生费用）。最长 1 小时，退出网页即失效。`;
   const direct=$('cli-direct').checked;
-  const extra=direct?'\n另允许列出直连设备与项目，在已有工作区提交 Cargo 构建，须网页审批。':'';
+  if(life && direct) validation('请关闭附加直连设备权限。');
+  const extra=life?`\n另允许热唤醒和休眠此节点，待命可能计费，不含厂商冷启动：\n${pin}`:
+    direct?'\n另允许列出直连设备与项目，在已有工作区提交 Cargo 构建，须网页审批。':'';
   const evaluationPrompt=`${account.label} · ${account.workspace.slice(0,12)}… · ${challenge.slice(-8)}\n仅确认自己生成的码。允许控制器查看以下节点，提交、批准、取消并读取自己的 task.mjs 评测任务（会执行代码，可能产生费用）。仅限可信专用工作区，最多 64 个任务，最长 1 小时，退出网页即失效。\n${code.slice(63).split(';').join('\n')}`;
   if(!await confirmAction(evaluation?'授权专用评测': '授权 CLI 计算',evaluation?evaluationPrompt:prompt+extra) || rev!==state.rev || account!==state.account ||
       code!==val('cli-code') || direct!==$('cli-direct').checked) return;

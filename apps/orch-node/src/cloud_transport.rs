@@ -12,6 +12,13 @@ use tokio_tungstenite::{
 
 tokio::task_local! { static CLOUD: Client; }
 
+// The provider's egress gateway can hold a single CONNECT/POST for over 30s.
+// Do not retry a one-shot pairing or extend the post-upgrade Welcome timeout.
+pub(super) fn handshake_budget(default_secs: u64) -> Duration {
+    let cloud = CLOUD.try_with(|_| ()).is_ok();
+    Duration::from_secs(if cloud { 60 } else { default_secs })
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Network {
@@ -31,7 +38,7 @@ fn build_client(data: &[u8]) -> Result<Client> {
         .no_proxy()
         .user_agent("Orchestrator-Node/1.0")
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10));
+        .connect_timeout(Duration::from_secs(45));
     if let Some(proxy) = config.proxy {
         let url = reqwest::Url::parse(&proxy).map_err(|_| anyhow!("invalid cloud proxy URL"))?;
         ensure!(
@@ -181,6 +188,8 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_handles_https_and_upgrade_without_leaking_to_spawned_jobs() -> Result<()> {
+        assert_eq!(handshake_budget(15), Duration::from_secs(15));
+        assert_eq!(handshake_budget(30), Duration::from_secs(30));
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let data = format!("{{\"proxy\":\"http://{}\"}}\n", listener.local_addr()?);
@@ -197,6 +206,8 @@ mod tests {
             }
         });
         with_cloud_transport(data.as_bytes(), async {
+            assert_eq!(handshake_budget(15), Duration::from_secs(60));
+            assert_eq!(handshake_budget(30), Duration::from_secs(60));
             assert!(tokio::spawn(async { current().is_none() }).await?);
             let client = current().unwrap();
             assert!(client
@@ -210,6 +221,7 @@ mod tests {
         })
         .await?;
         assert!(current().is_none());
+        assert_eq!(handshake_budget(15), Duration::from_secs(15));
         Ok(())
     }
 }

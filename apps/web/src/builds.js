@@ -86,12 +86,27 @@ const cloudJoinRequest=body=>request('/v1/cloud-joins',{method:'POST',body});
 const cloudControl=body=>request('/v1/cloud-control',{method:'POST',body});
 const cloudAdapters={
   codex_cloud:{hint:'在 Codex 云端交互终端运行，需允许访问此站点的 HTTPS / WSS。',project:false,standby:30},
-  antigravity_remote:{hint:'在指定项目的 Antigravity 远程终端运行，不要选本机终端。',project:true,standby:60},
+  antigravity_remote:{hint:'核对 Remote 和项目 ID，仅在对应云会话的 Terminal 运行，不要使用本机终端。',project:true,standby:60},
   muse_vm:{hint:'在 Muse 隔离 VM 内运行；不支持持续运行或查看输出时请改用人工交接。',project:false,standby:15},
 };
-function cloudLaunchCommand(base,id,assets,reconnect=false,attempt='') {
+function checkedCloudAssets(assets) {
   const {node,bootstrap}=assets||{};
   if(![node,bootstrap].every(v=>typeof v==='string' && /^[a-f0-9]{64}$/.test(v))) validation('安装包校验信息无效。');
+  return {node,bootstrap};
+}
+// Deployments rotate both content-addressed assets without rotating the session.
+async function currentCloudAssets() {
+  const {account,auth,rev}=state;
+  if(state.mode!=='naccount' || !account?.cloudLaunch) validation('当前工作区不支持云端重连。');
+  const info=await request('/auth/session',{token:''});
+  if(state.auth!==auth || state.rev!==rev || state.account!==account || state.page!=='pool') return;
+  if(info?.mode!=='naccount' || info.configured!==true || !info.session ||
+      info.session.workspace!==account.workspace || info.session.guard!==account.guard)
+    validation('工作区或会话已变更，请刷新后重试。');
+  return checkedCloudAssets(info.session.cloudLaunch);
+}
+function cloudLaunchCommand(base,id,assets,reconnect=false,attempt='') {
+  const {node,bootstrap}=checkedCloudAssets(assets);
   if(!/^orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(id)) validation('云端设备标识无效。');
   if(attempt && !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(attempt)) validation('恢复标识无效。');
   const check=reconnect?`test -f "$HOME/.orch/${id}/node.json" || { echo 'Orch: device state missing' >&2; exit 1; }\n`:'';
@@ -108,13 +123,28 @@ curl -qfsS --max-time 30 --max-filesize 65536 '${location.origin}/orch-launch-${
 printf '%s  %s\\n' '${bootstrap}' "$tmp" | sha256sum -c - >/dev/null
 python3 -I "$tmp" '${base}' '${id}' '${node}' --managed${attempt?` '${attempt}'`:''})`;
 }
-function recoveryInstructions(provider,environment,command) {
-  if(!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(environment)) validation('目标环境无效。');
+function codexResumeCommand(environment,command,link) {
+  if(typeof command!=='string' || !command || command.split('\n').includes('ORCH_CODEX_STDIN')) validation('重连命令无效。');
+  const match=typeof link==='string' && /^https:\/\/chatgpt\.com\/local\/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/.exec(link);
+  if(link && !match) validation('请核对 Codex Cloud 原会话链接。');
+  // A saved environment is not a running computer. Never turn a failed resume
+  // into a cloud exec submission. Keep the prompt out of the local argv.
+  const thread=match?`'${match[1]}'`:'"${ORCH_CODEX_THREAD:-}"';
+  return `(set -eu
+thread=${thread}
+[[ "$thread" =~ ^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$ ]] || { echo 'Orch: set ORCH_CODEX_THREAD to the original Cloud thread UUID' >&2; exit 1; }
+codex exec --cloud resume "$thread" - <<'ORCH_CODEX_STDIN'
+仅在原 Codex Cloud 会话的隔离 Linux x86_64 环境 ${environment} 运行，不用本机、关联设备或其他环境。先确认原有 Rust 工具链可用，必要时仅为本进程恢复先前已核验的工具链 PATH。环境不符、工具链缺失或已有节点运行时停止。只执行下方 Bash 一次，保持前台，最长 15 分钟。不要改仓库、安装工具链、读取或输出凭据、重试或另建任务。只反馈启动状态；若显示 Orch recovery code 则仅回报该设备码并等待本人授权。
+${command}
+ORCH_CODEX_STDIN
+)`;
+}
+function recoveryInstructions(provider,environment,command,link) {
+  if(typeof environment!=='string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(environment)) validation('目标环境无效。');
+  if(provider==='codex_cloud') return codexResumeCommand(environment,command,link);
   const prompt=`仅在指定的隔离 Linux 云环境运行下面的 Bash 一次，保持前台，不修改仓库，不读取或输出凭据。若出现 Orch recovery code 只回报该设备码并等待本人授权；服务商拒绝时停止，不重试。\n${command}`;
-  const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
-  if(provider==='codex_cloud') return `codex cloud exec --env ${quote(environment)} --attempts 1 ${quote(prompt)}`;
   if(provider==='antigravity_remote' && environment.toLowerCase()!=='outside-of-project')
-    return `agy --remote-agent --project ${quote(environment)} -p ${quote(prompt)}`;
+    return `agy --remote-agent --project '${environment}'`;
   if(provider==='muse_vm') return prompt;
   validation('不支持该云环境。');
 }
@@ -122,6 +152,14 @@ function setRecoveryLink(link) {
   $('recovery-link').value=link||'';
   const target=$('recovery-open');
   target.removeAttribute('href');show('recovery-open',false);
+  const join=state.cloudJoining;
+  if(join?.attempt) {
+    const method={codex_cloud:link?'续接 Codex 原会话 · Bash':'续接原会话 · 需设置 ORCH_CODEX_THREAD',
+      antigravity_remote:'打开远程项目 · 交互式 CLI',muse_vm:'Muse 会话指令'};
+    text('recovery-command','');
+    text('recovery-method',method[join.provider]);
+    text('recovery-command',recoveryInstructions(join.provider,join.environment,$('cloud-command').textContent,link));
+  }
   if(!link) return;
   const host={codex_cloud:'chatgpt.com',muse_vm:'muse.ai',antigravity_remote:'antigravity.google.com'}[state.cloudJoining.provider];
   if(!link.startsWith(`https://${host}/`)) return;
@@ -150,16 +188,32 @@ async function approveCloudJoin(join) {
   join.approved=true; $('cloud-pin').value=''; show('cloud-pin-wrap',false);
   text('cloud-join-status','已授权，等待设备回连'); text('pool-submit','检查连接');
 }
+const antigravityRemote='https://antigravity.google.com/remote';
+function joinTarget(p,recovering) {
+  const input=!recovering && poolProbeOnly(p);
+  let id=input?val('pool-project'):recovering?recovering.environment:p.environment;
+  const project=cloudAdapters[p.provider]?.project;
+  let session='';
+  // Only the editable field can contain a link. Never reinterpret a registered identity.
+  if(input && project && id.startsWith(antigravityRemote)) {
+    const match=/^(?:\/(?:([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}))?)?\?project=(.+)$/.exec(id.slice(antigravityRemote.length));
+    if(!match) validation('请使用 Remote 项目或云会话链接。');
+    session=match[1]||''; id=match[2];
+  }
+  if(typeof id!=='string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(id) ||
+     (project && id.toLowerCase()==='outside-of-project')) validation('请填写可执行任务的项目 ID。');
+  return {environment:id,session};
+}
 async function startCloudJoin(provider,key,recovering=null) {
   const {base,local}=cloudEndpoint(),p=cloudProfile(provider),auth=state.auth,rev=state.rev;
   if(!p || key!==p.key) validation('配置已更新，请刷新后重试。');
-  const environment=recovering?.environment??(poolProbeOnly(p)?val('pool-project'):p.environment);
-  if(!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(environment) ||
-    (cloudAdapters[provider]?.project && environment.toLowerCase()==='outside-of-project')) validation('请填写可执行任务的项目 ID。');
+  const {environment,session}=joinTarget(p,recovering);
   const auto=state.mode==='naccount' && !!state.account?.cloudLaunch;
   if(recovering && !auto) validation('当前工作区不支持恢复。');
   const previous=recovering && state.builds.control.find(x=>x.id===recovering.node_id);
-  const r=recovering?{...await cloudControl({action:previous?.recovering?'continue_recovery':'recover',node_id:recovering.node_id}),node_id:recovering.node_id,assets:state.account?.cloudLaunch}:
+  const assets=recovering && await currentCloudAssets();
+  if(recovering && (!assets || !$('pool-enroll').open || state.auth!==auth || state.rev!==rev)) return;
+  const r=recovering?{...await cloudControl({action:previous?.recovering?'continue_recovery':'recover',node_id:recovering.node_id}),node_id:recovering.node_id,assets}:
     auto?await cloudJoinRequest({action:'start',provider,key,environment}):await buildPost('pair_cloud',undefined,{provider,key,environment});
   if(state.auth!==auth || state.rev!==rev || !$('pool-enroll').open || state.page!=='pool') return;
   const match=/^orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-([a-zA-Z0-9_.-]+)$/.exec(r?.node_id);
@@ -170,14 +224,18 @@ async function startCloudJoin(provider,key,recovering=null) {
   const join=state.cloudJoining={id:r.node_id,provider,environment,expires:r.expires_at_ms,auth,auto,attempt:r.attempt};
   show('pool-cloud-modes',false); show('pool-project-field',false); $('pool-project').disabled=true;
   text('pool-cloud-env',environment); text('cloud-command',command);
+  if(provider==='antigravity_remote') {
+    const entry=$('pool-entry-antigravity_remote');
+    entry.href=antigravityRemote+(session?'/'+session:'')+'?project='+environment;
+    if(session) entry.textContent='返回云会话 ↗';
+  }
   text('cloud-network',local?'仅限本机联调。云端设备请从公网 HTTPS 控制面生成命令。':auto?cloudAdapters[provider].hint:'在已安装 orch-node 的目标设备上用 Bash 运行，按提示输入配对码。');
   show('pool-cloud-join',true); show('cloud-pin-wrap',auto); show('cloud-pair-output',!auto);
   if(recovering) {
     text('pool-enroll-title','恢复计算单元');show('cloud-recovery',true);
+    const interactive=provider==='antigravity_remote';
     setRecoveryLink(previous?.link);
-    text('recovery-method',provider==='muse_vm'?'Muse 会话指令':'通过本机 CLI 启动 · Bash');
-    text('recovery-command',recoveryInstructions(provider,environment,command));
-    text('cloud-network','原凭据可用时自动重连。仅在新环境显示恢复码时授权，云端任务可能计费。');
+    text('cloud-network',interactive?'云端可能计费；用 /projects 核对项目 ID，仅在匹配的云端终端运行下方 Bash。':'原凭据可用时自动重连。仅在新环境显示恢复码时授权，云端任务可能计费。');
   }
   if(auto) {
     text('pool-cloud-access','Linux x86_64 · 自动安装');
@@ -208,6 +266,11 @@ async function startCloudJoin(provider,key,recovering=null) {
 function stopCloudJoin() {
   const join=state.cloudJoining;
   clearTimeout(join.timer); state.cloudJoining=null;
+  if(join.provider==='antigravity_remote') {
+    $('pool-entry-antigravity_remote').href=antigravityRemote;
+    text('pool-entry-antigravity_remote','Antigravity 项目 ↗');
+    $('pool-project').value=join.environment;
+  }
   if(join.auto && !join.approved && join.auth===state.auth && Date.now()<join.expires) {
     void (join.attempt?cloudControl({action:'cancel_recovery',node_id:join.id,attempt:join.attempt}):cloudJoinRequest({action:'cancel',node_id:join.id})).catch(e=>{
       if(join.auth===state.auth && e.status!==410) message('notice','未确认撤销，请等待设备授权到期。','error');

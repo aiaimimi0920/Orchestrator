@@ -93,7 +93,7 @@ export function renderForms({ h, ui, btn, link, field, select, line, section, sv
 
   const cloudEntries = [
     ['codex_cloud','OpenAI · Codex Cloud','Codex 环境 ↗','https://chatgpt.com/codex/settings/environments'],
-    ['antigravity_remote','Google · Antigravity','Antigravity 项目 ↗','https://antigravity.google.com/'],
+    ['antigravity_remote','Google · Antigravity','Antigravity 项目 ↗','https://antigravity.google.com/remote'],
     ['muse_vm','Meta · Muse Secure VM','Muse 登录 ↗','https://muse.ai/'],
   ];
   const pool = section('pool',
@@ -124,7 +124,7 @@ export function renderForms({ h, ui, btn, link, field, select, line, section, sv
               h('div',{id:'pool-cloud-preview',className:'n-stack',hidden:true},
                 h('div',{className:'spread'},h('strong',{id:'pool-cloud-name'}),h('span',{className:'pool-product',id:'pool-cloud-source'})),
                 h('div',{className:'spread'},h('code',{id:'pool-cloud-env'}),h('span',{className:'n-muted',id:'pool-cloud-access'}))),
-              h('div',{id:'pool-project-field',hidden:true},field('pool-project','Antigravity 项目 ID',{compact:true,maxLength:80,required:true})),
+              h('div',{id:'pool-project-field',hidden:true},field('pool-project','Antigravity 项目 ID 或 Remote 链接',{compact:true,autoComplete:'off',required:true})),
               h('div',{id:'pool-cloud-join',className:'n-stack',hidden:true},
                 h('div',{id:'cloud-recovery',className:'n-stack',hidden:true},
                   field('recovery-link','原会话链接',{compact:true,maxLength:512,autoComplete:'off',placeholder:'https://…'}),

@@ -30,7 +30,7 @@ pub async fn pair_node_with_hub(
     };
     let mut resp = client
         .post(&url)
-        .timeout(Duration::from_secs(15))
+        .timeout(cloud_transport::handshake_budget(15))
         .json(&CompletePairingRequest {
             pairing_code: pairing_code.to_string(),
             profile,
@@ -111,7 +111,7 @@ pub(super) async fn connect(
     };
     let mut socket = tokio::select! {
         _ = shutdown.wait_for(|v| *v) => return Ok(None),
-        connected = tokio::time::timeout(Duration::from_secs(30), open) =>
+        connected = tokio::time::timeout(cloud_transport::handshake_budget(30), open) =>
             connected.context("WebSocket connection timed out")?.context("failed connecting Hub WebSocket")?,
     };
     tokio::select! {

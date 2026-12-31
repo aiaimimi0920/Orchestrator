@@ -40,7 +40,7 @@ export class BrowserGrant {
         if(!row || row.expires<=now) return null;
         const s=row.data;
         if(path==='/compute/exchange') {
-          if(s.used || s.realm!==input.realm) return false;
+          if(s.used || s.realm!==input.realm || (s.lifecycle??null)!==(input.lifecycle??null)) return false;
           s.used=true;s.key=input.key;s.tasks=[];
           row.expires=s.expires;await tx.setAlarm(s.expires);
         } else {

@@ -5,6 +5,7 @@ const fs=require('node:fs/promises');
 const {join}=require('node:path');
 const {homedir}=require('node:os');
 const {setTimeout:delay}=require('node:timers/promises');
+const {provider}=require('./lifecycle.cjs');
 
 const win=process.platform==='win32';
 const check=(ok,why)=>{if(!ok) throw Error(why);};
@@ -34,7 +35,8 @@ async function connectCompute(auth,signal) {
   check(expires>Date.now(),'计算授权过期，请执行 orch login');
   const s=await rpc(origin,'/session',{token,signal});
   check(s.workspace===workspace && s.scope==='compute' && s.expires===expires,'计算授权已变更');
-  return {origin,workspace,signal,direct:s.direct===true,request(path,body){
+  check(s.lifecycle===auth.lifecycle && (s.lifecycle===undefined || provider(s.lifecycle)),'生命周期授权已变更');
+  return {origin,workspace,signal,direct:s.direct===true,lifecycle:s.lifecycle,request(path,body){
     check(/^\/v1\/[a-z0-9_/?=&-]+$/.test(path),'请求路径无效');
     return rpc(origin,path,{token,body,signal});
   }};
@@ -73,22 +75,25 @@ async function vault() {
     await fs.rename(tmp,path);
   }};
 }
-async function login(origin,notify,signal) {
+async function login(origin,notify,signal,lifecycle) {
   checkOrigin(origin);
+  check(lifecycle===undefined || provider(lifecycle),'请指定完整云编译设备编号');
   const proof=randomBytes(32).toString('base64url'),until=Date.now()+300000;
-  const code=until+'.'+createHash('sha256').update(`orch-cli:${origin}:${until}:${proof}`).digest('base64url');
-  notify({url:origin+'/#settings',code});
+  const prefix=lifecycle?`orch-life:${lifecycle}`:'orch-cli';
+  const code=until+'.'+createHash('sha256').update(`${prefix}:${origin}:${until}:${proof}`).digest('base64url');
+  notify({url:origin+'/#settings',code:lifecycle?`life.${code}.${lifecycle}`:code});
   while(Date.now()<until) {
-    const r=await rpc(origin,'/exchange',{body:{proof,until},signal});
+    const r=await rpc(origin,'/exchange',{body:{proof,until,lifecycle},signal});
     if(r.pending===true) {await delay(3000,null,{signal});continue;}
-    const auth={origin,token:r.token,workspace:r.workspace,expires:r.expires,scope:r.scope};
+    check(r.lifecycle===lifecycle,'授权设备不匹配');
+    const auth={origin,token:r.token,workspace:r.workspace,expires:r.expires,scope:r.scope,...(lifecycle?{lifecycle}:{})};
     validate(auth);
     check(auth.token.startsWith('orch_compute_'+code+'.') && auth.expires>Date.now(),'授权回执不匹配');
     return auth;
   }
   throw Error('授权码已过期');
 }
-async function manage(action,origin) {
+async function manage(action,origin,lifecycle) {
   const store=await vault(),old=await store.read();
   if(action==='logout') {
     if(old && old.expires>Date.now()) {
@@ -99,7 +104,10 @@ async function manage(action,origin) {
     console.log('已退出计算授权');return;
   }
   check(!old || old.expires<=Date.now(),'已有计算授权，请先执行 orch logout');
-  const auth=await login(origin,({url,code})=>console.error(`打开 ${url} → CLI 授权（5 分钟内）\n${code}`));
+  const auth=await login(origin,({url,code})=>{
+    if(lifecycle) console.error(`热唤醒 / 休眠 · ${lifecycle} · 核对码尾 ${code.slice(54,62)}`);
+    console.error(`打开 ${url} → CLI 授权（5 分钟内）\n${code}`);
+  },undefined,lifecycle);
   await store.write(auth);
   console.log(`已授权 ${origin} · 工作区 ${auth.workspace} · 到期 ${new Date(auth.expires).toISOString()}`);
 }

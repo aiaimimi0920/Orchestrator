@@ -106,7 +106,8 @@ export class CloudControl {
       return json(rows.map(r=>{
         const current=r.mode==='waking'?r.deadline>now:fresh(r,now);
         return {id:r.id,link:r.link,recovering:r.expires>now,mode:current||['reclaimed','reauth'].includes(r.mode)?r.mode:'offline',
-          session:current&&r.mode==='active'?r.session:null,sync:r.sync && r.sync===r.session?2:1,cents:r.cents,minutes:r.minutes,priced:r.at_ms,
+          session:current&&r.mode==='active'?r.session:null,standbySession:current&&r.mode==='standby'?r.session:null,
+          sync:r.sync && r.sync===r.session?2:1,cents:r.cents,minutes:r.minutes,priced:r.at_ms,
           extended:!!r.extended && r.extended===r.session,large:!!this.projects.bucket && !!r.extended && r.extended===r.session,
           stream:!!this.projects.bucket && !!r.stream && r.stream===r.session && r.extended===r.session,
           outputs:outputs.filter(o=>o.node===r.id).map(o=>({task:o.task,name:o.name.split('/').at(-1),expires:o.expires,size:o.size,
@@ -133,6 +134,12 @@ export class CloudControl {
     const row=this.one('SELECT * FROM orch_standby WHERE id=?',id);
     if(owner && row?.mode==='waking' && row.deadline>now && action!=='read' && action!=='collect') return conflict();
     const busy=()=>this.one(`SELECT 1 FROM tasks WHERE assigned_node_id=? AND state IN ('running','dispatched') LIMIT 1`,id);
+    // Recheck on delivery: another submission or return may race the sleep request.
+    const draining=()=>busy() || this.one(`SELECT 1 FROM tasks WHERE state NOT IN ('succeeded','failed','cancelled')
+      AND json_extract(record_json,'$.req.pinned_node_id')=? LIMIT 1`,id) ||
+      this.one(`SELECT 1 FROM orch_projects WHERE id=? AND state='pending' AND expires>?`,id,now) ||
+      this.one(`SELECT 1 FROM orch_returns r JOIN tasks t ON r.task=t.task_id WHERE r.node=? AND r.expires>?
+        AND t.state NOT IN ('failed','cancelled') AND r.failure IS NULL AND (r.size IS NULL OR r.next*? < r.size) LIMIT 1`,id,now,chunk);
     if(owner && ['reclaimed','reauth','offline'].includes(action)) {
       // Out-of-band confirmations only. Never infer eviction from a missed heartbeat.
       if(node.online || (fresh(row,now) && ['active','standby'].includes(row.mode))) return conflict();
@@ -141,13 +148,17 @@ export class CloudControl {
     }
     if(owner && ['sleep','wake','warm'].includes(action)) {
       if(this.recovery.pending(id,now)) return conflict();
+      if(v.session!==undefined && (action==='wake' || typeof v.session!=='string' || !this.one(`SELECT 1 FROM orch_launchers l
+        JOIN orch_sync y ON y.id=l.id AND y.session=l.session JOIN nodes n ON n.node_id=l.id
+        WHERE l.id=? AND l.session=? AND EXISTS(SELECT 1 FROM json_each(n.profile_json,'$.workspaces') WHERE json_extract(value,'$.project_id')='build')
+        AND NOT EXISTS(SELECT 1 FROM json_each(n.profile_json,'$.tags') WHERE value LIKE 'loom-eval-v1:%')`,id,v.session))) return conflict();
       if(action==='wake' && !node.online && !fresh(row,now) && row?.mode!=='reclaimed' && !busy()) {
         const adapter=this.adapter(id);
         if(adapter) return this.resume(id,adapter,now);
       }
       if(!fresh(row,now) || row.mode!==(action==='sleep'?'active':'standby') ||
           !!node.online!==(action==='sleep') || busy() || (row.intent && row.deadline>now)) return conflict();
-      if(action==='sleep' && this.one(`SELECT 1 FROM orch_projects WHERE id=? AND state='pending' AND expires>?`,id,now)) return conflict();
+      if(action==='sleep' && draining()) return conflict();
       this.sql.exec('UPDATE orch_standby SET intent=?,deadline=? WHERE id=?',action==='warm'?'wake':action,now+45000,id);
       return json({accepted:true});
     }
@@ -155,7 +166,8 @@ export class CloudControl {
       if(!['active','standby'].includes(v.mode)) return invalid();
       if(this.recovery.pending(id,now)) this.recovery.cancel(id);
       const pending=fresh(row,now) && row.deadline>now && row.mode===v.mode &&
-        (row.intent==='wake' || (row.intent==='sleep' && !busy()));
+        (this.one('SELECT session FROM orch_launchers WHERE id=?',id)?.session??null)===(v.session??null) &&
+        (row.intent==='wake' || (row.intent==='sleep' && !draining()));
       const intent=pending?row.intent:null;
       this.sql.exec('INSERT OR REPLACE INTO orch_standby VALUES(?,?,?,?,?)',id,now,v.mode,intent,pending?row.deadline:null);
       const output=this.one(`SELECT r.task,r.name,r.next,r.hash,t.created_at_ms,t.updated_at_ms FROM orch_returns r JOIN tasks t ON t.task_id=r.task

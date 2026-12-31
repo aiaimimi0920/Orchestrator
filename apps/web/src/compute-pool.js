@@ -136,9 +136,9 @@ function localPoolRow(u) {
     if(!power && !n.online && ['offline','reauth','reclaimed'].includes(u.control?.mode)) power=restore;
   }
   if(enabled && !n.online && !u.control?.intent && !u.control?.recovering && !['standby','active'].includes(u.control?.mode) && poolView().details.has(u.key)) {
-    const cmd=cloudLaunchCommand(cloudEndpoint().base,n.node_id,state.account.cloudLaunch,true);
-    reconnect=`<button type="button" class="n-button n-compact" data-action="copy-text" data-value="rejoin-${esc(n.node_id)}">复制重连命令</button>
-      <code hidden id="rejoin-${esc(n.node_id)}">${esc(cmd)}</code>`;
+    reconnect=`<button type="button" class="n-button n-compact" data-action="pool-rejoin" data-id="${esc(n.node_id)}">复制重连命令</button>`;
+    if(n.node_id.startsWith('orch-cloud-codex_cloud-'))
+      reconnect+=`<button type="button" class="n-button n-compact" data-action="pool-codex-resume" data-id="${esc(n.node_id)}">复制 Codex 原会话指令</button>`;
     if(power && power!==restore) reconnect+=restore;
     reconnect+=`<div class="n-row">标记为 ${control('reclaimed','环境已回收')}${control('reauth','需重新授权')}${control('offline','离线')}</div>`;
   }
@@ -401,6 +401,25 @@ function poolAction(b) {
   if(!connected()||state.busy) return;
   if(action.startsWith('pool-price')) return priceAction(b,action,id);
   if(action==='pool-bind-session') return guarded(b,bindRecoverySession);
+  if(action==='pool-rejoin' || action==='pool-codex-resume') return guarded(b,async()=>{
+    const {auth,rev}=state,assets=await currentCloudAssets();
+    if(!assets || state.auth!==auth || state.rev!==rev || state.page!=='pool') return;
+    const n=state.builds.nodes.find(n=>n.node_id===id),ctl=state.builds.control?.find(c=>c.id===id);
+    const c=state.builds.cloud_nodes.find(c=>c.node_id===id);
+    if(n?.online!==false || !c || c.joined ||
+        ctl?.intent || ctl?.recovering || ['standby','active'].includes(ctl?.mode)) validation('设备状态已变更，请刷新后重试。');
+    let command=cloudLaunchCommand(cloudEndpoint().base,id,assets,true);
+    if(action==='pool-codex-resume') {
+      const target=/^orch-cloud-codex_cloud-[a-f0-9]{32}-(.+)$/.exec(id);
+      if(c.provider!=='codex_cloud' || !target || target[1]!==c.environment)
+        validation('请核对 Codex Cloud 原设备与环境。');
+      command=recoveryInstructions(c.provider,c.environment,command,ctl?.link);
+    }
+    try { await navigator.clipboard.writeText(command); }
+    catch { validation('未获得剪贴板权限，请允许复制后重试。'); }
+    if(state.auth===auth && state.rev===rev) message('notice',action==='pool-codex-resume' && !ctl?.link?
+      '已复制。执行前请将 ORCH_CODEX_THREAD 设为原云会话 UUID。':'已复制重连命令。');
+  });
   if(action==='pool-recover') {
     const node=state.builds.cloud_nodes.find(n=>n.node_id===id),profile=cloudProfile(node?.provider);
     if(state.cloudJoining) return;

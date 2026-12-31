@@ -12,13 +12,32 @@ const node={node_id:id,os:'linux',tags:['rustc','cpu','arch:x86_64'],online:true
   metrics:{cpu_usage_pct:10,free_mem_mib:1024,free_disk_gib:8,max_concurrency:2,active_tasks:0}};
 const live=()=>({...node,last_heartbeat_ms:Date.now()});
 const cloud=[{node_id:id,joined:true,status:'ready'}];
+test('cloud inventory separates provider groups, live connections, managed compilers and evaluators',async()=>{
+  const session='a'.repeat(32),muse=id.replace('codex_cloud','muse_vm'),agi=id.replace('codex_cloud','antigravity_remote');
+  const nodes=[live(),{...live(),node_id:muse,tags:[...node.tags,'loom-eval-v1:1:/usr/bin/node']},
+    {...live(),node_id:agi,last_heartbeat_ms:Date.now()-91000}];
+  const client=createClient({workspace,origin:'https://fixture.invalid',request:async(path,body)=>{
+    if(path==='/v1/nodes') return nodes;
+    if(path==='/v1/builds') return {cloud_nodes:nodes.map(n=>({...cloud[0],node_id:n.node_id}))};
+    assert.equal(path,'/v1/cloud-control');assert.deepEqual(body,{action:'status'});
+    return nodes.map(n=>({id:n.node_id,mode:'active',sync:2,session}));
+  }});
+  const result=await client.cloudStatus();
+  assert.deepEqual(result.map(g=>[g.provider,g.devices[0].joined,g.devices[0].rustProbeReady]),[
+    ['codex_cloud',true,true],['antigravity_remote',false,false],['muse_vm',true,false]]);
+  assert.equal(result[2].devices[0].role,'evaluator');
+  assert.deepEqual(result.map(g=>g.devices[0].rustProbeBlocker),[null,'offline','evaluator']);
+  assert.equal(JSON.stringify(result).includes(session),false);
+  nodes.length=0;
+  assert.deepEqual((await client.cloudStatus()).map(g=>g.devices.length),[0,0,0]);
+});
 async function fixture() {
   const dir=await mkdtemp(join(tmpdir(),'orch-compute-'));
   await writeFile(join(dir,'main.rs'),'fn main(){}');await writeFile(join(dir,'.env'),'never');
   const row={id,session:'f'.repeat(32),sync:2,cents:10,mode:'active'},actions=[];
   const state={dir,out:join(dir,'out'),row,actions};
   const request=async(path,b)=>{
-    if(path==='/v1/nodes') return [live()];
+    if(path==='/v1/nodes') return [{...live(),...state.host}];
     if(path==='/v1/builds') return {cloud_nodes:cloud};
     if(b?.action==='status') return [row];
     actions.push(b?.action||path);
@@ -39,12 +58,27 @@ async function fixture() {
       if(actions.some(a=>a.endsWith('/approve'))) return {...state.t,state:'succeeded',assigned_node_id:id,exit_code:0,created_at_ms:1,updated_at_ms:4};
       return state.t;
     }
+    if(b?.action==='read' && state.readError) throw state.readError;
     if(b?.action==='read') return b.idx===0?{data:'YWJj'}:{name:'build-'+state.key,parts:1,size:3,hash:sha('abc')};
     throw Error('unexpected '+path);
   };
-  state.client=createClient({request,origin:'https://fixture.invalid',workspace});
+  state.transport={request,origin:'https://fixture.invalid',workspace};
+  state.client=createClient(state.transport);
   return state;
 }
+
+test('probe status explains blockers and a fixed build never falls back to a dedicated evaluator',async()=>{
+  const f=await fixture();
+  const reason=async()=> (await f.client.cloudStatus())[0].devices[0].rustProbeBlocker;
+  await assert.rejects(f.client.review(f.dir,{pin:''}),/编号不能为空/);
+  f.host={tags:['cpu']};assert.equal(await reason(),'rustc_missing');
+  f.host={tags:[...node.tags,'loom-eval-v1:1:/usr/bin/node']};
+  assert.equal(await reason(),'evaluator');
+  await assert.rejects(f.client.build(f.dir,{pin:id,send:true,out:f.out}),/在线设备不足/);
+  f.host={};f.row.sync=1;assert.equal(await reason(),'launcher_session');
+  f.row.sync=2;f.row.outputs=Array(8).fill({});assert.equal(await reason(),'output_queue');
+  assert.deepEqual(f.actions,[]);
+});
 
 test('scope, OS and capability constraints survive dispatch and fail closed',()=>{
   const inv={nodes:[live()],cloud},need={project:'build',os:'linux',tags:['cpu','arch:x86_64','rustc']};
@@ -91,6 +125,42 @@ test('checksummed report is exclusive and replay cannot overwrite old files',asy
   assert.equal(f.actions.filter(a=>a==='collect').length,1);
   assert.equal(f.actions.filter(a=>a.endsWith('/approve')).length,1);
   assert.equal(f.actions.filter(a=>a==='submit').length,1);
+});
+test('failed artifact read preserves confirmed execution without replay or a successful report',async()=>{
+  const f=await fixture(),{approval}=await f.client.review(f.dir);
+  f.readError=Error('Hub HTTP 422');
+  const report=await f.client.build(f.dir,{approval,out:f.out});
+  const [t]=report.tasks;
+  assert.equal(report.ok,false);assert.equal(t.state,'unconfirmed');
+  assert.equal(t.task_state,'succeeded');assert.equal(t.exit_code,0);assert.equal(t.file,undefined);
+  assert.equal(t.error,'Hub HTTP 422');
+  assert.equal(f.actions.filter(a=>a==='submit').length,1);
+  assert.equal(f.actions.filter(a=>a==='collect').length,1);
+  assert.equal(f.actions.filter(a=>a.endsWith('/approve')).length,1);
+});
+test('sleep-after never hides the compile receipt or sleeps before a verified download',async()=>{
+  for(const failed of [true,false]) {
+    const f=await fixture(),options={pin:id,wake:true,sleepAfter:true};
+    f.row.seen=Date.now();
+    if(failed) f.readError=Error('return interrupted');
+    const client=createClient({...f.transport,lifecycle:id,request:async(path,b)=>{
+      if(b?.action==='sleep') {
+        f.actions.push('sleep');
+        assert.equal(b.session,f.row.session);
+        throw Error('Hub HTTP 409');
+      }
+      return f.transport.request(path,b);
+    }});
+    const {approval}=await client.review(f.dir,options);
+    const report=await client.build(f.dir,{...options,out:f.out,approval});
+    assert.equal(report.ok,!failed);
+    assert.equal(report.lifecycle.state,failed?'skipped':'unconfirmed');
+    assert.equal(f.actions.filter(a=>a==='sleep').length,failed?0:1);
+    assert.equal(f.actions.filter(a=>a==='submit').length,1);
+    assert.equal(f.actions.includes('warm'),false);
+    assert.deepEqual(JSON.parse(await readFile(join(report.folder,'lifecycle.json'),'utf8')),report.lifecycle);
+    assert.equal(JSON.parse(await readFile(join(report.folder,'report.json'),'utf8')).ok,!failed);
+  }
 });
 test('existing workspaces use the same pinning and manual approval for paired, Loom and SSH nodes',async()=>{
   for(const pin of ['desktop','loom-workstation','ssh-linux']) {

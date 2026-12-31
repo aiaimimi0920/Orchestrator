@@ -34,6 +34,50 @@ def response(h, data):
     return {'blocks': [[h, base64.b64encode(data).decode('ascii')]]}
 
 
+def check_cargo_layout(root):
+    launcher = runpy.run_path(sys.argv[1])
+    target = 'orch-out-' + 'b' * 32
+    profile = root / 'projects/build' / target / 'release'
+    profile.mkdir(parents=True)
+    now = int(time.time()*1000)
+    key = 'abcf1d5789ffd6e5'
+
+    def pair(name, subpath):
+        binary = profile / name
+        binary.write_bytes(b'ELF' * 150000)
+        sibling = profile / subpath
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        sibling.hardlink_to(binary)
+        return dict(name=target+'/release/'+name, created_at_ms=now, updated_at_ms=now,
+                    task='fixture', next=0)
+
+    # Observed on Antigravity, Cargo 1.100.0: no deps directory, bin name normalized.
+    job = pair('orch-cloud-probe', f'build/orch-cloud-probe/{key}/out/orch_cloud_probe')
+    parts = []
+
+    def post(action, **body):
+        assert action == 'part' and body['idx'] == len(parts)
+        assert body['hash'] == sha(b'ELF' * 150000) and body['size'] == 450000
+        parts.append(base64.b64decode(body['data'], validate=True))
+
+    launcher['upload'](root, job, post)
+    assert len(parts) == 2 and b''.join(parts) == b'ELF' * 150000
+    (profile / 'deps').mkdir()
+    assert launcher['read_output'](root, job) == b'ELF' * 150000
+    (profile / 'third').hardlink_to(profile / 'orch-cloud-probe')
+    reject(lambda: launcher['read_output'](root, job))
+    for name, path in [('wrong', f'build/wrong/{key}/out/other'),
+                       ('foreign', f'build/unrelated/{key}/out/foreign'),
+                       ('badkey', 'build/badkey/not-a-hash/out/badkey'),
+                       ('outside', 'other/outside'), ('linked', 'other/linked')]:
+        item = pair(name, path)
+        if name == 'linked':
+            parent = profile / 'build' / name / key
+            parent.mkdir(parents=True)
+            (parent / 'out').symlink_to(profile / 'other')
+        reject(lambda: launcher['read_output'](root, item))
+
+
 def check(root, version):
     build = root / 'projects/build'
     build.mkdir(parents=True)
@@ -86,6 +130,9 @@ def check(root, version):
         assert not (build / ('orch-src-' + bad['digest'])).exists()
 
 
+with tempfile.TemporaryDirectory() as folder:
+    check_cargo_layout(Path(folder))
+print('PASS Cargo build/<package>/<hash>/out hardlink and bounded two-part upload')
 for version in (2, 3):
     with tempfile.TemporaryDirectory() as folder:
         check(Path(folder), version)

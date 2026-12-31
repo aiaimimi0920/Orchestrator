@@ -1,18 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import vm from 'node:vm';
-import {createHash,webcrypto} from 'node:crypto';
-import {boot} from './page.mjs';
-
-function setup(fetch) {
-  const fixture=boot({fetch}),{page}=fixture;
-  for(const file of ['resources','builds','compute-pool']) vm.runInContext(readFileSync(new URL(`../src/${file}.js`,import.meta.url),'utf8'),page);
-  const state=vm.runInContext('state',page);
-  state.page='pool';
-  Object.assign(page,{crypto:webcrypto,atob,btoa,TextEncoder});
-  return {...fixture,state};
-}
+import {createHash} from 'node:crypto';
+import {setup,importFixture} from './builds-fixture.mjs';
 
 test('compute pool owns its top-level navigation, and existing bookmarks resolve to it',()=>{
   const {page}=setup();
@@ -73,21 +63,6 @@ test('adding a unit uses the same modal for toolbar and provider, preserving inp
   await page.addBuild();
   assert.equal(modal.open,false);
 });
-
-function importFixture(fetch) {
-  const fixture=setup(fetch),{page,state,element}=fixture;
-  const cloud_imports=['codex_cloud','antigravity_remote','muse_vm'].map((provider,i)=>({
-    provider,key:String(i+1).repeat(64),source:i?'preset':'configured',
-    name:['Office <vm>','Antigravity','Muse'][i],environment:['office','outside-of-project','secure-vm'][i],
-  }));
-  Object.assign(state,{mode:'local-admin',token:'local',builds:{resources:[],jobs:[],nodes:[],cloud_imports}});
-  const modal=element('pool-enroll');
-  modal.showModal=()=>{modal.open=true;}; modal.close=()=>{modal.open=false;};
-  element('build-add').reset=()=>{}; element('pool-submit').focus=element('pool-project').focus=()=>{};
-  element('pool-submit').setAttribute=element('pool-submit').removeAttribute=()=>{};
-  page.refreshAll=()=>{};
-  return {...fixture,modal,cloud_imports};
-}
 
 test('public cloud enrollment binds workspace and waits for authenticated capacity, not manual imports',async()=>{
   const workspace='a'.repeat(64),code='orch_cloud_'+'e'.repeat(48);
@@ -177,7 +152,9 @@ test('packaged edge starts only a public installer, confirms the device separate
     page.checkCloudJoin(); assert.equal(modal.open,false);
     assert.match(element('notice').textContent,/已加入/);
     Object.assign(c,{status:'offline',joined:false});state.builds.nodes[0].online=false;page.renderPool();
-    assert.match(element('build-resources').innerHTML,/复制重连命令[\s\S]*device state missing/);
+    assert.match(element('build-resources').innerHTML,/pool-rejoin[^>]*>复制重连命令/);
+    assert.equal(element('build-resources').innerHTML.includes('pool-codex-resume'),provider==='codex_cloud');
+    assert.doesNotMatch(element('build-resources').innerHTML,/orch-launch-/);
     assert.throws(()=>page.cloudLaunchCommand('x',node_id,{...assets,node:';echo bad'}),/校验/);
     assert.throws(()=>page.cloudLaunchCommand('x',node_id+"'",assets),/标识/);
   }
@@ -190,6 +167,7 @@ test('cold recovery preserves node and project, never treats an offline registra
     const node_id=`orch-cloud-${provider}-${'d'.repeat(32)}-${environment}`;
     const calls=[],recovering=provider==='muse_vm',action=recovering?'continue_recovery':'recover';
     const {page,element,state,modal}=importFixture(async(path,options)=>{
+      if(path==='/auth/session') return Response.json({mode:'naccount',configured:true,session:{workspace,guard:'guard-test',cloudLaunch}});
       assert.equal(path,'/v1/cloud-control');
       const body=JSON.parse(options.body);calls.push(body.action);
       if(body.action===action) {
@@ -202,7 +180,7 @@ test('cold recovery preserves node and project, never treats an offline registra
     const c={node_id,provider,environment,status:'offline',joined:false};
     const n={node_id,online:false,workspaces:[{project_id:'build'}],metrics:{max_concurrency:1,active_tasks:0}};
     Object.assign(page,{setTimeout:()=>1,clearTimeout:()=>{},confirmAction:async()=>true});
-    Object.assign(state,{mode:'naccount',account:{workspace,guard:'guard-test',cloudLaunch},token:''});
+    Object.assign(state,{mode:'naccount',account:{workspace,guard:'guard-test',cloudLaunch:{...cloudLaunch,node:'9'.repeat(64)}},token:''});
     Object.assign(state.builds,{control:[{id:node_id,mode:'offline',recovering}],cloud_nodes:[c],nodes:[n]});
     page.location.origin='https://example.test';
     element('recovery-open').removeAttribute=()=>{};
@@ -210,9 +188,27 @@ test('cold recovery preserves node and project, never treats an offline registra
     await page.poolAction({dataset:{action:'pool-recover',id:node_id},setAttribute(){},removeAttribute(){}});
     page.checkCloudJoin();assert.equal(modal.open,true);assert.equal(element('cloud-pin-wrap').hidden,false);
     const cmd=element('recovery-command').textContent;
-    assert.ok(cmd.includes(attempt) && cmd.includes(node_id));assert.doesNotMatch(cmd,/guard-test|orch_node_|orch_cloud_/);
-    if(provider==='codex_cloud') assert.match(cmd,/^codex cloud exec --env 'default' --attempts 1 /);
-    if(provider==='antigravity_remote') assert.match(cmd,/^agy --remote-agent --project 'project-test' -p /);
+    const bash=element('cloud-command').textContent;
+    for(const script of provider==='antigravity_remote'?[bash]:[bash,cmd]) {
+      assert.ok(script.includes(cloudLaunch.node) && script.includes(attempt) && script.includes(node_id));
+      assert.doesNotMatch(script,/guard-test|orch_node_|orch_cloud_/);
+    }
+    if(provider==='codex_cloud') {
+      assert.match(cmd,/ORCH_CODEX_THREAD[\s\S]*codex exec --cloud resume/);
+      assert.doesNotMatch(cmd,/codex cloud exec|--env|--last/);
+      const uuid=crypto.randomUUID();
+      page.setRecoveryLink('https://chatgpt.com/local/'+uuid);
+      assert.ok(element('recovery-command').textContent.includes(`thread='${uuid}'`));
+      page.setRecoveryLink('');
+      assert.equal(element('recovery-command').textContent,cmd);
+    }
+    if(provider==='antigravity_remote') {
+      assert.equal(cmd,"agy --remote-agent --project 'project-test'");
+      assert.equal(element('pool-entry-antigravity_remote').href,'https://antigravity.google.com/remote?project=project-test');
+      assert.match(element('recovery-method').textContent,/交互/);
+      assert.match(element('cloud-network').textContent,/\/projects.*云端.*Bash/);
+      assert.throws(()=>page.recoveryInstructions(provider,'outside-of-project','true'),/不支持/);
+    }
     if(provider==='muse_vm') assert.match(cmd,/^仅在指定/);
     assert.throws(()=>page.recoveryInstructions(provider,"a';echo x",'true'),/环境/);
     assert.throws(()=>page.cloudLaunchCommand('x',node_id,cloudLaunch,false,"';echo x"),/标识/);
@@ -567,7 +563,7 @@ test('a changed identity cannot confirm remote execution or import an earlier re
 
 test('provider links are fixed before enrollment; active jobs resume instead of probing again',()=>{
   const html=readFileSync(new URL('../dist/index.html',import.meta.url),'utf8').split('<script id="console-app">')[0];
-  for(const url of ['https://chatgpt.com/codex/settings/environments','https://antigravity.google.com/','https://muse.ai/'])
+  for(const url of ['https://chatgpt.com/codex/settings/environments','https://antigravity.google.com/remote','https://muse.ai/'])
     assert.ok(html.includes(`href="${url}" target="_blank" rel="noopener noreferrer"`));
   const {page}=setup();
   const row=page.buildRow({id:'x',provider:'muse_vm',login:'javascript:bad()',current_job:'job'});

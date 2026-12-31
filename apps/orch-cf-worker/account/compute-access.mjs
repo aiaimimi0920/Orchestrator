@@ -2,6 +2,7 @@ import {digest,error,json,random,readCookie,validHandle} from './identity.mjs';
 import {grant,realm,session} from './session.mjs';
 import {readBoundedJson} from './bounded-body.mjs';
 import {device,outputPath} from './cloud-control.mjs';
+import {cloudIdentity} from './cloud-providers.mjs';
 import {evaluationTargets,evaluationApi} from './evaluation-access.mjs';
 
 const denied=()=>error('未授权此计算操作。',403);
@@ -24,27 +25,32 @@ export async function computeRoute(req,env,cfg,forward) {
     const s=await session(req,env,cfg);
     if(!s || s.guard!==h.get('X-Orch-Session')) return denied();
     if(!s.expires) return error('请重新登录后授权。',409);
-    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:256);
+    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:512);
     const targets=evaluation?evaluationTargets(value?.code):null;
-    const code=targets?value.code.slice(5,62):value?.code;
+    const life=!evaluation && typeof value?.code==='string' && value.code.startsWith('life.');
+    const lifecycle=life?value.code.slice(63):null;
+    if(life && (value.code[62]!=='.' || !cloudIdentity(lifecycle) || value.direct===true)) return denied();
+    const code=targets||life?value.code.slice(5,62):value?.code;
     const now=Date.now(),until=Number(typeof code==='string'?codePattern.exec(code)?.[1]:NaN);
     if(!(until>now && until<=now+330000) || value.scope!==scope || (evaluation && !targets)) return error('授权码格式错误或已过期。',400);
     const parent=env.BROWSER_GRANT.idFromName('session:'+readCookie(req,cfg,'session')).toString();
     const expires=Math.min(now+3600000,s.expires);
     const grantId=evaluation?code+'.'+await digest(value.code.slice(63)):code;
     const ok=await grant(env,scope,grantId,'compute/offer',{workspace:s.workspace,parent,realm:realm(cfg),until,expires,
-      ...(evaluation?{targets}:{direct:value.direct===true})});
+      ...(evaluation?{targets}:{direct:value.direct===true,lifecycle})});
     return ok?json({authorized:true,expires}):error('授权码已使用。',409);
   }
   if(h.has('Cookie') || h.has('X-Orch-Session') || h.has('Origin')) return denied();
   const exchange=path==='/exchange' && post && !url.search;
-  let code,token;
+  let code,token,lifecycle;
   if(exchange) {
-    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:256);
+    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:512);
     if(auth || !validHandle(value?.proof) || !Number.isSafeInteger(value.until) ||
         value.until<=Date.now() || value.until>Date.now()+330000) return denied();
     if(evaluation && (typeof value.targets!=='string' || value.targets.length>3500)) return denied();
-    const prefix=evaluation?`orch-evaluation:${value.targets}`:'orch-cli';
+    if(value.lifecycle!==undefined && (evaluation || typeof value.lifecycle!=='string' || !cloudIdentity(value.lifecycle))) return denied();
+    lifecycle=value.lifecycle;
+    const prefix=evaluation?`orch-evaluation:${value.targets}`:value.lifecycle?`orch-life:${value.lifecycle}`:'orch-cli';
     code=value.until+'.'+await digest(`${prefix}:${cfg.origin}:${value.until}:${value.proof}`);
     if(evaluation) code+='.'+await digest(value.targets);
     token=random();
@@ -56,7 +62,7 @@ export async function computeRoute(req,env,cfg,forward) {
   }
   const claim={realm:realm(cfg),key:await digest(token)};
   const call=(action,data)=>grant(env,scope,code,'compute/'+action,{...claim,...data});
-  const s=await call(exchange?'exchange':'read');
+  const s=await call(exchange?'exchange':'read',lifecycle?{lifecycle}:{});
   if(exchange && s===null) return json({pending:true},202);
   if(!s) return expired();
   if(path==='/logout' && post && !url.search) return await call('revoke')?json({revoked:true}):expired();
@@ -64,7 +70,7 @@ export async function computeRoute(req,env,cfg,forward) {
   const check=await parent.fetch('https://grant.internal/parent');
   if(!check.ok || await check.json()!==s.workspace || s.expires<=Date.now()) return expired();
   if(exchange || (path==='/session' && !post && !url.search)) return json({workspace:s.workspace,expires:s.expires,
-    scope,direct:s.direct===true,...(evaluation?{targets:s.targets}:{}),...(exchange?{token:`orch_${scope}_${code}.${token}`}:{})});
+    scope,direct:s.direct===true,...(evaluation?{targets:s.targets}:s.lifecycle?{lifecycle:s.lifecycle}:{}),...(exchange?{token:`orch_${scope}_${code}.${token}`}:{})});
   if(evaluation) return evaluationApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),ids=>call('track',{ids,manual:false}));
   return computeApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),(ids,manual)=>call('track',{ids,manual}));
 }
@@ -121,8 +127,13 @@ async function computeApi(req,path,search,s,forward,track) {
   if(path==='/v1/cloud-control') {
     if(v.action==='status') {
       const r=await status();if(!r.ok) return r;
-      return json((await r.json()).map(({link,...row})=>row));
+      return json((await r.json()).map(({link,standbySession,...row})=>
+        s.lifecycle===row.id?{...row,standbySession}:row));
     }
+    // This grant can never invoke the provider resume adapter (action: wake).
+    if(['warm','sleep'].includes(v.action) && s.lifecycle && s.lifecycle===v.node_id &&
+        fields(v,['action','node_id','session']) && typeof v.session==='string' && /^[a-f0-9]{32}$/.test(v.session))
+      return send(path,{action:v.action,node_id:v.node_id,session:v.session});
     if(projectActions.includes(v.action) || (v.action==='read' && taskPattern.test(v.task)) ||
         (v.action==='collect' && s.tasks.includes(v.task))) return send(path,v);
     return denied();

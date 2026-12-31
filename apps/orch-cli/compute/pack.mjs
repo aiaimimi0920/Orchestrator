@@ -5,7 +5,7 @@ if(process.argv.length!==3) throw Error('usage: node apps/orch-cli/compute/pack.
 const dir=resolve(process.argv[2]);
 await mkdir(dir);
 const files=['apps/orch-cli/compute/sdk.cjs','apps/orch-cli/compute/io.cjs','apps/orch-cli/compute/orch.cjs',
-  'apps/orch-cli/compute/login.cjs','apps/web/src/compute-plan.cjs','apps/web/src/cloud-projects.js'];
+  'apps/orch-cli/compute/login.cjs','apps/orch-cli/compute/lifecycle.cjs','apps/web/src/compute-plan.cjs','apps/web/src/cloud-projects.js'];
 for(const name of files) {
   await mkdir(dirname(join(dir,name)),{recursive:true});
   await copyFile(new URL('../../../'+name,import.meta.url),join(dir,name));
