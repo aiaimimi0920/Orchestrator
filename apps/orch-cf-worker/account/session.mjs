@@ -28,6 +28,17 @@ export class BrowserGrant {
     const path=new URL(req.url).pathname;
     if(path==='/publish' || path==='/watch') return this.signal(path,await req.json());
     if(path.startsWith('/application/')) return json(await applicationStore(this.storage,path.slice(13),await req.json()));
+    if(path==='/retain-compute') {
+      const {guard,realm,expires}=await req.json();
+      return json(await this.storage.transaction(async tx=>{
+        const row=await tx.get('grant'),now=Date.now();
+        if(!row || !(row.expires>now) || row.data.guard!==guard || row.data.realm!==realm ||
+            !Number.isSafeInteger(expires) || expires<=now || expires>now+2592000000) return null;
+        // Never extend the browser login or retain its vault beyond the original alarm.
+        row.computeUntil=Math.max(row.computeUntil||0,expires);
+        await tx.put('grant',row);return row.computeUntil;
+      }));
+    }
     if(path.startsWith('/compute/')) {
       const input=await req.json();
       return json(await this.storage.transaction(async tx=>{
@@ -40,13 +51,32 @@ export class BrowserGrant {
         if(!row || row.expires<=now) return null;
         const s=row.data;
         if(path==='/compute/exchange') {
-          if(s.used || s.realm!==input.realm || (s.lifecycle??null)!==(input.lifecycle??null)) return false;
+          if(s.used || s.realm!==input.realm || (s.lifecycle??null)!==(input.lifecycle??null) ||
+              (s.rememberSecs||0)!==(input.rememberSecs||0) || (!!s.rememberSecs)!==!!input.refreshKey) return false;
           s.used=true;s.key=input.key;s.tasks=[];
-          row.expires=s.expires;await tx.setAlarm(s.expires);
+          s.refreshKey=input.refreshKey||null;s.refreshExpires=s.rememberSecs?s.expires:0;s.refreshCount=0;s.accessKeys=[];
+          s.expires=Math.min(Date.now()+3600000,s.expires);s.accessKeys.push({key:s.key,expires:s.expires});
+          row.expires=s.refreshExpires||s.expires;await tx.setAlarm(row.expires);
+        } else if(path==='/compute/refresh-check') {
+          if(!s.used || s.realm!==input.realm || !s.refreshKey || s.refreshKey!==input.refreshKey ||
+              !Number.isSafeInteger(s.refreshExpires) || s.refreshExpires<=now) return null;
+          return s;
+        } else if(path==='/compute/refresh') {
+          if(!s.used || s.realm!==input.realm || !s.refreshKey || s.refreshKey!==input.refreshKey ||
+              !Number.isSafeInteger(s.refreshExpires) || s.refreshExpires<=now || !validHandle(input.newKey)) return null;
+          s.key=input.newKey;s.expires=Math.min(now+3600000,s.refreshExpires);
+          s.accessKeys=(s.accessKeys||[]).filter(k=>k.expires>now);s.accessKeys.push({key:input.newKey,expires:s.expires});
+          if(s.accessKeys.length>8) s.accessKeys=s.accessKeys.slice(-8);
+          s.refreshCount=(s.refreshCount||0)+1;s.lastRefreshAt=now;
+          row.expires=s.refreshExpires;await tx.setAlarm(row.expires);
+          await tx.put('grant',row);return s;
         } else {
-          if(!s.used || !s.key || s.key!==input.key || s.realm!==input.realm) return null;
-          if(path==='/compute/read') return s;
-          if(path==='/compute/revoke') s.key=null;
+          if(!s.used || s.realm!==input.realm) return null;
+          const access=s.accessKeys?.find(k=>k.key===input.key && k.expires>now) ??
+            (s.key===input.key && s.expires>now?{expires:s.expires}:null);
+          if(!access && !(path==='/compute/revoke' && s.refreshKey && s.refreshKey===input.key)) return null;
+          if(path==='/compute/read') return {...s,expires:access.expires};
+          if(path==='/compute/revoke') { s.key=null;s.refreshKey=null;s.refreshExpires=0;row.expires=now; }
           else if(path==='/compute/track' && s.tasks.length+(s.manualCount||0)+input.ids.length<=64) {
             // Existing workspaces never enter the CLI's approval allowlist.
             if(input.manual) s.manualCount=(s.manualCount||0)+input.ids.length;
@@ -72,11 +102,19 @@ export class BrowserGrant {
       const found=await tx.get('grant'); if(found) await tx.delete('grant'); return found;
     }):await this.storage.get('grant');
     if(path==='/parent') return json(record && record.expires>Date.now()?record.data.workspace:null);
+    if(path==='/compute-parent') return json(record?.computeUntil>Date.now()?record.data.workspace:null);
     return json(record && record.expires>Date.now()?record.data:null);
   }
   async alarm() {
     const blobs=await this.storage.get('blobs');
     if(blobs) return cleanObjects(this.storage,this.bucket,blobs);
+    const row=await this.storage.get('grant');
+    if(row?.computeUntil>Date.now()) {
+      if(row.expires>Date.now()) return this.storage.setAlarm(row.expires);
+      await this.storage.put('grant',{expires:0,computeUntil:row.computeUntil,data:{workspace:row.data.workspace}});
+      return this.storage.setAlarm(row.computeUntil);
+    }
+    if(row?.expires>Date.now()) return this.storage.setAlarm(row.expires);
     await this.storage.deleteAll();
   }
 }

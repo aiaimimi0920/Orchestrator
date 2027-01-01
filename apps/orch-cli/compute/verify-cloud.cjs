@@ -13,13 +13,19 @@ const cargo={dir:join(__dirname,'cargo-probe'),files:['Cargo.lock','Cargo.toml',
   name:'orch-cloud-probe',marker:'orch-cloud-cargo:333338333350000'};
 const single={dir:join(__dirname,'probe'),files:['main.rs'],marker:'orch-cloud-probe:42'};
 
-async function heartbeat({request,signal},pin) {
+async function heartbeat({request,signal},pin,launcher) {
   const deadline=Date.now()+90000;
   let first;
   do {
-    const nodes=(await request('/v1/nodes')).filter(n=>n.node_id===pin);
+    const inv=launcher?await readInventory(request):null;
+    if(inv) {
+      const live=snapshot(inv,pin);
+      check(live.state==='ready' && live.session===launcher && !live.r.intent,'心跳期间原启动器已变化，未分发');
+    }
+    const nodes=(inv?inv.nodes:await request('/v1/nodes')).filter(n=>n.node_id===pin);
     const n=nodes[0],stamp=n?.last_heartbeat_ms;
-    check(nodes.length===1 && n.online===true && Number.isSafeInteger(stamp) && Math.abs(Date.now()-stamp)<=90000,
+    check(nodes.length===1 && n.online===true && Number.isSafeInteger(n.metrics?.max_concurrency) && n.metrics.max_concurrency>0 &&
+      Number.isSafeInteger(stamp) && Math.abs(Date.now()-stamp)<=90000,
       '指定设备未连接或心跳已过期');
     first??=stamp;
     check(stamp>=first,'设备心跳时间回退');
@@ -90,7 +96,7 @@ async function verifyCloud(transport,{pin,approval,out,progress,rustc=false,life
     check(live.state==='ready' && /^[a-f0-9]{32}$/.test(live.session),'唤醒后未确认原启动器，未分发');
     launcher=live.session;
     warm=wake;
-    beats=await heartbeat(transport,pin);
+    beats=await heartbeat(transport,pin,launcher);
   };
   else beats=await heartbeat(transport,pin);
   // build recomputes the exact reviewed fingerprint (including the launcher
@@ -114,7 +120,7 @@ async function verifyCloud(transport,{pin,approval,out,progress,rustc=false,life
   const receipt={origin:transport.origin,pin,beats,id,digest:build.digest,bytes,sha256,folder:build.folder,refetched:again.folder};
   if(lifecycle) {
     await confirmStandby();
-    receipt.lifecycle={warm,sleep:build.lifecycle,refetchedInStandby:true};
+    receipt.lifecycle={warm,sleep:build.lifecycle,launcherHash:sha(launcher),refetchedInStandby:true};
   }
   if(rustc || lifecycle) {
     const logs=await readFile(join(build.folder,id+'.events.json'));

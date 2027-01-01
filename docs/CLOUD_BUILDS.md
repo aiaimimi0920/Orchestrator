@@ -21,6 +21,8 @@ node apps/orch-cli/compute/orch.cjs compute plan apps/orch-cli/compute/probe --p
 node apps/orch-cli/compute/orch.cjs compute build apps/orch-cli/compute/probe --pin <node_id> --send --out <new-private-output-dir>
 ```
 
+要运行 Forge 测试，使用[专用云评测机](FORGE_COMPUTE.md#专用云评测机)，不要把普通 `build` 工作区或双机永久授权改作云授权。
+
 ### 原设备恢复后的 Cargo 验收
 
 先回到同一厂商会话。若前台进程仍在运行，不要再次安装或配对。用本机 `orch login` 的临时计算授权（无需额外的直连项目权限），在仓库根目录运行：
@@ -66,7 +68,7 @@ node apps/orch-cli/compute/verify-cloud.cjs --pin <完整云节点ID> --auto --o
 
 ### Muse 原机生产验收（2026-12-31，北京时间）
 
-**单文件 Rust 自动分发、编译、回传和复取通过；Muse 外联需逐次确认，不是无人值守常驻。** 以下仅针对原设备 `319f72`，没有重新配对。
+**单文件 Rust 自动分发、编译、回传和复取通过；Muse 外联需逐次确认，不是无人值守常驻。** 以下仅针对原设备 `orch-cloud-muse_vm-319f723e3f0849e221e25e8965966625-secure-vm`，没有重新配对。
 
 原「Muse Secure VM 云端编译测试」旁聊返回 `Linux x86_64`、`nproc=4`，原设备 `319f72` 的 `node.json` 仍为 0600 普通文件。对完整设备目录执行非阻塞独占 `flock` 返回 `DIR_LOCK_FREE`，当时未见锁占用；没有读取或迁移设备凭据。目录所在磁盘可用 151603 MiB，`/tmp` 只有 512 MiB。此前独立安装的 `rustc` 和 Cargo 均为 1.101.0，`cc` 和 `timeout` 可用。需在原 HOME 下把先前核验过的实际工具链 `bin` 加到本进程 PATH，不能从默认 PATH 推断 Rust 不存在。
 
@@ -92,6 +94,14 @@ node apps/orch-cli/compute/verify-cloud.cjs --pin <完整Muse节点ID> --rustc -
 
 实测 WSS 心跳仍推进时，HTTPS 控制轮询可能因 Muse 逐次审批而过期。验收后将只读等待纳入 Muse `--rustc --auto`：仅当原机已入池且 `ready`、阻塞为 `capacity_or_policy` 或 `launcher_session` 时，按 4 秒间隔等待，窗口 90 秒。不会代替平台审批、放宽容量限制、重试分发或重提任务。此内置等待及取消路径由本地夹具验证，未再次生产派发。
 
+### 调度降级与原节点恢复
+
+Agent 任务提交后只在同一工作区、原会话身份、节点能力和 90 秒内新鲜心跳均满足时自动派发；同一调度维护段内按节点任务槽位递增一次，发送失败保留原节点绑定，不重复编译、登记或审批。在线字段本身不等于可派发：过期心跳、断开的返回通道、容量为零和工作区/能力不匹配都会让任务停留在 `Queued`。
+
+指定云节点冷休眠或离线且没有正式冷唤醒适配器时，任务状态仍为 `Queued`，状态摘要会明确写出原节点 ID、`automatic cold wake unavailable` 及对应的 Codex Cloud / Antigravity / Meta Muse 原会话恢复入口。不会改派到另一家云机、创建新环境或重放付费操作。原节点由所有者在同一厂商会话恢复后，必须重新通过认证连接、同一节点 ID、工作区、能力和连续新鲜心跳，Hub 才自动续接原任务；错误节点、旧心跳和无槽位心跳均被拒绝。取消后的任务保持 `Cancelled`，后续心跳不会复活；任务自身的执行超时仍由节点按 `timeout_secs` 终止。
+
+这条路径只证明 Orchestrator 的热节点自动调度和原节点恢复续接，不证明三家供应商支持无人值守冷唤醒。冷唤醒能力仍以本节后方的只读审计为准。
+
 ### 资源与生命周期
 
 `required_tags` 中保留 `orch:capacity:<最大 CPU 占用百分比>:<最小空闲 MiB>:<最小可用 GiB>:<最小空闲槽数>`（十进制整数）。例如 `orch:capacity:80:2048:5:1`。路由器在派发时重新检查，不是预留配额；不满足时不会把受限任务换到别的机器。普通标签仍按原规则匹配。
@@ -114,6 +124,7 @@ orch compute build <源码目录> --pin <完整ID> --wake --sleep-after --releas
 - `--wake` 只对待命原机发一次热唤醒。授权指纹绑定两项开关、原启动器会话、设备、源码、命令和估价。等待同一启动器、已认证连接和更新的心跳，再核对实时资源、预算和计划，才发送源码。不会因失联改派、恢复厂商 VM 或重放控制请求。`--send` 仍需网页审批编译。
 - `--sleep-after` 明确要求本次成功回收后休眠指定设备，即使构建前就在线。Hub 在收请求和交付意图时都检查未结束任务、待收工程及未完成的产物。任一存在则不休眠。控制状态确认窗口 45 秒；响应丢失先用 `compute cloud` 核对，不重复提交。
 - `report.json` 记录编译与回传；启用自动休眠时另存 `lifecycle.json`。若编译或下载未确认，跳过休眠，先查原任务；若成功回收但休眠未确认，CLI 退出码为 `2`，不要重编。客户端中断不会安排无人值守的后续休眠，需核对原机。待命时可 `compute fetch` 复取已回传文件，不唤醒节点。
+- `--sleep-after` 的后台续收由同一原构建目录中的 `finish.sqlite` 接管。`orch compute finish <原构建目录>` 只启动受限 supervisor：以原任务、工作区、节点、会话摘要和授权摘要绑定，使用过期租约和 SQLite 互斥接手退出/崩溃的 CLI；竞争进程不会重复取回。产物与事件日志先按 SHA-256 校验，再持久化一次休眠意图。控制回执丢失时只读状态，不重提交、审批、登记或休眠；会话轮换、授权失效、产物不完整和期限到达进入阻塞/过期状态。`finish-worker.test.cjs` 已在本地回环夹具中实际杀掉 CLI、竞争 worker，模拟网络中断和丢失休眠回执，验证一次 rustc、一次产物回传、一次休眠请求、二次 CLI 状态读回；不代表供应商冷唤醒或无人值守 VM 回收。
 
 首轮本地运行 `node .sba/tests/cloud-launch-smoke.mjs --lifecycle`：三个模拟分组分别使用本地 Worker、合成账号和独立 Linux 容器，执行真实授权交换、休眠、只读计划、自动热唤醒、定向 rustc、回传、自动休眠和离线复取，3/3 通过。普通授权、错节点、旧启动器会话、厂商冷启动及待审批时休眠均被拒绝。三份 ELF 各 4508112 B，均与各自容器原件一致，SHA-256 `0477228d535c08716bab766f266c746fbcdea806b42c238ac2d2eaa3095eb3b0`。未部署 Hub、未调用厂商服务；测试用相同工具链，不能推断三家真实产物相同。
 
@@ -131,6 +142,12 @@ node apps/orch-cli/compute/verify-cloud.cjs --pin <完整ID> --lifecycle --auto 
 2026-12-31 严格复验：上述回环脚本现调用同一验收工具，先用既有 Linux 节点通过，再用 `rust:1.98.0-bookworm` 断网、锁定依赖重建当前源码的 `orch-node`（7,630,168 B，SHA-256 `778cc326f9b6cb7e2c3b350bf4e071d3a2615f31a5840e3aa83145097db7745e`），再次 3/3 通过。模拟 Codex Cloud、Antigravity 的离线 Cargo release 各 458,416 B，SHA-256 `6d8bb0128b912a3e02f6cc44882056b5c2d6a4464b6c0bd6d9692b4b26f0b95a`；模拟 Muse 的单文件 rustc 为 4,508,112 B，摘要同首轮。每组各一次唤醒、分发、提交、登记、审批及回收后休眠；两次下载与容器原件一致。未测试厂商开机、长期驻留或专用评测。
 
 2026-12-31 生产只读预检：正式域名及 Worker 别名均返回 `status: ok`，`releaseId` 为 `a6fb1dd7ccfc57cb92fc252573054637d458995dac6958d2e2b4029d6effd494`，与 `0.5.5` / `cdc9e7c9f283507d974d9e1cd08eacb419f3aaaa` 的原实例配置复算一致。正式首页 SHA-256 与该提交相同，不含新版授权。生产需先通过 SpringBok 原实例 `update` 和独立 `verify`，不使用首发或修复动作。
+
+#### 0.5.6 生产发布核验（2026-12-31，北京时间）
+
+SpringBok 对原实例执行 `update`，版本 `0.5.5` → `0.5.6`，源码 `aa82ac394aff2e540e9ceb944ad20eedd364f07d`。任务 `dc-92482c9cd98940c1bf59ac1cb9af59f2` 的认证回执为 `succeeded`，7/7 项通过，含备份与数据保留。独立 `verify` 任务 `dc-b70ef393842f4f4c86e44b642cac6060` 绑定本次更新，5/5 项通过，含 MCP 鉴权和浏览器入口检查。复查原配置和登记资源未变化，部署通道已释放。
+
+正式域名和 Worker 别名的 `/v1/health` 均为 `ok`，`releaseId` 与原配置及新提交复算一致：`1fb0bdef41822d23c081925686cbf845efa9331e566656dbc34704e07d3a165d`。正式首页（349849 B）和启动器（22735 B）与该提交的 SHA-256 分别一致：`8eaeb83009efadf459231ba392d0d272c1c832309a69f140af417c3ddf7b4c06`、`4cf50d84ad0fce6636c164eb03f76c307046a1be689b56ab8329f6c835cf6dc5`。旧的启动器地址不再作为重连依据。该结果只证明控制面发布成功，不证明三台原机已待命或热唤醒通过。此时本机没有临时 CLI 授权，网页会话已过期，未执行生产唤醒或新编译。
 
 ### 按需选机与唤醒
 
@@ -152,6 +169,9 @@ node apps/orch-cli/compute/verify-cloud.cjs --pin <完整ID> --lifecycle --auto 
 在仓库内运行 `node apps/orch-cli/compute/orch.cjs --help`。用 `node apps/orch-cli/compute/pack.mjs <新目录>` 导出无第三方依赖的私有包，在该目录执行 `npm pack --offline --ignore-scripts`；安装到调用方项目后使用 `orch`（不是 Rust `orch-cli`）。不需要全局安装或发布 npm。
 
 运行 `orch login <HTTPS源>`，只将自己终端刚生成的授权码填入同一站点「设置 → CLI 授权」，核对工作区、码尾和权限后确认。授权码有效 5 分钟，只有持有原始随机证明的 CLI 能领取一次。令牌最长 1 小时，且不超过网页会话有效期；退出对应网页会话即失效。`orch logout` 撤销 CLI 访问并清除本机凭据。Windows 使用当前用户 DPAPI，Unix 使用私有目录和 0600 文件。仅回环测试允许 `http://127.0.0.1:端口`。
+默认授权仍随网页登录失效，最长 1 小时。新版 Hub（不含线上 0.5.6）支持 `orch login <HTTPS源> --renew-for 1d|7d|30d`；须逐次确认准确期限。只授权当前工作区的标准 `compute`，不得附加直连、设备生命周期或账户管理权限。**网页登录自然到期后仍可计算，但不延长网页访问权**。原登录记录的闹钟清除身份数据，仅保留工作区和撤销期限；浏览器保留 HttpOnly 标识，用于主动退出或替换此登录时一并撤销。`orch logout` 先撤销该 CLI 授权再清除本机凭据。清除浏览器 Cookie 不是服务端撤销。
+
+初始挑战仅可兑换一次。续授权凭据保存在本机 DPAPI / 0600 vault。访问令牌各自最长 1 小时，服务器串行刷新，最多保留 8 个并发凭据，最后一次只发至授权截止。CLI 按需续发，常驻调度器也会在请求前检查剩余时间，合并并发刷新；不重放失败的业务请求。续授权到期、主动退出、撤销或身份变化时停止，不以旧凭据申请新授权。可用 `node .sba/tests/compute-renewal-smoke.mjs` 在已构建 Worker 和 Linux 节点的本机运行隔离 `workerd` 联测，不访问厂商。
 
 默认可读取云端计算节点、有效回传及关联日志，分发源码，提交并批准**该授权新建的托管编译任务**，不能管理设备、恢复凭据或审批其他任务。编译可执行代码并产生费用，只在受信任终端授权。可选「附加直连设备与项目列表、待审批 Cargo 构建」不授予已有工作区的自动审批。SDK 也支持由现有认证客户端注入 `createClient({origin,workspace,request,signal})`：`request(path,body)` 无 body 为 GET，否则为 JSON POST，非成功抛错。旧的受信任会话提供方仍可注入 `ORCH_COMPUTE_SESSION`（`origin`、`workspace`、`session`），该方式使用所有者权限，不与 `orch login` 混用，不要复制网页 Cookie 或在日志中写入凭据。
 
@@ -160,6 +180,7 @@ orch compute plan ./MyProject --release --arch x86_64
 orch compute build ./MyProject --release --arch x86_64 --auto
 orch compute build ./MyWorkspace --packages frontend,backend --release --send
 orch compute fetch <task_id> [<task_id> ...] --out ./verified
+orch compute finish <原构建目录> --out ./verified
 orch compute workspace <project_id> --pin <node_id> --release
 orch compute workspace <project_id> --pin <node_id> --release --send
 orch logout
@@ -172,6 +193,7 @@ orch logout
 - `workspace` / `workspaceBuild` 共用选机和固定设备策略。仅针对已直连、在线且声明目标项目的设备（含 Loom、orch、SSH 配对以及云端），无 `--send` 只预览，`--send` 提交 `cargo build --frozen` 并返回网页审批链接。不会分发文件、自动审批或收取产物；目标项目须已有源码、锁文件和工具链。目录快照不能代替直连。
 - 网页「产物中心」汇总工作区有效回传，下载时重新核对元数据和 SHA-256。下方计算历史按创建时间分页，支持任务名、编号和项目搜索，展示设备、退出码、含审批和排队的耗时并链接任务日志。耗时和字节数不等同于计费、CPU 或内存用量。
 - 默认输出 `orch-artifacts/<提交编号>/report.json`，包含各任务编号、设备、退出码、从创建至终态的毫秒数（含审批和排队）、上传字节数、产物字节数及 SHA-256。每项另存最后 64 条事件及校验通过的 `.bin`，不覆盖、不执行。客户端等待最多 20 分钟，超时不取消服务端任务。`fetch` 可在有效期内按 1–8 个 SDK 任务编号另存结果，不重提或审批。`ok:false` 时检查逐项记录，进程返回非零。
+- `--sleep-after` 构建在确认原任务审批后写入续收记录；结果侧遇到短暂网络错误时，只重试该次读取一次。若仍未取回，且回传未过期，可用同一工作区、具有该节点生命周期权限的 CLI 执行 `finish`。传入原构建目录（不要复制目录再续收），只读回原任务、产物和日志并保存到新目录；全部通过后，才尝试让原启动器待命。原启动器会话变化时不发送休眠；原目录只允许一次休眠请求，回执不明时只读回确认，不重复提交、审批、登记回传或休眠。
 - 验证：`node --test apps/orch-cli/compute/*.test.cjs`；`node .sba/tests/cloud-launch-smoke.mjs --compute` 单独使用回环 Worker、模拟账号、本地 R2 和两个 Linux 容器，运行导出的 CLI，验证大工程去重、双机 Cargo、产物取回与只读复取。与六次产物回传的恢复测试分开，保持每个工作区 8 条有效回传上限。
 
 ### 并行编译与通用计算
@@ -204,6 +226,177 @@ await request('/v1/task-submissions', {method:'POST', body:{action:'submit', key
 4. 授权不等于上线。新进程领取时再次核对原设备状态和任务，成功后原凭据立即失效，保留原单元 ID，不迁移原磁盘、源码、工具链或未完成的产物回传。须等认证连接、工作区与心跳通过后再派发任务。若领取后连接中断，先检查原终端和设备状态，切勿复制凭据文件或自动重放付费任务。
 
 无人值守冷唤醒是独立的可选部署能力。管理员可给 Worker 绑定专用私有服务 `ORCH_CODEX_RESUME`、`ORCH_ANTIGRAVITY_RESUME`、`ORCH_MUSE_RESUME`。**默认没有绑定，不代表厂商提供公开启动 API。** 服务仅接收 `POST /v1/resume`、`Idempotency-Key`、JSON `{workspace,node_id,provider,environment|project|vm}`，必须按工作区与节点 ID 校验其预登记的目标，在自己受信的凭据域中完成原环境恢复，不能仅凭项目名或环境标签选择账号。禁止转发浏览器会话、节点令牌或任意命令。202/204 仅表示受理，401/403 表示需重新授权，410 表示已回收。结果不确定不自动重试，120 秒内防重复。只有实际节点再次通过 WS 与心跳检查才算在线。
+
+#### 供应商冷唤醒能力审计（2026-12-31）
+
+当前 `apps/orch-cli/compute/cold-wake.cjs` 的只读能力结果为三个供应商均 `status: manual_required`、`adapter: null`。这不是模拟成功，也不把热节点 `warm` 当冷唤醒：
+
+- **Codex Cloud：** 官方能力是 Cloud task / environment 的继续执行和恢复；本机 `codex 0.155.1` 的 `codex cloud` 只有 `exec`、`status`、`list`、`apply`、`diff`，`codex exec resume` 是本地会话续接，不是 Orchestrator 节点或 VM 的电源 API。没有已核实的、可供本 Worker 直接调用的官方 node wake 入口，因此保持人工恢复。
+- **Antigravity Remote Agent：** 官方 CLI 支持 `--remote-agent` 与 `--conversation` / `--resume`，官方 Remote Agents 页面也说明远端环境可被重新 warm up；但当前节点绑定只保存项目/设备身份，没有可验证的原 `conversation_id`、原 `orch-node` 进程或磁盘保持证明。恢复会话不等于恢复同一编译节点，所以仍是人工确认后重连，不自动调用。
+- **Meta Muse Secure VM（不是 Manus）：** 官方材料描述 Secure VM 的持久性和 Muse Network 连接唤醒，但没有公开给外部 Orchestrator worker 的 VM wake/resume API 或 CLI 合同。现有生产证据只是原 Muse 会话内启动节点后完成编译回传；不证明可无人值守冷唤醒，继续保持人工交接。
+
+`apps/orch-cf-worker/account/cloud-providers.mjs` 中的 `ORCH_*_RESUME` 只是可选的、工作区管理员自建的受限私有适配器；当前进程未绑定这三项服务。它们只接受预登记的 `{workspace,node_id,provider,target}` 和一次性 `Idempotency-Key`，不能把私有适配器当作供应商官方支持。没有绑定时，生命周期状态保留 `reconnect_original` / `confirm_resume` 等人工恢复路径；不会自动创建新环境、重复编译或扩大授权。
+
+#### 冷启动与原机重连验收（2027-01-01）
+
+`orch compute cloud` 按设备返回 `recovery`：`manual_required` 为人工恢复，`hub_owner` 为 Hub 所有者可请求已绑定服务，`private_adapter` 为调用 SDK 的受信程序已注入匹配的驱动，专用评测节点为 `unsupported`。它们描述恢复入口，不表示机器已经启动。组级 `coldWake` 仍只报告内置厂商能力。
+
+原设备必须是已托管的 `build` 节点，控制端和 WS 都离线、没有待回传产物。若仅需见证人工恢复，先执行 `orch compute watch-reconnect --pin <完整ID>`，看到 `offline` 后在原环境恢复。该命令仅查状态，不发电源命令；120 秒内须有同设备、同一活动启动器的两次递增心跳和可用资源。握手时的零容量时间戳不计入。`vendor: null` **只证明重连**，不能作为厂商启动凭证。已在线、待命、待重新授权或已回收时不走这条路径。
+
+仅在运维程序已有受信厂商接口时，才使用 `createClient(transport,{coldAdapter})`。这不是让项目指定 URL 或执行脚本的插件入口，也不扩展单设备 `life.` 授权。驱动必须预登记 `origin`、`workspace`、`provider`、`node_id`、`instance`，在自身凭据域中核实原机绑定，遵守传入的取消信号，并实现：
+
+- `inspect(target, signal)` 返回 `{instance,state,revision,operation,startCents}`。启动前须为 `stopped` 或 `paused`，不能把 Hub 离线猜成停机。版本应标识实例启动代次，不能使用随轮询变化的时间戳。
+- `start(target,{state,revision,startCents,idempotencyKey,signal})` 在厂商侧按旧状态、版本和报价做条件启动、持久去重，返回 `{accepted:true,instance,operation}`。仅有 HTTP 202、会话 ID 或环境名不够。驱动需保证操作号属于本次请求，不得自动创建替代实例。
+- 先只读 `plan = await client.coldStart(pin)`，审阅设备、实例摘要、估价、剩余时间和实际费用后，再显式 `await client.coldStart(pin,{approval:plan.approval})`。计划 5 分钟有效，估价不是账单。启动只发一次；不明确时按原操作查询，不重新发起。进程内去重不能代替驱动跨进程去重。
+- 只有原设备恢复且读回同一实例、本次操作、`running` 和新版本，才会返回 `vendor` 证据。保留厂商控制面记录对照实例、操作与前后版本摘要；回执本身不证明驱动来源。再按「从待命开始的严格验收」验证编译，核对 `launcherHash` 与 `verified.json` 中 `lifecycle.launcherHash` 一致。两步之间若更换启动器，不合并为同一轮验收。
+
+##### 运维预授权与无人值守入口
+
+**仅限已接入可信电源控制面的原机。** 下面的命令可由调度器调用，无须每轮人工核准；它不会从 `build --wake` 隐式触发，不批准构建，不自动配对，不启用后台常驻。原实例须已配置合规的启动器恢复机制、持久设备身份和 Hub 外联权限。厂商没有相应能力时，不能靠下发令牌补齐。
+
+```text
+orch compute cold-start --pin <完整ID>           # 只读预检
+orch compute cold-start --pin <完整ID> --auto    # 按授权重新核对并尝试启动一次
+orch compute cold-start --pin <完整ID> --status  # 只查厂商，observedOnly 不证明重连
+```
+
+1. 在受信运维端将 `apps/orch-cli/compute/cold-service.cjs` 的 `createColdService(policy, driver)` 作为专用 Node HTTPS 服务的请求处理函数。`driver` 实现上面的两个方法，使用服务端保管的厂商凭据。**本仓库没有这三家生产电源驱动**。客户端只访问该服务的 `POST /v1/cold/inspect`、`POST /v1/cold/start`，不接受重定向。这不是 Worker 的 `/v1/resume` 协议；后者的受理状态不构成启动证明。
+2. 运维端固定目标 `{origin, workspace, provider, node_id, instance}`（Hub 规范源、工作区、供应商、完整设备 ID、真实实例 ID）。为单个目标生成独立令牌：`orch_cold_` 加 32 个随机字节的无填充 base64url。`policy` 除目标字段外还需 `tokenHash`（整个令牌的 SHA-256 小写十六进制）、`expires`（Unix 毫秒）、`maxStartCents`（单次启动上限，非整机运行账单）、`maxStarts`（1–100）、`journal`（预建、私有、非链接、持久本地绝对目录，Windows 限 C:）。停机报价未知时拒绝自动启动；零只用于确认无启动费的场景。
+3. 调度器须有有效 Hub 计算身份。另从密钥管理器向**本次进程**注入 `ORCH_COLD_GRANT` JSON：上述五个目标字段及 `version: 1`、`endpoint`（独立 HTTPS 源，不含路径）、`token`、`expires`、`maxStartCents`。仅当 Hub 也在本地预览时允许 `http://127.0.0.1:<端口>`。不要将令牌写进命令行、项目、日志或节点。Hub 的 `life.` 授权不含电源权限；若使用该授权，必须同机。启动时授权须剩余超过 120 秒。
+4. 服务端重新查询原实例并校验报价，调用厂商前独占登记额度和启动代次。多进程与换令牌必须复用同一台主机的同一目录，不能给每个副本各配一个目录。失败或崩溃可消耗额度，不自动退回；不要清日志重放。日志只存摘要，不能代替厂商本身的条件操作和幂等保证。结果不明时仅用 `--status` 并核对厂商记录，不要重跑 `--auto`。只有命令成功且有匹配的 `vendor` 证据和两次有效心跳，才可继续原机编译。
+
+##### 隔离实测（2027-01-01）
+
+隔离复现：`node .sba/tests/cloud-launch-smoke.mjs --cold-lifecycle`。使用本地 Worker、合成账号和可保留状态的 Docker 容器，停止原容器、等待控制过期，再通过独立 CLI 进程、真实回环 HTTP 服务与测试驱动预检、`--auto` 按原 ID 启动一次、`--status` 只读对照操作摘要。核对新启动器后执行严格热唤醒与原件比对。原 `--lifecycle` 另保留只读 HOME 和 CONNECT 代理场景。两种测试均不接入厂商。
+
+本地 `--cold-lifecycle` 复验 3/3 通过。下表心跳为容器重启后、进入热唤醒测试前的 Hub 接收时间（Unix 毫秒），不是厂商时间。每组仅启动一次编译，休眠后复取的 ELF 与日志均一致，ELF 同时与该容器原件逐字节一致。
+
+| 本地分组 | 重连心跳 | 探针 | 字节 | ELF SHA-256 |
+| --- | --- | --- | ---: | --- |
+| `codex_cloud` | `1798787901055` → `1798787916054` | Cargo | 458416 | `6d8bb0128b912a3e02f6cc44882056b5c2d6a4464b6c0bd6d9692b4b26f0b95a` |
+| `antigravity_remote` | `1798788028826` → `1798788043826` | Cargo | 458416 | `6d8bb0128b912a3e02f6cc44882056b5c2d6a4464b6c0bd6d9692b4b26f0b95a` |
+| `muse_vm` | `1798788153471` → `1798788168471` | rustc | 4508112 | `0477228d535c08716bab766f266c746fbcdea806b42c238ac2d2eaa3095eb3b0` |
+
+收紧单设备授权匹配、隔离凭据子进程后完整复跑 3/3 通过。按上表顺序，第二轮心跳为 `1798788324756` → `1798788339762`、`1798788451516` → `1798788466486`、`1798788580016` → `1798788595013`，编译原件字节数及摘要均与第一轮一致。另用两个独立服务进程共享日志目录，并发请求同一停机代次，模拟丢失回执并更换令牌后再请求，测试驱动合计只收到一次启动调用。
+
+##### 生产实测（与上表隔离环境无关）
+
+生产预检：Hub `0.5.6` 健康检查正常，本机计算授权已过期，网页要求重新登录。未取得三台原机的新热唤醒回执或厂商停机、启动、运行三段证据。参考 [Codex Cloud environments](https://learn.chatgpt.com/docs/environments/cloud-environments)、[Antigravity Remote Agents](https://antigravity.google/docs/remote-agents/)、[Meta Secure VM](https://www.meta.com/help/superintelligence/1047255454427887/)，未核实可由本项目直接控制这三台原实例的公开电源接口。
+
+**生产续验（北京时间 2027-01-01）：** 登录后个人工作区的五条云设备记录均离线，原编译设备为 Antigravity `4531ef`、Codex `616be9`、Muse `319f72`。当时三台均未提供 Hub 唤醒入口；离线本身不证明厂商已停机。
+
+14:30:34，Antigravity 原会话 `3648c75a-5458-4a00-a605-8bc1bcae7b38` 明示 `This chat's environment is paused`。通过厂商页面单次 `Resume environment`，经 `Resuming environment…`、`Starting terminal…`，14:30:45 已可用终端。原项目 `d1a98fb0-02a2-4b9f-b765-9df2a465b397` 下 `4531ef` 的设备状态仍在、目录锁被占用，原节点进程已运行约 21 分钟，节点 SHA-256 为 `d95337ea8f85a240eb0523dc75a3300fce5a6b9d6356d82c62950cafcddef04b`。没有重新配对或另起进程。14:31:47 刷新 Hub，同一设备已在线可用，占用 0/4 槽。以上是厂商暂停后手动恢复、原节点自动重连；不是关机重启、无人值守厂商启动或从 Orch 待命态唤醒的证明。
+
+#### Antigravity 原机严格热唤醒通过（2027-01-01，北京时间）
+
+14:34 复核时前述旧进程已经退出，设备锁空闲，Hub 回到离线。以下为独立一轮，不能拼接成厂商自动启动记录。经用户确认，在个人工作区领取仅为 `4531ef` 增加生命周期权限的短期计算授权。原终端核对 `node.json` 存在、设备目录及上次保留的 Cargo 修复副本 SHA-256 `f79195d9d0c0d5c80b45b2834b644fd68301069a4cd952c17202feffd3f669c5`，以 `timeout -s INT -k 12 700` 和 `--managed` 限时重连。未配对、安装或替换设备。Hub 确认 `ready`、`joined=true`、`rustProbeReady=true` 后，执行一次 `compute sleep`，实测 `standby`、`changed=true`。
+
+- `verify-cloud.cjs --lifecycle` 从原机待命开始，`warm` 实际改变状态至 `ready`。心跳 `1798785563191` → `1798785578199`（15008 ms）。四文件 Cargo 探针 437 B，源摘要 `0e6fc2011a3a919a2b309abf3ddbf36a2769e80e6469b241f7ebc0aa3c0d2ba1`。仅限原机，禁止断线重派，未发送业务仓库。`cents: null` 表示未知，不代表免费。
+- 生产任务 `task_s8369bfad84a128df1fd23e2cb7c0adef`，事件 `#493` 批准、`#494` 定向路由、`#495` 唯一启动、`#498` Release 构建 0.81 s、`#499` Cargo 退出码 0。自动休眠 `changed=true`，同一启动器回到 `standby`，复取前后均核实待命。启动器会话摘要 `5c735db4b0e426ec38ecc40a05ae6b75992967010c23a35e7825e78fa2b3b8ba`。
+- 两次独立取回的 x86-64 ELF 逐字节相同、标记正确；原 VM 对 `orch-out-cfa0ecaac80c56d6e38e734524941b76/release/orch-cloud-probe` 独立执行 `stat` 和 `sha256sum`，与两份本地文件一致：445344 B，SHA-256 `6ee6d35886d266e76fbd0bd5ddc571a90dc4cb993705cf49114bcf81189d2b28`。两份事件日志 SHA-256 均为 `70d2cefa703aaedafb785e6d9d89d6aa804c7d10499e9852a7db5957bffc5fd9`。未执行产物。复查节点离线、启动器待命；待命不等于厂商关机。
+
+收尾：原机在待命时核对启动器参数、设备 ID 及无子任务后，仅结束本次限时托管进程，复核 `DIR_LOCK_FREE`、`STATE_PRESENT`。本地执行 `orch logout`，凭据库复查 `saved: false`。
+
+#### Codex Cloud 原会话重连与严格热唤醒（2027-01-01，北京时间）
+
+个人工作区仅为 `616be9` 增加临时生命周期权限。旧版 `codex cloud list` 未列出该会话；从桌面端确认原无仓库 Cloud 会话空闲后，续接原线程一次，未新建云任务或替换设备。限时使用原私有 HOME、Rust 1.88.0 和已缓存的正式启动器及节点。Hub 在发送前记录 `offline / reconnect_original`，`compute watch-reconnect` 于 `1798786155570` 取得离线基线，原机心跳 `1798786159242` → `1798786174246`，`ready`，`vendor: null`。这证明原会话可恢复同一设备，不证明该 VM 先前已经停机。
+
+- 原机空闲后执行 `compute sleep`，`standby`、`changed=true`。从待命审核并运行 `verify-cloud.cjs --lifecycle`，只分发前述同摘要 437 B Cargo 探针，禁止重派；估价未知。`warm` 确认 `ready`、`changed=true`，心跳 `1798786217258` → `1798786232264`（15006 ms）。重连与热唤醒回执中的启动器会话摘要均为 `25e7a72645ac66e4b83abe25222be0850400469f51e75038435f6fb32af99f54`。
+- 生产任务 `task_s45ca261bacf4bd258663c023a503b1b5`：`#501` 批准、`#502` 定向路由、`#503` 唯一启动、`#515` Release 构建 0.57 s、`#516` Cargo 退出码 0。仅有 `sum_squares` 未使用警告。自动休眠 `changed=true`，同一启动器回到 `standby`，复取前后保持待命，Hub 另查 `offline / standby / warm`。
+- 两次取回 ELF 逐字节相同、架构与标记正确，425440 B，SHA-256 `9d8f72b1581c131b1e9c5dc41651c5679a8956f126785c6c5b8a91ca4866b0d7`。两份事件日志 SHA-256 均为 `4f45ea6d0355226061baac8bc7a88db10f3bf0c93657acc672f14ad91a18dc85`。未运行产物。虽与上次 ELF 摘要相同，本次使用独立目录 `orch-out-c7ca8850c7cbfe46bcefeaa1d22e9d7a`，旧任务不能替代本轮原件核对。
+
+原云会话收尾时独立报告，本轮仅新增 `orch-out-c7ca8850c7cbfe46bcefeaa1d22e9d7a/release/orch-cloud-probe`，大小与 SHA-256 和两次下载完全一致。前台启动器按 480 秒时限退出（124，不是编译退出码），设备锁释放、原状态文件保留。环境标识相同，厂商 VM 启动代次和暂停恢复状态未知。**Codex Cloud 原机严格热唤醒通过，未取得厂商开机证明。**
+
+#### Muse 原机重连与严格热唤醒通过（2027-01-01，北京时间）
+
+原「Muse Secure VM 云端编译测试」旁聊本轮离线预检返回 Linux x86_64，`319f72` 原目录与非链接普通状态文件仍在、设备目录锁空闲、`rustc 1.101.0` 可用，保留的启动器 SHA-256 `6616f6c1b38bf6f42b8b6eb4707b8ceb7540e5593193fc953371c54e16d8bc43`。未读凭据内容。厂商未提供本轮 VM 启动或恢复状态；不能由原目录仍在推断冷启动。
+
+个人工作区仅为 `319f72` 增加临时生命周期权限。原旁聊复用已校验的启动器与缓存节点，限时 720 秒前台重连。`watch-reconnect` 离线基线 `1798786899768`，心跳 `1798786910253` → `1798786925251`，`ready`、`vendor: null`。Muse 对原 Hub 的外联逐次提示，仅按次放行，未授予站点永久权限。首个 `sleep` 在 `control_lost` 时被本地拒绝，恢复控制轮询后才成功进入 `standby`、`changed=true`。
+
+- 从待命审核并运行 `verify-cloud.cjs --lifecycle --rustc`，仅发送 `main.rs` 51 B，源摘要 `454a3f1d3f57e8b37ddc8cad1a5ab970efb5e2d660a1cc6013ec6847d96d1e66`，仅限原机、不重派，估价未知。`warm` 到 `ready`、`changed=true`，心跳 `1798787022706` → `1798787037711`（15005 ms）。启动器会话摘要从原机重连到验收始终为 `590f8ae7ea40bf3e224292645fd89b5ef98aba24e6c9bbf19c370b8e57269f37`。
+- 生产任务 `task_s7737730d751902f96514e323ff584f65`：`#518` 批准、`#519` 定向路由、`#520` 唯一启动、`#522` rustc 退出码 0。自动休眠 `changed=true`，复取前后均为同一启动器 `standby`。两份 x86-64 ELF 标记正确、逐字节相同，日志 SHA-256 均为 `e2435005f0a05579308f70cc55c0983b33b09d6975c5269cd34a711f94c8aa6f`。
+- 原机独立报告本轮新文件 `build-30b236a57cdeaae0f70193d4f12369f1` 为 4607112 B，SHA-256 `07c971a38e57068f3c64087b0c7d4f52d47024e978e5f646a3e6c662fcd7c4a0`，与两次取回一致。未运行产物。复取后另查 Hub 为 `offline / reconnect_original`；退出临时 CLI 授权后本机 `saved: false`。收尾拒绝额外空闲外联，原机报告控制连接中断、需要设备授权，前台启动器 `END=1`（不是编译退出码），目录锁释放、状态文件保留，未重试。
+
+**本轮结论：** 三台原机严格热唤醒、单次编译、自动休眠和待命复取均通过。Muse 的外联审批有人参与，不是无人值守网络验收。厂商侧仅 Antigravity 实测了原环境从暂停手动恢复；Codex、Muse 只证明原设备重连。三家均未获得能核验原实例、操作号与启动代次的厂商自动冷启动回执。未配置对应私有服务时保持 `manual_required`，不可将 Docker 结果、线程续接或 Hub 离线算作厂商开机。
+
+**无人值守接入复核（2027-01-01）：** 本机固定版 `codex 0.155.1` 未提供 `exec --cloud resume`，桌面内置 CLI 的云线程续接也不是 VM 电源回执。[OpenAI sandbox lifecycle](https://developers.openai.com/api/docs/guides/agents-api/environments/lifecycle) 的自行管理计算示例针对 `self_hosted`，并不授予现有 Codex Cloud 线程的主机控制权。[Antigravity Remote Agents](https://antigravity.google/docs/remote-agents/) 的新会话会分配新环境，原会话的 `Resume environment` 与可查询启动代次的条件启动是不同能力。[Muse Network](https://muse.ai/blog/how-we-built-muse-network) 描述的对端唤醒也不提供本项目所需的实例控制合同。当前未发现可对三台原机执行上述操作的受信生产绑定，未把会话 ID 当实例 ID，未切换到其他云资源。
+
+### 路线 B：原会话自动续接
+
+适用范围是**设备已离线、原云会话仍可访问、原 HOME 和已配对状态仍在**。不是 `warm`，也不修改 `cold-start` 的厂商电源证明。依赖有效的 Hub 计算登录和能访问原会话的宿主；不创建新环境、不自动登录、不代批外联、不重配设备。前台验收窗口为 210 秒，不适合长编译。
+
+所有者在 Windows 的 `%LOCALAPPDATA%/OrchCompute/sessions/bindings.json` 或 Unix 的 `~/.orch-compute/sessions/bindings.json` 登记私有 JSON 数组，目录和文件仅本人可访问（Unix `0700` / `0600`）。每项字段：`origin`（规范 HTTPS Hub 源）、`workspace`（64 位小写十六进制）、`node_id`（完整设备编号）、`thread`（原会话小写 UUID）、`binary` 与 `launcher`（原机缓存节点和启动器的 SHA-256）。不得写入密钥、可执行命令或登录 URL。设备和会话均须唯一；Antigravity 项目取自设备编号。不要从聊天回复或工程文件自动登记绑定。
+
+- `orch compute resume-session --pin ID` 只读预检。加 `--handoff` 后，stderr 一次性发出含私有地址、随机编号、截止时间和限定指令的 JSON，供受信代理在两分钟内交接；不要转发日志。仓库技能 `.agents/skills/orch-session-resume/SKILL.md` 描述实际投递流程。**单独运行 CLI 不会操作厂商**。stdout 的 `delivery: unverified` 表示须另核受理与原会话回执，不能只凭心跳判定发送成功。
+- 嵌入式宿主用 `await createClient(transport,{sessionHost}).resumeSession(pin)`。`sessionHost.originalPage(url,signal)` 须返回独占的、已登录原会话的 Playwright Page，不得兜底新会话。网页适配器按英文可访问名称检查地址、草稿、忙碌及审批；仅在原 Antigravity 明示暂停时可点击一次 `Resume environment`。Codex 由宿主提供 `readThread(args,signal)` 和 `sendMessageToThread(args,signal)`，对应桌面端同名工具的结构化返回；仅续接 `durable` 空闲原线程，沿用模型。宿主须落实用户授权和取消。仅在获得发送回执并观察原机两次心跳后返回 `delivery: accepted`；不等于厂商电源证明。
+- 同一私有目录以 Hub、工作区、原设备和离线前最后心跳的摘要排他创建 `.claim`，不跨电脑互斥。未确认或超时不自动解除、不换目标、不重发。核对原回执和用户授权后，只观察已有请求使用 `compute watch-reconnect --pin ID`。新心跳之后再次离线属于新一轮。观察总时限 300 秒，要求同一托管启动器、非零容量、定向可调度、两次递增有效心跳且估价未变。`vendor: null` 表示没有厂商开机证据。
+
+- 若**原会话最终回执已确认同编号进程退出、锁释放、状态保留**，阻塞已处理且用户授权复测，可在原 300 秒观察窗口结束后执行 `orch compute resume-session --pin ID --handoff --after-exit <原编号>`。这是操作者对退出的确认，CLI 不会从超时推断退出。仅接受当前离线基线原 `.claim` 的编号，另以 `.after-exit.claim` 排他登记一次新交接；两条记录均保留，不自动重试，不适用于 SDK 自动投递。
+
+#### 独立调度器与编译触发
+
+`scheduler serve` 是独立 Node 22 进程，不依赖提交终端或对话轮次。一次仅运行一个实例，串行处理，最多 16 条等待。**不是开机服务**，主机重启需重新启动；不扫描项目、不从网页自动接受任务、不接收外部 HTTP。旧的 `compute build` 不会隐式唤醒厂商。首次配置：
+
+1. 准备好上述绑定和仅本人可写的授权目录。Windows 下预建 `%LOCALAPPDATA%\OrchCompute\scheduler`，关闭该目录的 ACL 继承，仅保留当前用户、SYSTEM、Administrators。`edge-host.ps1 -Check` 只读检查，不注册。Unix 使用 `~/.orch-compute/scheduler`，权限 `0700`。使用个人工作区的标准 `orch login https://<hub>`；仅在明确授权后使用 `--renew-for 1d` 等可续期授权。不要使用 `--lifecycle`、直连或 `ORCH_COMPUTE_SESSION`。
+2. `node apps/orch-cli/compute/pack.mjs <私有目录下的新版本目录>`，下文 `orch` 表示 `node <版本目录>/apps/orch-cli/compute/orch.cjs`。在独立终端执行 `orch scheduler serve`，另一个终端执行 `orch scheduler status`。`running` 仅表示本机服务运行，不证明已授权或已连接到云端。
+3. Windows Edge：经授权后在目标登录配置加载版本目录的 `apps/orch-cli/compute/extension`，核实扩展 ID，从该版本目录执行 `powershell.exe -NoProfile -File apps/orch-cli/compute/edge-host.ps1 -ExtensionId <ID>`。只注册当前用户的 `com.yamiyu.orch`，仅允许该扩展；已存在时拒绝覆盖。保持 Edge 运行，连接断开后扩展每分钟尝试重连本机服务，不重投云请求。确认 `edge: true`。扩展具有 `antigravity.google.com` 和 `muse.ai` 的页面读写能力；程序只匹配本地绑定的原地址，核实设备历史和空草稿，最多点一次恢复及发送。登录失效、多个同一会话标签或外联审批需人工处理。停用时在 Edge 禁用扩展，并停止调度器；不会自动清理登记、登录或历史。
+   扩展 0.2.0 需要同步更新原生宿主 `edge-native.cjs` 和调度器；原目录升级后在 Edge 重新加载扩展。`edge: true` 只表示管道连接，须再见 `edgeProtocol: 2`。`orch scheduler inspect ID` 只检查原页面（缺页时会新开不抢焦点的窗口），不填草稿、不点击恢复或发送、不占用离线基线。`duplicate` / `frozen` / `not_loaded` / `busy` / `draft` / `controls` 分别表示标签重复、冻结或丢弃、地址或历史未就绪、忙碌或审批、已有草稿、控件不可用。预检失败可在处理原因后再次检查。
+4. Codex Cloud：通过受信宿主进程 `require('./scheduler.cjs').serve({sessionHost})` 提供上述 `readThread` 和 `sendMessageToThread`，替代裸 `scheduler serve`。裸进程不继承聊天工具，`durable: false` 时拒绝离线 Codex 任务，不创建新任务代替原线程。`edge` / `durable` 不是厂商受理回执。`scheduler inspect ID` 对 Codex 仅读取原线程元数据，检查 `durable`、线程编号、类型和 `idle`。独立任务在占位前做同样检查，发送前再次复核；受理后在 `receipt.turnId` 保留原轮次。预检失败不占位，发送阶段的失败仍不可重放。
+
+```powershell
+# 仓库根目录；$pin 必须是完整原机编号。只读预览，确认文件清单、摘要、价格及命令。
+node apps/orch-cli/compute/orch.cjs compute plan apps/orch-cli/compute/probe --on-demand --pin $pin --release
+# 由提交者或已有获准的构建系统传递本次指纹，不在调度器中盲批新计划。
+$env:ORCH_COMPUTE_APPROVAL = '<已核准的 approval>'
+node apps/orch-cli/compute/orch.cjs compute build apps/orch-cli/compute/probe --on-demand --pin $pin --release --auto
+node apps/orch-cli/compute/orch.cjs scheduler status <key>
+```
+
+仅支持单台托管 Linux x86_64 CPU 编译机，`offline` 时按需投递，`ready` 时复核在线会话后直接编译，`standby` 仍走热唤醒。指纹有效期最长 30 分钟，绑定私有清单、源码、参数、固定设备、估价与离线心跳或在线启动器。投递前检查宿主，发送不明后禁止重投。双心跳后重算计划，校验原启动器、报价和源码后才允许上传，固定原机、禁重派。`queued` 不是已完成；保留 `key`，读 `status.json` 中的 `ids` 和 `report`。默认输出到本机该编号私有目录，`--out` 只接受已有本机目录。成功须同一任务唯一启动、退出 0，复取两个目录的产物和事件逐字节一致；上述 51 B 探针还核对 x86-64 ELF 与标记，不执行产物。`orch scheduler stop` 排空已接收请求再退出。异常退出不自动重放落盘请求；旧的非终态记录按未确认处理，凭原编号核对。
+
+扩展 0.2.0 在 `checking` 阶段先接收**不含指令**的页面检查，通过后调度器再次读取离线基线并独占登记，再用不同编号投递。`sending` 起不得凭超时或历史中没看到消息推定未发送。受理后立即持久化 `observing` 与 `receipt`，即使之后心跳超时也保留受理事实。`ready` 才表示已确认双心跳。
+
+**独立验收状态（2027-01-01，北京时间）：未通过。** Windows 独立进程已接入真实 Edge 原生消息宿主，生产 Hub 三台原机均从离线开始。下列是 `--on-demand` 独立试验，不能用代理辅助结果替代。
+
+| 原设备 | 实际证据 |
+| --- | --- |
+| Antigravity `4531ef` | 16:30 请求 `11420740fe31c47cab0a3d10597a2d66`，编号 `c25ee5b6-6e13-469f-a71f-4fb0901cb5d7`。0.1.0 扩展打开了原项目后台页，但未确认受理。检查时页面仍在加载，稍后历史有原设备、无本次编号，草稿为空。心跳仍是 `1798789525879`。 |
+| Muse `319f72` | 请求 `a7a7a78329f6df56d105ea321b585b85`，编号 `66242b56-3924-49ae-8e51-22696e02fbc1`。0.1.0 投递超时，原旁聊历史未见本次编号；心跳仍是 `1798790298225`。 |
+| Codex `616be9` | 原线程在桌面 `durable` 宿主空闲。独立进程 `durable: false`；本机 `codex-cli 0.155.1` 的 `app-server` 对相同 ID 执行 `thread/read` 返回 `thread not loaded`。只读计划通过，未投递。 |
+
+前两项均为 `unconfirmed`，保留 `.claim`，未重投；三台均未上传源码或创建编译任务。0.2.0 的页面检查、队列投递、双心跳、编译和复取已有本地模拟覆盖，原生消息子进程及管道为真实进程通信。仍需另验真实恢复与构建。
+
+**16:40–16:44 复核：** 重新加载 0.2.0 后实测 `edgeProtocol: 2`。`scheduler inspect` 对 Antigravity 原页面返回 `ready: true, sent: false`，仅表示页面就绪；Muse 返回 `frozen`，未发送。两台原机均未出现新心跳或相应退出回执。`compute plan --on-demand` 与队列执行现在先查当前离线基线的占位，再做页面预检；真正投递前仍排他创建占位。两台生产原机的只读计划均准确返回上表原编号并拒绝重投。重新加载扩展、重启调度器或授权到期均不解除占位。
+
+**16:47–16:51 复核：** 确认无草稿后刷新 Antigravity 原项目，最新可见退出回执为 `ee46c7ed`（退出 124、锁释放、状态保留），属于下方辅助验收，不能作为 `c25ee5b6` 的退出证明。Muse 原标签 `frozen: true, discarded: false`，归另一浏览器会话控制，未解除冻结。桌面工具只读确认 Codex 原线程 `idle`，本机独立进程 `scheduler inspect` 返回 `未配置 durable 原线程宿主`。16:48:40 单次计算授权到期，未续期。本次未发送新指令或提交构建。
+
+**17:06–17:14 生产复核：** 线上 0.5.6 不识别续期码，改用同工作区无直连的标准短期授权（17:27:17 到期）。Antigravity `inspect` 仍为 `ready: true, sent: false`，原项目未见 `c25ee5b6`；Muse 原标签仍为 `frozen`。上表两个请求仍为 `unconfirmed`，心跳与离线占位不变，两次计划均按原编号拒绝重投。Codex 原线程 `idle`，原机离线，51 B 探针计划通过，但独立宿主仍为 `durable: false`。三机均未新建编译任务，独立验收仍为 0/3。
+
+**17:14–17:15 常驻进程换版：** 旧队列空闲排空，进程退出 0；新进程 17:14:14 启动，17:15:14 原生宿主自动重连，`edge: true, edgeProtocol: 2`。未重新加载扩展或重投任务。新版对三台生产原机逐一执行 `scheduler inspect`，依次为 Antigravity 页面就绪且未发送、Muse 冻结、Codex 缺失独立宿主。原请求状态未改变。
+
+**本地续期验收（非生产）：** 旧夹具使用 60 天登录，与生产最长 1 小时不符。改用 30 分钟登录，真实 `workerd` 和 CLI 完成 1 天授权、刷新、并发凭据校验、退出后拒绝访问和续期；模拟时钟另验自然到期、最后一小时、截止和常驻任务中途轮换。尚未在线上签发续授权。
+
+#### 路线 B 代理辅助真实验收（2027-01-01，北京时间）
+
+本轮使用短期计算授权、CLI 单向交接与宿主工具，先 Antigravity，后 Codex 和 Muse。三台均从 `offline` 开始，各向原会话发送一次，未换机、配对或代批。下列实测不是独立 SDK 宿主常驻运行测试。两次成功构建均只发送上述 51 B `main.rs`，指定原机、禁重派，估价未知；各自唯一启动，ELF 标记、架构、两次取回的字节与事件日志一致，未执行产物。
+
+| 原设备 | 原会话回执与 Hub 证据 | 编译与收尾 |
+| --- | --- | --- |
+| Antigravity `4531ef` | `ee46c7ed-b78a-4d74-a643-51d55428f5ec`，原项目消息受理，未点恢复按钮；心跳 `1798789316863` → `1798789331862`，`ready`，启动器摘要 `513e0292307f054e5ced0ba713b2881364b4c2ccb8d6eaff4ef150b132bd9a3e` | `task_s9364c22e6782eb88407dfbd391c18af3`，`#526`，4492608 B，SHA-256 `b439656b279a48ce9e28d1d95d38c3bf9136dc87dc6ef539a1ee9865b75005ec`。启动器限时退出 124，锁释放，状态保留。 |
+| Codex `616be9` | `610325c5-a0b1-4a5c-9b2d-92be4089aefe`，原线程 `turnId=01a2d032-711d-77b6-a7dd-69f3452ab61b`；心跳 `1798789330283` → `1798789345291`，`ready`，启动器摘要 `f1709a6d4d6e412de20d5c7ddaef316e5593d072a82a6db850568f69bfe1061c` | `task_s2dffc8efed5774d52342040ebb7b7f9c`，`#532`，3673232 B，SHA-256 `2e9a3457aee7a5f37a5dce34eea42c578956b767c5b850a8243c38c4f5cbabf9`。启动器限时退出 124，锁释放，状态保留。 |
+| Muse `319f72` | `e21089ea-5d38-4977-a9d6-7e44194b9342`，原旁聊确认预检和启动，报告 WebSocket 超时。页面同时要求共享信息给 `yamiyu.com` 和访问 `orch.yamiyu.com`，前者的永久许可覆盖全部子域。 | 300 秒观察超时，没有确认原机双心跳，未分发探针，**无人值守未通过**。未替用户扩大站点权限。 |
+
+首轮两台通过；三台最终在 Hub 均为 `offline`。不能仅据离线推断 Muse 进程已退出或授权请求已失效。
+
+#### Muse 长期许可后复测（2027-01-01，北京时间）
+
+原旁聊已确认首轮 `e21089ea-5d38-4977-a9d6-7e44194b9342` 限时退出 124、锁释放、状态保留。经用户明确授权，核对 `Access orch.yamiyu.com` 和 `Share info with yamiyu.com` 审批历史均为 `Site always allowed`。使用 `--after-exit`，在原设备、原会话、原离线基线下交接一次新编号 `b3479470-faa5-468c-bc3f-2352f95b59eb`。本次无需点击审批，未再配对或更换环境。
+
+- Hub 心跳从 `1798787232736` 更新到 `1798790104262` → `1798790119267`，同一启动器摘要 `29315f61a7a204d20ff03958d5362dadb7a4c5b3fe74463eb590c33c6d33c835`，`ready`。CLI 单向交接为 `delivery: unverified`，另核对原旁聊同编号最终回执。只读探针预检首次 `fetch failed`，重查成功，未重复提交。
+- 同一 51 B `main.rs`，定向原机，估价未知、禁重派。生产任务 `task_s7a4b3b455d9c2bc46ccfd7077957eab2`：`#536` 批准、`#537` 路由、`#538` 唯一启动、`#540` rustc 退出 0。两次取回 x86-64 ELF，标记正确，4607112 B，SHA-256 `07c971a38e57068f3c64087b0c7d4f52d47024e978e5f646a3e6c662fcd7c4a0`，日志 SHA-256 `1cd3e19cd151f275057772bab4799eb892acd63b5f9f3da6637eae43d58d4a45`；两次文件与日志均逐字节相同，未执行产物。
+- 原旁聊报告已启动，限时退出 124、锁释放、状态保留，同时报告「控制连接中断，210 秒内未重连成功」。Hub 最后控制时间 `1798790294994`、心跳 `1798790298225`，收尾 `offline`、无会话、无待回传，临时计算授权已退出。以 Hub 和任务事件确认本次确实恢复并完成构建，不推定末段断线后再次恢复，也不证明长期稳定。
+
+**代理辅助结论：** 三家均已实测由代理在已登录宿主中续接离线原机、取得双心跳、编译并复取。不是独立常驻服务的生产验收；`vendor: null`，没有从厂商已确认关机状态开机的证明。
 
 ### 自动取回编译产物
 

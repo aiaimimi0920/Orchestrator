@@ -35,8 +35,13 @@ test('Cargo verification plan is pinned, read-only, and does not disclose the la
 });
 
 test('a stale, ambiguous or disconnected node is not recovery evidence',async()=>{
-  for(const rows of [[],[live(),live()],[{...live(),online:false}],[{...live(),last_heartbeat_ms:Date.now()-95000}]])
+  for(const rows of [[],[live(),live()],[{...live(),metrics:{max_concurrency:0}}],[{...live(),online:false}],[{...live(),last_heartbeat_ms:Date.now()-95000}]])
     await assert.rejects(heartbeat({request:async()=>rows},pin),/未连接或心跳已过期/);
+});
+
+test('a heartbeat under a different managed session does not count toward a warm cycle',async()=>{
+  const {transport,options}=museFixture();
+  await assert.rejects(heartbeat(transport,options.pin,'d'.repeat(32)),/心跳期间原启动器已变化/);
 });
 
 function museFixture() {

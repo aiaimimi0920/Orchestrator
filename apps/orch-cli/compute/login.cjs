@@ -17,6 +17,10 @@ function validate(auth) {
   checkOrigin(auth.origin);
   check(auth.scope==='compute' && typeof auth.token==='string' && /^orch_compute_\d{13}\.[\w-]{43}\.[\w-]{43}$/.test(auth.token) &&
     typeof auth.workspace==='string' && /^[0-9a-f]{64}$/.test(auth.workspace) && Number.isSafeInteger(auth.expires),'计算凭据无效');
+  check((auth.refreshToken===undefined && auth.refreshExpires===undefined) ||
+    (!auth.lifecycle && typeof auth.refreshToken==='string' && /^orch_refresh_\d{13}\.[\w-]{43}\.[\w-]{43}$/.test(auth.refreshToken) &&
+      auth.refreshToken.split('.').slice(0,2).join('.')===auth.token.replace('orch_compute_','orch_refresh_').split('.').slice(0,2).join('.') &&
+      Number.isSafeInteger(auth.refreshExpires) && auth.refreshExpires>=auth.expires),'计算续授权凭据无效');
 }
 async function rpc(origin,path,{token,body,signal}={}) {
   const timeout=AbortSignal.timeout(30000);
@@ -75,40 +79,64 @@ async function vault() {
     await fs.rename(tmp,path);
   }};
 }
-async function login(origin,notify,signal,lifecycle) {
+const renewals=new Map([['1d',86400],['7d',604800],['30d',2592000]]);
+async function login(origin,notify,signal,lifecycle,renewFor) {
   checkOrigin(origin);
   check(lifecycle===undefined || provider(lifecycle),'请指定完整云编译设备编号');
+  check(renewFor===undefined || (renewals.has(renewFor) && !lifecycle),'续授权期限无效，且不能附加设备生命周期权限');
+  const rememberSecs=renewFor?renewals.get(renewFor):0;
   const proof=randomBytes(32).toString('base64url'),until=Date.now()+300000;
-  const prefix=lifecycle?`orch-life:${lifecycle}`:'orch-cli';
-  const code=until+'.'+createHash('sha256').update(`${prefix}:${origin}:${until}:${proof}`).digest('base64url');
-  notify({url:origin+'/#settings',code:lifecycle?`life.${code}.${lifecycle}`:code});
+  const prefix=lifecycle?`orch-life:${lifecycle}`:rememberSecs?`orch-cli:${rememberSecs}`:'orch-cli';
+  const challenge=until+'.'+createHash('sha256').update(`${prefix}:${origin}:${until}:${proof}`).digest('base64url');
+  const code=lifecycle?`life.${challenge}.${lifecycle}`:rememberSecs?`renew.${rememberSecs}.${challenge}`:challenge;
+  notify({url:origin+'/#settings',code});
   while(Date.now()<until) {
-    const r=await rpc(origin,'/exchange',{body:{proof,until,lifecycle},signal});
+    const r=await rpc(origin,'/exchange',{body:{proof,until,lifecycle,remember_secs:rememberSecs},signal});
     if(r.pending===true) {await delay(3000,null,{signal});continue;}
     check(r.lifecycle===lifecycle,'授权设备不匹配');
     const auth={origin,token:r.token,workspace:r.workspace,expires:r.expires,scope:r.scope,...(lifecycle?{lifecycle}:{})};
+    if(rememberSecs) {
+      check(r.direct!==true && r.refresh_expires>r.expires && r.refresh_expires<=Date.now()+rememberSecs*1000 &&
+        r.expires<=Date.now()+3600000,'计算续授权期限或权限不匹配');
+      Object.assign(auth,{refreshToken:r.refresh_token,refreshExpires:r.refresh_expires});
+    }
     validate(auth);
-    check(auth.token.startsWith('orch_compute_'+code+'.') && auth.expires>Date.now(),'授权回执不匹配');
+    check(auth.token.startsWith('orch_compute_'+challenge+'.') && auth.expires>Date.now(),'授权回执不匹配');
     return auth;
   }
   throw Error('授权码已过期');
 }
-async function manage(action,origin,lifecycle) {
+async function refresh(auth,signal) {
+  validate(auth);
+  check(auth.refreshToken && auth.refreshExpires>Date.now(),'计算授权过期，请执行 orch login');
+  const r=await rpc(auth.origin,'/refresh',{token:auth.refreshToken,body:{},signal});
+  check(r.scope==='compute' && r.direct!==true && r.lifecycle===undefined && r.workspace===auth.workspace && r.refresh_expires===auth.refreshExpires &&
+    r.expires>Date.now() && r.expires<=Math.min(Date.now()+3600000,auth.refreshExpires) &&
+    r.token.startsWith(auth.token.slice(0,auth.token.lastIndexOf('.')+1)) &&
+    r.refresh_token===auth.refreshToken && Number.isSafeInteger(r.refresh_count) && r.refresh_count>0 &&
+    Number.isSafeInteger(r.last_refresh_ms),
+    '计算续授权回执无效');
+  const updated={...auth,token:r.token,expires:r.expires,refreshCount:r.refresh_count,lastRefreshAt:r.last_refresh_ms};
+  console.error(`计算授权已续期 · 第 ${r.refresh_count} 次 · ${new Date(r.last_refresh_ms).toISOString()}`);
+  validate(updated);return updated;
+}
+async function manage(action,origin,lifecycle,renewFor) {
   const store=await vault(),old=await store.read();
   if(action==='logout') {
-    if(old && old.expires>Date.now()) {
-      const r=await rpc(old.origin,'/logout',{token:old.token,body:{}});
+    if(old && (old.expires>Date.now() || old.refreshExpires>Date.now())) {
+      const r=await rpc(old.origin,'/logout',{token:old.refreshExpires>Date.now()?old.refreshToken:old.token,body:{}});
       check(r.revoked===true,'撤销未确认');
     }
     if(old) await store.write(null);
     console.log('已退出计算授权');return;
   }
   check(!old || old.expires<=Date.now(),'已有计算授权，请先执行 orch logout');
+  check(!old?.refreshToken || old.refreshExpires<=Date.now(),'已有有限续授权，请先执行 orch logout');
   const auth=await login(origin,({url,code})=>{
     if(lifecycle) console.error(`热唤醒 / 休眠 · ${lifecycle} · 核对码尾 ${code.slice(54,62)}`);
     console.error(`打开 ${url} → CLI 授权（5 分钟内）\n${code}`);
-  },undefined,lifecycle);
+  },undefined,lifecycle,renewFor);
   await store.write(auth);
-  console.log(`已授权 ${origin} · 工作区 ${auth.workspace} · 到期 ${new Date(auth.expires).toISOString()}`);
+  console.log(`已授权 ${origin} · 工作区 ${auth.workspace} · 到期 ${new Date(auth.expires).toISOString()}${auth.refreshExpires?` · 自动续授权至 ${new Date(auth.refreshExpires).toISOString()}`:''}`);
 }
-module.exports={connectCompute,login,manage,vault};
+module.exports={connectCompute,login,manage,refresh,vault};

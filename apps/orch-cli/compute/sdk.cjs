@@ -1,13 +1,15 @@
 'use strict';
 const {randomBytes}=require('node:crypto');
 const {mkdir}=require('node:fs/promises');
-const {resolve,join}=require('node:path');
+const {resolve,join,dirname}=require('node:path');
 const {setTimeout:delay}=require('node:timers/promises');
 const {isDeepStrictEqual:equal}=require('node:util');
 const {computeCandidates,planCompute}=require('../../web/src/compute-plan.cjs');
 const {projectCommand,distributeProject}=require('../../web/src/cloud-projects.js');
 const {sha,check,taskId,connect,project,download,save}=require('./io.cjs');
 const {describe,provider,snapshot,requirePower,powerController}=require('./lifecycle.cjs');
+const {checkpoint,readCheckpoint,claimSleep}=require('./finish.cjs');
+const {coldWake,coldController}=require('./cold-wake.cjs');
 
 const hex=()=>randomBytes(16).toString('hex');
 const identifier=/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
@@ -27,15 +29,16 @@ async function readInventory(request) {
   return {nodes,cloud:builds.cloud_nodes,control:rows};
 }
 
-function createClient({origin,workspace,request,signal,direct,lifecycle}) {
+function createClient({origin,workspace,request,signal,direct,lifecycle},{coldAdapter,sessionHost}={}) {
   check(typeof request==='function' && typeof origin==='string' && /^[a-f0-9]{64}$/.test(workspace),'需要工作区和已认证传输');
   const control=body=>request('/v1/cloud-control',body);
   const inventory=()=>readInventory(request);
   const power=powerController({inventory,control,signal,lifecycle});
+  const cold=coldController({origin,workspace,inventory,signal},coldAdapter);
   // No wake, upload, approval or control secrets. Report paired hardware, not vendor presets.
   async function cloudStatus() {
     const inv=await inventory(),now=Date.now();
-    const groups=['codex_cloud','antigravity_remote','muse_vm'].map(provider=>({provider,devices:[]}));
+    const groups=['codex_cloud','antigravity_remote','muse_vm'].map(provider=>({provider,coldWake:coldWake(provider),devices:[]}));
     const eligible=computeCandidates(inv,{project:'build',scope:'cloud',os:'linux',tags:['cpu','rustc']},now);
     for(const row of inv.cloud) {
       const id=row.node_id;
@@ -50,12 +53,13 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
       const rustProbeBlocker=!joined || status!=='ready'?status:role==='evaluator'?'evaluator':
         !n.tags?.some(t=>t.toLowerCase()==='rustc')?'rustc_missing':!candidate?'capacity_or_policy':
         !managed(candidate)?'launcher_session':queued(inv)>=8?'output_queue':null;
-      const powerState=describe(n,row,inv.control.find(r=>r.id===id),lifecycle);
-      groups.find(g=>g.provider===name).devices.push({node_id:id,status,joined,role,rustProbeReady:!rustProbeBlocker,rustProbeBlocker,lifecycle:powerState});
+      const ctl=inv.control.find(r=>r.id===id),powerState=describe(n,row,ctl,lifecycle);
+      const recovery=role==='evaluator'?'unsupported':cold.registered(id)?'private_adapter':ctl?.resumable?'hub_owner':'manual_required';
+      groups.find(g=>g.provider===name).devices.push({node_id:id,status,joined,role,rustProbeReady:!rustProbeBlocker,rustProbeBlocker,lifecycle:powerState,recovery});
     }
     return groups;
   }
-  async function prepare(dir,opts,approval,afterWake=false) {
+  async function prepare(dir,opts,approval,afterWake=false,demand) {
     const {wake=false,sleepAfter=false,requireStandby=false}=opts;
     check(typeof wake==='boolean' && typeof sleepAfter==='boolean' && typeof requireStandby==='boolean' &&
       (!requireStandby || wake),'生命周期参数无效');
@@ -90,19 +94,36 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
     const standby=wake && powerState.state==='standby';
     if(requireStandby && !afterWake) check(standby,'验收须从原机待命开始，未分发');
     if(powerState) check(standby || powerState.state==='ready',`原节点不可用：${powerState.state}，未请求厂商恢复`);
+    const key=demand?.key??approval?.split('.')[0]??hex(),expires=demand?.expires??(approval?Number(approval.split('.')[1]):Date.now()+1800000);
+    check(/^[a-f0-9]{32}$/.test(key) && Number.isSafeInteger(expires) && expires>Date.now() && expires<=Date.now()+1800000,'审批计划失效');
+    function specification(pkg) {
+      const name=cargo?(pkg||binary):'build-'+key;
+      const args=cargo?[...base.slice(0,-1),'orch-out-'+key,'--bin',name,...(release?['--release']:[]),...(pkg?['--package',pkg]:[])]:
+        [...base.slice(0,-2),...(release?[command==='rustc'?'-O':'-O2']:[]),'-o',name];
+      return {name,title:`${command} · ${name}`,command,args};
+    }
+    if(demand?.preview) {
+      const {state,n,r}=snapshot(inv,pin);
+      check((state==='offline'?r.mode==='offline' && !r.session && !r.standbySession && n.online===false &&
+        Number.isSafeInteger(n.last_heartbeat_ms) && n.last_heartbeat_ms>0 && n.last_heartbeat_ms<=Date.now():
+        state==='ready' && typeof r.session==='string' && /^[a-f0-9]{32}$/.test(r.session)) &&
+        !r.intent && !r.outputs?.some(o=>o.state==='pending') && (r.minutes==null || r.minutes>=10) &&
+        (!cargo || r.extended) && (!large || r.large) && (!stream || r.stream) &&
+        n.os===os && tags.every(t=>n.tags.some(v=>v.toLowerCase()===t)) && (budget==null || (r.cents!=null && r.cents<=budget)),
+        '原机状态、工具链或预算不满足按需编译');
+      return {origin,workspace,root,key,expires,digest:source.digest,bytes:source.total,files:source.files.map(([p])=>p),
+        budget:budget??null,pin,os,tags,...specification(null),state,cents:r.cents??null,
+        ...(state==='offline'?{heartbeat:n.last_heartbeat_ms}:{launcherHash:sha(r.session)})};
+    }
     const candidates=computeCandidates(inv,admission,Date.now(),standby?'standby':'online');
     if(standby) for(const c of candidates) c.session=powerState.session;
     const matches=candidates.filter(c=>managed(c) &&
       inv.control.some(r=>r.id===c.n.node_id && (!cargo || r.extended) && (!large || r.large) && (!stream || r.stream))).slice(0,names.length);
     check(matches.length===names.length && new Set(matches.map(c=>c.n.node_id)).size===names.length,'在线设备不足，请检查架构、工具链、预算和启动器版本');
     matches.sort((a,b)=>a.n.node_id.localeCompare(b.n.node_id));
-    const key=approval?.split('.')[0]??hex(),expires=approval?Number(approval.split('.')[1]):Date.now()+1800000;
-    check(/^[a-f0-9]{32}$/.test(key) && Number.isSafeInteger(expires) && expires>Date.now() && expires<=Date.now()+1800000,'审批计划失效');
     const targets=matches.map(({n,session,price},i)=>{
-      const pkg=names[i],name=cargo?(pkg||binary):'build-'+key;
-      const args=cargo?[...base.slice(0,-1),'orch-out-'+key,'--bin',name,...(release?['--release']:[]),...(pkg?['--package',pkg]:[])]:
-        [...base.slice(0,-2),...(release?[command==='rustc'?'-O':'-O2']:[]),'-o',name];
-      const task=planCompute(inv,{...need,pin:n.node_id,wait:standby},{title:`${command} · ${name}`,command,args});
+      const {name,...spec}=specification(names[i]);
+      const task=planCompute(inv,{...need,pin:n.node_id,wait:standby},spec);
       return {node_id:n.node_id,session,cents:Number.isFinite(price)?price:null,name,task};
     });
     const plan={origin,workspace,root,key,expires,digest:source.digest,bytes:source.total,files:source.files.map(([p])=>p),budget:budget??null,targets};
@@ -128,7 +149,7 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
     const {key,targets}=plan,multi=targets.length>1,kind=multi?'workflow':'task';
     const input=multi?{workflow_name:'Cargo · '+key,steps:targets.map(({task},i)=>({step_key:'pkg'+i,after_steps:[],task}))}:targets[0].task;
     const path=`/v1/${kind}-submissions`;
-    progress({key,kind});
+    await progress({key,kind});
     let r;
     try {r=await request(path,{action:'submit',key,[kind]:input});}
     catch {
@@ -145,7 +166,7 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
       check(multi?t.workflow_id===w.workflow_id && t.task_id.startsWith('task_w'):!t.workflow_id && t.task_id.startsWith('task_s'),'任务归属不匹配');
       return t.task_id;
     });
-    check(new Set(ids).size===ids.length,'任务编号重复');progress({key,ids});return ids;
+    check(new Set(ids).size===ids.length,'任务编号重复');await progress({key,ids});return ids;
   }
   async function build(dir,opts={}) {
     const {approval,send=false,out='orch-artifacts',progress=()=>{}}=opts;
@@ -155,6 +176,10 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
     const {plan,need,source}=prepared;
     const {key,targets}=plan,folder=resolve(out,key);
     await mkdir(resolve(out),{recursive:true,mode:0o700});await mkdir(folder,{mode:0o700});
+    if(opts.background) {
+      check(plan.lifecycle?.sleepAfter && targets.length===1,'后台收尾需要固定单节点');
+      await opts.background.launch(folder);
+    }
     if(prepared.standby) {
       const wake=await power('warm',opts.pin,targets[0]);
       if(plan.lifecycle.requireStandby) check(wake.changed,'原节点已被其他操作唤醒，未分发');
@@ -173,6 +198,7 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
     const refs=ids.map((task,i)=>({task,node_id:targets[i].node_id}));
     const registrations=await Promise.all(refs.map(ref=>control({action:'collect',...ref})));
     check(registrations.every(r=>r?.pending===true || r?.hash),'产物登记未确认，请核对原任务');
+    const record=plan.lifecycle?.sleepAfter && await checkpoint(folder,{origin,workspace,key,digest:plan.digest,ref:refs[0],target:targets[0],background:opts.background?.binding});
     if(approval) {
       const pending=await Promise.all(ids.map(id=>request(idPath(id))));
       pending.forEach((t,i)=>{
@@ -185,16 +211,46 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
         check(t.task_id===id && t.state!=='awaiting_approval','审批未确认，请核对原任务');
       }));
     }
-    const report=await results({key,folder,refs,targets,receipts,digest:plan.digest});
-    if(plan.lifecycle?.sleepAfter) {
-      if(!report.ok) report.lifecycle={state:'skipped',reason:'编译或回传未确认，请核对原任务'};
-      else {
-        try {report.lifecycle=await power('sleep',opts.pin,targets[0]);}
-        catch(e) {report.lifecycle={state:'unconfirmed',reason:e.message};}
-      }
-      await save(join(folder,'lifecycle.json'),JSON.stringify(report.lifecycle,null,2)+'\n');
-    }
+    if(opts.background) return opts.background.wait(folder);
+    const report=await results({key,folder,refs,targets,receipts,digest:plan.digest,retryReads:!!record || opts.retryReads===true});
+    if(record) await finishSleep(report,record,folder);
     return report;
+  }
+  async function finishSleep(report,record,original) {
+    if(!report.ok) report.lifecycle={state:'skipped',reason:'编译或回传未确认，请核对原任务'};
+    else {
+      try {report.lifecycle=await power('sleep',record.node_id,{sessionHash:record.sessionHash,beforeSleep:()=>claimSleep(original)});}
+      catch(e) {report.lifecycle={state:'unconfirmed',reason:e.message};}
+    }
+    await save(join(report.folder,'lifecycle.json'),JSON.stringify(report.lifecycle,null,2)+'\n');
+  }
+  async function finish(path,{out}={}) {
+    const {folder:original,record}=await readCheckpoint(path,{origin,workspace});
+    check(!record.background,'请用 CLI 续接后台收尾');
+    const {task,node_id,name,digest}=record;
+    requirePower(node_id,lifecycle);
+    const key=hex(),root=resolve(out??dirname(original)),folder=join(root,key);
+    await mkdir(root,{recursive:true,mode:0o700});await mkdir(folder,{mode:0o700});
+    const report=await results({key,folder,refs:[{task,node_id}],targets:[{node_id,name}],digest,retryReads:true});
+    await finishSleep(report,record,original);
+    return report;
+  }
+  async function finishOutput(record,folder) {
+    const {key,task,node_id,name,digest}=record;
+    requirePower(node_id,lifecycle);
+    return results({key,folder,refs:[{task,node_id}],targets:[{node_id,name}],digest,once:true});
+  }
+  async function finishPower(record,statusOnly,beforeSleep) {
+    requirePower(record.node_id,lifecycle);
+    const current=snapshot(await inventory(),record.node_id);
+    if(['reauth','reclaimed'].includes(current.state)) throw Error(current.state);
+    if (typeof current.session!=='string' || !/^[a-f0-9]{32}$/.test(current.session)) throw Error('launcher_unavailable');
+    check(sha(current.session)===record.sessionHash,'launcher_changed');
+    if(current.state==='standby') return true;
+    if(statusOnly || current.state!=='ready' || current.r.intent || current.n.metrics?.active_tasks!==0 ||
+      current.r.outputs?.some(o=>o.state==='pending')) return false;
+    const next=await power('sleep',record.node_id,{sessionHash:record.sessionHash,beforeSleep});
+    return next.state==='standby';
   }
   // Resume only the result side. Never submit, approve or enqueue a new upload.
   async function fetchResults(ids,{out='orch-artifacts'}={}) {
@@ -211,14 +267,22 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
     await mkdir(resolve(out),{recursive:true,mode:0o700});await mkdir(folder,{mode:0o700});
     return results({key,folder,refs,targets});
   }
-  async function results({key,folder,refs,targets,receipts,digest}) {
+  async function results({key,folder,refs,targets,receipts,digest,retryReads=false,once=false}) {
+    const read=async run=>{
+      try {return await run();}
+      catch(e) {
+        if(!retryReads || !(e.name==='TimeoutError' || e.message==='fetch failed' || /^Hub HTTP (408|502|503|504)$/.test(e.message))) throw e;
+        await delay(250,null,{signal});
+        return run();
+      }
+    };
     const completed=[];
     const jobs=await Promise.allSettled(refs.map(async(ref,i)=>{
       const {task:id,node_id}=ref,path=idPath(id),{name,task}=targets[i];
       const end=Date.now()+1200000;
       while(Date.now()<end) {
         signal?.throwIfAborted();
-        const t=await request(path);
+        const t=await read(()=>request(path));
         if(task) checkTask(t,task);
         check(t.task_id===id && t.req?.pinned_node_id===node_id && t.req.requires_approval &&
           t.req.payload?.kind==='build_test' && t.req.project_id==='build','任务编号或归属不一致');
@@ -230,21 +294,24 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
             check(t.assigned_node_id===node_id && t.exit_code===0,'设备或退出码不匹配');
             // Keep the verified execution receipt even if fetching the artifact or logs fails.
             completed[i]={task_state:t.state,exit_code:t.exit_code,elapsed_ms:info.elapsed_ms,sent:info.sent};
-            const meta=await control({action:'read',...ref});
-            if(meta.pending===true) {await delay(1500,null,{signal});continue;}
-            artifact=await download(control,ref,name,meta);
+            const meta=await read(()=>control({action:'read',...ref}));
+            if(meta.pending===true) {if(once) throw Error('artifact_pending');await delay(1500,null,{signal});continue;}
+            artifact=await download(body=>read(()=>control(body)),ref,name,meta);
             Object.assign(info,{name,bytes:meta.size,sha256:meta.hash,file:id+'.bin'});
           }
-          const logs=await request(path+'/events?after_seq=0&limit=64&tail=1');
+          const logs=await read(()=>request(path+'/events?after_seq=0&limit=64&tail=1'));
           check(Array.isArray(logs) && logs.length<=64 && logs.every(e=>e.task_id===id && typeof e.message==='string'),'任务日志不匹配');
+          if(once) {signal?.throwIfAborted();await mkdir(folder,{mode:0o700});}
           await save(join(folder,id+'.events.json'),JSON.stringify(logs));
           if(artifact) await save(join(folder,info.file),artifact);
           return info;
         }
+        if(once) throw Error(t.state==='awaiting_approval'?'awaiting_approval':'task_running');
         await delay(1500,null,{signal});
       }
       throw Error('等待超时，任务可能仍在执行');
     }));
+    if(once && jobs[0].status==='rejected') throw jobs[0].reason;
     const tasks=jobs.map((job,i)=>job.status==='fulfilled'?job.value:{id:refs[i].task,node_id:targets[i].node_id,
       state:'unconfirmed',...completed[i],error:job.reason.message});
     const report={key,folder,digest,tasks,ok:tasks.every(t=>t.state==='succeeded')};
@@ -267,6 +334,12 @@ function createClient({origin,workspace,request,signal,direct,lifecycle}) {
     checkTask(r.task,task);
     return {key,id:r.task.task_id,state:r.task.state,url:origin+'/#task/'+r.task.task_id};
   }
-  return {review,build,fetchResults,workspaceBuild,cloudStatus,power:(action,pin)=>power(action,pin)};
+  const demand=require('./demand.cjs').planner({origin,workspace,request,signal},{prepare,build,fetchResults},sessionHost);
+  return {review,build,fetchResults,finish,finishOutput,finishPower,workspaceBuild,cloudStatus,...demand,
+    resumeSession:pin=>{
+      check(sessionHost,'需要已授权的原会话宿主');
+      return require('./session-resume.cjs').run({origin,workspace,request,signal},pin,undefined,sessionHost);
+    },
+    coldStart:cold.coldStart,watchReconnect:cold.watchReconnect,power:(action,pin)=>power(action,pin)};
 }
 module.exports={connect,createClient,computeCandidates,planCompute,readInventory};

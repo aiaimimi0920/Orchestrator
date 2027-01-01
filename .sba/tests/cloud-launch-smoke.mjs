@@ -15,7 +15,9 @@ import {cliBuild} from './cloud-compute-cli.mjs';
 import sdk from '../../apps/orch-cli/compute/sdk.cjs';
 import verify from '../../apps/orch-cli/compute/verify-cloud.cjs';
 import login from '../../apps/orch-cli/compute/login.cjs';
+import {restartFixture} from './cold-lifecycle.mjs';
 
+const cold=process.argv[2]==='--cold-lifecycle';
 const docker=(...args)=>promisify(execFile)('docker',args,{windowsHide:true,encoding:'buffer',maxBuffer:16*1024*1024});
 const port=4898,fixture=await localFixture(port,{cloudNode:true,rehearsal:true});
 const {origin}=fixture,a=new LocalUser(origin),b=new LocalUser(origin),device=new LocalUser(origin);
@@ -67,6 +69,7 @@ class Relay(socketserver.BaseRequestHandler):
      buf=s.recv(65536)
      if not buf: return
      (remote if s is client else client).sendall(buf)
+socketserver.ThreadingTCPServer.allow_reuse_address=True
 server=socketserver.ThreadingTCPServer(('127.0.0.1',4887 if tls else ${port}),Relay)
 print('ready',flush=True)
 server.serve_forever()`;
@@ -76,18 +79,20 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture -addext subj
 export HTTPS_PROXY=http://127.0.0.1:4887 https_proxy=http://127.0.0.1:4887 NO_PROXY= no_proxy= SSL_CERT_FILE=/tmp/fixture.crt CURL_CA_BUNDLE=/tmp/fixture.crt`;
 async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
   const {provider}=p,{node_id,assets}=config;
-  const readOnlyHome=provider==='codex_cloud' && !publicOrigin;
+  const readOnlyHome=provider==='codex_cloud' && !publicOrigin && !cold;
   const endpoint=publicOrigin || (readOnlyHome?origin.replace('http:', 'https:'):origin);
   ui.location.origin=endpoint;
   const cmd=ui.cloudLaunchCommand(endpoint+base,node_id,assets,false,attempt);
   const reconnect=ui.cloudLaunchCommand(endpoint+base,node_id,assets,true);
   const name='orch-fixture-'+randomBytes(6).toString('hex');
-  const cli=['run','--rm','--name',name,'-i','--cap-drop=ALL','--security-opt=no-new-privileges',
+  const boot=`echo 'Orch stage: fixture shell'\n${readOnlyHome?proxySetup:''}\n: > /tmp/relay-ready\npython3 -u -c "${forward}" ${readOnlyHome?'proxy':'direct'} > /tmp/relay-ready &\nfor i in {1..100}; do test -s /tmp/relay-ready && break; sleep .05; done\ntest -s /tmp/relay-ready\n`;
+  const cli=['run',...cold?[]:['--rm'],'--name',name,'-i','--cap-drop=ALL','--security-opt=no-new-privileges',
     ...(readOnlyHome?['--read-only','--tmpfs','/tmp:rw,exec,nosuid,nodev,mode=1777']:[]),
-    '--env','ORCH_NODE_TOKEN=not-a-real-credential','rust:1.98.0-bookworm','bash','-se'];
+    '--env','ORCH_NODE_TOKEN=not-a-real-credential','rust:1.98.0-bookworm','bash',
+    ...cold?['-ec',boot+`if test -e /tmp/paired; then\n${reconnect}\nelse\ntouch /tmp/paired\n${cmd}\nfi`]:['-se']];
   const started=Date.now();
   const child=spawn('docker',cli,{windowsHide:true,stdio:['pipe','pipe','pipe']});
-  const exit=once(child,'exit'); let output='',err='';
+  const exit=once(child,'exit'); let output='',err='',containerId;
   // Emit only fixed markers, never the provider URL, code, tokens or raw child output.
   const stages=new Set(['fixture shell','verifying node','requesting device code','requesting recovery','starting node']);
   child.stdout.on('data',b=>{
@@ -99,11 +104,15 @@ async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
   }); child.stderr.on('data',b=>{err+=b;});
   const live=()=>{if(child.exitCode!==null) throw Error(`launcher exited ${child.exitCode}: ${err.match(/Orch: [\w :;.-]+/)?.[0]||'startup failed'}`);};
   try {
-    child.stdin.end(`echo 'Orch stage: fixture shell'\n${readOnlyHome?proxySetup:''}\npython3 -u -c "${forward}" ${readOnlyHome?'proxy':'direct'} > /tmp/relay-ready &\nfor i in {1..100}; do test -s /tmp/relay-ready && break; sleep .05; done\n${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
+    child.stdin.end(cold?'':boot+`${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
     const code=attempt?/Orch recovery code: ([0-9]{8})/:/Orch device code: ([0-9]{8})/;
     // A cold container and a checksum-verified download (90 s in install)
     // have their own deadlines; the claim has not even started at this point.
     await until('Docker fixture shell',()=>{live();return !stages.has('fixture shell');},120000);
+    if(cold) {
+      const {stdout}=await docker('container','inspect','--format','{{.Id}}',name);
+      const id=stdout.toString().trim();assert.match(id,/^[a-f0-9]{64}$/);containerId=id;
+    }
     await until('launcher bootstrap',()=>{live();return !stages.has('verifying node');});
     const claimStage=attempt?'requesting recovery':'requesting device code';
     await until('verified node download',()=>{live();return !stages.has(claimStage);},tunnel?150000:90000);
@@ -134,25 +143,33 @@ async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
     const control='/v1/cloud-control', act=(action,fields={})=>api(a,control,{action,node_id,...fields});
     const mode=async()=> (await act('status')).find(v=>v.id===node_id)?.mode;
     await until('managed launcher',async()=>{live();return await mode()==='active';});
-    const session=(await act('status')).find(v=>v.id===node_id).session;
+    let session=(await act('status')).find(v=>v.id===node_id).session;
     const transport={origin,workspace:a.account.workspace,request:(path,body)=>api(a,path,body)};
+    async function issueGrant(pin) {
+      let offer;
+      const exchange=login.login(origin,({code})=>{
+        offer=api(a,'/auth/compute/authorize',{scope:'compute',code,direct:false,remember_secs:0});
+      },AbortSignal.timeout(30000),pin);
+      const [auth]=await Promise.all([exchange,offer]);
+      return auth;
+    }
+    if(cold) {
+      const auth=await issueGrant(node_id);
+      const hash=await restartFixture({docker,containerId,transport,provider,node_id,until,mode,auth,dir:fixture.dir});
+      const fresh=(await act('status')).find(v=>v.id===node_id).session;
+      assert.ok(fresh && fresh!==session,'expected a new managed launcher after container restart');
+      assert.equal(hash,createHash('sha256').update(fresh).digest('hex'));
+      session=fresh;
+    }
     const client=sdk.createClient(transport);
     const groups=await client.cloudStatus();
     const deviceStatus=groups.find(g=>g.provider===provider).devices.find(d=>d.node_id===node_id);
     assert.equal(deviceStatus?.rustProbeReady,true);
     assert.equal(JSON.stringify(groups).includes(session),false);
-    if(process.argv[2]==='--lifecycle') {
-      const grant=async pin=>{
-        let offer;
-        const exchange=login.login(origin,({code})=>{
-          offer=api(a,'/auth/compute/authorize',{scope:'compute',code,direct:false});
-        },AbortSignal.timeout(30000),pin);
-        const [auth]=await Promise.all([exchange,offer]);
-        return sdk.connect(auth);
-      };
-      const plain=await grant();
+    if(cold || process.argv[2]==='--lifecycle') {
+      const plain=await sdk.connect(await issueGrant());
       await assert.rejects(plain.request(control,{action:'sleep',node_id,session}),/403/);
-      const scoped=await grant(node_id);
+      const scoped=await sdk.connect(await issueGrant(node_id));
       const actions=[];
       const instrumented={...scoped,async request(path,body){
         if(['warm','sleep','submit','collect','stage'].includes(body?.action)) actions.push(body.action);
@@ -181,6 +198,7 @@ async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
       assert.equal(result.digest,plan.digest);
       assert.equal(result.pin,node_id);
       assert.equal(result.lifecycle.refetchedInStandby,true);
+      assert.equal(result.lifecycle.launcherHash,createHash('sha256').update(session).digest('hex'));
       assert.ok(result.beats[1]>result.beats[0]);
       assert.ok(!JSON.stringify(result).includes(session));
       assert.deepEqual(JSON.parse(readFileSync(join(result.folder,'verified.json'))),result);
@@ -257,7 +275,7 @@ async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
     if(process.argv[2]==='--verify-cloud') {
       let authorize;
       const grant=login.login(origin,({code})=>{
-        authorize=api(a,'/auth/compute/authorize',{scope:'compute',code,direct:false});
+        authorize=api(a,'/auth/compute/authorize',{scope:'compute',code,direct:false,remember_secs:0});
       },AbortSignal.timeout(30000));
       const [auth]=await Promise.all([grant,authorize]);
       const scoped=await sdk.connect(auth);
@@ -286,7 +304,8 @@ os.kill(pids[0],signal.SIGINT)`);
     assert.ok(!/orch_cloud_|orch_node_/.test(output+err));
     console.log('PASS',provider,'verified download, approval, authenticated heartbeat, rustc');
   } finally {
-    if(child.exitCode===null) await docker('stop','-t','1',name);
+    if(cold && containerId) await docker('rm','-f',containerId);
+    else if(child.exitCode===null) await docker('stop','-t','1',name);
     await exit;
   }
   await until('offline',async()=>(await inventory()).cloud_nodes.find(n=>n.node_id===node_id)?.status==='offline');
@@ -298,7 +317,7 @@ try {
   const {cloud_imports}=await inventory(); assert.equal(cloud_imports.length,3);
   // Keep these three returns in a fresh workspace, not in the six-return recovery
   // suite. The production queue must still reject a ninth retained artifact.
-  if(process.argv[2]==='--lifecycle') {
+  if(cold || process.argv[2]==='--lifecycle') {
     for(const p of cloud_imports) {
       const environment=p.provider==='antigravity_remote'?'fixture-project':p.environment;
       await exercise(p,base,await owner({action:'start',provider:p.provider,key:p.key,environment}));

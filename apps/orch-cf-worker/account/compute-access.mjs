@@ -1,4 +1,4 @@
-import {digest,error,json,random,readCookie,validHandle} from './identity.mjs';
+import {cookie,digest,error,json,random,readCookie,validHandle} from './identity.mjs';
 import {grant,realm,session} from './session.mjs';
 import {readBoundedJson} from './bounded-body.mjs';
 import {device,outputPath} from './cloud-control.mjs';
@@ -8,6 +8,9 @@ import {evaluationTargets,evaluationApi} from './evaluation-access.mjs';
 const denied=()=>error('未授权此计算操作。',403);
 const expired=()=>error('计算授权已失效。',401);
 const codePattern=/^(\d{13})\.([A-Za-z0-9_-]{43})$/;
+const renewalPattern=/^renew\.(86400|604800|2592000)\.(\d{13})\.([A-Za-z0-9_-]{43})$/;
+const refreshPattern=/^Bearer orch_refresh_(\d{13}\.[A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/;
+const refreshTtls=new Set([86400,604800,2592000]);
 const taskPattern=/^task_[sw][a-f0-9]{32}$/;
 const fields=(v,names)=>v && typeof v==='object' && !Array.isArray(v) && Object.keys(v).every(k=>names.includes(k));
 const projectActions=['project_missing','project_put','stage','project_status'];
@@ -30,30 +33,50 @@ export async function computeRoute(req,env,cfg,forward) {
     const life=!evaluation && typeof value?.code==='string' && value.code.startsWith('life.');
     const lifecycle=life?value.code.slice(63):null;
     if(life && (value.code[62]!=='.' || !cloudIdentity(lifecycle) || value.direct===true)) return denied();
-    const code=targets||life?value.code.slice(5,62):value?.code;
+    const raw=targets||life?value.code.slice(5,62):value?.code;
+    const renewal=!targets && !life && typeof raw==='string' && renewalPattern.exec(raw);
+    const code=renewal?`${renewal[2]}.${renewal[3]}`:raw;
+    const rememberSecs=renewal?Number(renewal[1]):0;
     const now=Date.now(),until=Number(typeof code==='string'?codePattern.exec(code)?.[1]:NaN);
     if(!(until>now && until<=now+330000) || value.scope!==scope || (evaluation && !targets)) return error('授权码格式错误或已过期。',400);
-    const parent=env.BROWSER_GRANT.idFromName('session:'+readCookie(req,cfg,'session')).toString();
-    const expires=Math.min(now+3600000,s.expires);
+    if(!evaluation && ((value.remember_secs===undefined?0:value.remember_secs)!==rememberSecs || (rememberSecs && value.direct===true))) return denied();
+    const sid=readCookie(req,cfg,'session'),parent=env.BROWSER_GRANT.idFromName('session:'+sid).toString();
+    const expires=rememberSecs?now+rememberSecs*1000:Math.min(now+3600000,s.expires);
+    const retain=rememberSecs && await grant(env,'session',sid,'retain-compute',{guard:s.guard,realm:s.realm,expires});
+    if(rememberSecs && !(retain>=expires)) return expired();
     const grantId=evaluation?code+'.'+await digest(value.code.slice(63)):code;
-    const ok=await grant(env,scope,grantId,'compute/offer',{workspace:s.workspace,parent,realm:realm(cfg),until,expires,
+    const ok=await grant(env,scope,grantId,'compute/offer',{workspace:s.workspace,parent,realm:realm(cfg),until,expires,rememberSecs,
       ...(evaluation?{targets}:{direct:value.direct===true,lifecycle})});
-    return ok?json({authorized:true,expires}):error('授权码已使用。',409);
+    if(!ok) return error('授权码已使用。',409);
+    const result=json({authorized:true,expires});
+    // Keep the logout handle only. Session reads still enforce the original identity deadline.
+    if(retain) result.headers.append('Set-Cookie',cookie(cfg,'session',sid,Math.ceil((retain-now)/1000)));
+    return result;
   }
   if(h.has('Cookie') || h.has('X-Orch-Session') || h.has('Origin')) return denied();
   const exchange=path==='/exchange' && post && !url.search;
-  let code,token,lifecycle;
+  const refresh=path==='/refresh' && post && !url.search;
+  const logout=path==='/logout' && post && !url.search;
+  const refreshCredential=refresh || (logout && auth?.startsWith('Bearer orch_refresh_'));
+  let code,token,lifecycle,exchangeData;
   if(exchange) {
-    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:512);
+    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),evaluation?8192:512);exchangeData=value;
     if(auth || !validHandle(value?.proof) || !Number.isSafeInteger(value.until) ||
         value.until<=Date.now() || value.until>Date.now()+330000) return denied();
+    if(value.remember_secs!==undefined && value.remember_secs!==0 &&
+        (evaluation || value.lifecycle!==undefined || !refreshTtls.has(value.remember_secs))) return denied();
     if(evaluation && (typeof value.targets!=='string' || value.targets.length>3500)) return denied();
     if(value.lifecycle!==undefined && (evaluation || typeof value.lifecycle!=='string' || !cloudIdentity(value.lifecycle))) return denied();
     lifecycle=value.lifecycle;
-    const prefix=evaluation?`orch-evaluation:${value.targets}`:value.lifecycle?`orch-life:${value.lifecycle}`:'orch-cli';
+    const prefix=evaluation?`orch-evaluation:${value.targets}`:value.lifecycle?`orch-life:${value.lifecycle}`:
+      value.remember_secs?`orch-cli:${value.remember_secs}`:'orch-cli';
     code=value.until+'.'+await digest(`${prefix}:${cfg.origin}:${value.until}:${value.proof}`);
     if(evaluation) code+='.'+await digest(value.targets);
     token=random();
+  } else if(refreshCredential) {
+    const match=refreshPattern.exec(auth||'');
+    if(!match || evaluation) return expired();
+    [,code,token]=match;
   } else {
     const pattern=evaluation?/^Bearer orch_evaluation_(\d{13}\.[\w-]{43}\.[\w-]{43})\.([\w-]{43})$/:/^Bearer orch_compute_(\d{13}\.[A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{43})$/;
     const match=pattern.exec(auth||'');
@@ -62,15 +85,34 @@ export async function computeRoute(req,env,cfg,forward) {
   }
   const claim={realm:realm(cfg),key:await digest(token)};
   const call=(action,data)=>grant(env,scope,code,'compute/'+action,{...claim,...data});
-  const s=await call(exchange?'exchange':'read',lifecycle?{lifecycle}:{});
+  const refreshKey=refresh?await digest(token):null;
+  const refreshState=refresh?await grant(env,scope,code,'compute/refresh-check',{realm:realm(cfg),refreshKey}):null;
+  if(refresh) {
+    if(!refreshState) return expired();
+    const parent=env.BROWSER_GRANT.get(env.BROWSER_GRANT.idFromString(refreshState.parent));
+    const check=await parent.fetch('https://grant.internal/compute-parent');
+    if(!check.ok || await check.json()!==refreshState.workspace) return expired();
+  }
+  const refreshToken=exchange && exchangeData.remember_secs?random():null;
+  const nextToken=refresh?random():null;
+  const s=exchange?await call('exchange',{lifecycle,rememberSecs:exchangeData.remember_secs,
+    refreshKey:refreshToken?await digest(refreshToken):null}):refresh?await grant(env,scope,code,'compute/refresh',
+    {realm:realm(cfg),refreshKey,newKey:await digest(nextToken)}):refreshCredential?await grant(env,scope,code,'compute/refresh-check',
+    {realm:realm(cfg),refreshKey:await digest(token)}):await call('read',lifecycle?{lifecycle}:{});
   if(exchange && s===null) return json({pending:true},202);
   if(!s) return expired();
-  if(path==='/logout' && post && !url.search) return await call('revoke')?json({revoked:true}):expired();
+  if(logout) return await call('revoke')?json({revoked:true}):expired();
+  if(refresh) {
+    if(s.refreshExpires<=Date.now()) return expired();
+    return json({workspace:s.workspace,scope,expires:s.expires,refresh_expires:s.refreshExpires,
+      refresh_token:`orch_refresh_${code}.${token}`,token:`orch_compute_${code}.${nextToken}`,refresh_count:s.refreshCount,last_refresh_ms:s.lastRefreshAt});
+  }
   const ns=env.BROWSER_GRANT,parent=ns.get(ns.idFromString(s.parent));
-  const check=await parent.fetch('https://grant.internal/parent');
+  const check=await parent.fetch(s.rememberSecs?'https://grant.internal/compute-parent':'https://grant.internal/parent');
   if(!check.ok || await check.json()!==s.workspace || s.expires<=Date.now()) return expired();
   if(exchange || (path==='/session' && !post && !url.search)) return json({workspace:s.workspace,expires:s.expires,
-    scope,direct:s.direct===true,...(evaluation?{targets:s.targets}:s.lifecycle?{lifecycle:s.lifecycle}:{}),...(exchange?{token:`orch_${scope}_${code}.${token}`}:{})});
+    scope,direct:s.direct===true,...(evaluation?{targets:s.targets}:s.lifecycle?{lifecycle:s.lifecycle}:{}),...(exchange?{
+      token:`orch_${scope}_${code}.${token}`,...(refreshToken?{refresh_token:`orch_refresh_${code}.${refreshToken}`,refresh_expires:s.refreshExpires}:{})}: {})});
   if(evaluation) return evaluationApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),ids=>call('track',{ids,manual:false}));
   return computeApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),(ids,manual)=>call('track',{ids,manual}));
 }

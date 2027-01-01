@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Orch 原会话续接",
+  "description": "接收本机 Orch 调度器的限时请求，仅向已绑定的原编译会话投递。",
+  "version": "0.2.0",
+  "permissions": ["nativeMessaging", "scripting", "alarms"],
+  "host_permissions": ["https://antigravity.google.com/*", "https://muse.ai/*"],
+  "background": {"service_worker": "worker.js"}
+}

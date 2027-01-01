@@ -27,6 +27,7 @@ test('cloud inventory separates provider groups, live connections, managed compi
     ['codex_cloud',true,true],['antigravity_remote',false,false],['muse_vm',true,false]]);
   assert.equal(result[2].devices[0].role,'evaluator');
   assert.deepEqual(result.map(g=>g.devices[0].rustProbeBlocker),[null,'offline','evaluator']);
+  assert.deepEqual(result.map(g=>[g.coldWake.status,g.coldWake.adapter]),[['manual_required',null],['manual_required',null],['manual_required',null]]);
   assert.equal(JSON.stringify(result).includes(session),false);
   nodes.length=0;
   assert.deepEqual((await client.cloudStatus()).map(g=>g.devices.length),[0,0,0]);
@@ -162,6 +163,61 @@ test('sleep-after never hides the compile receipt or sleeps before a verified do
     assert.equal(JSON.parse(await readFile(join(report.folder,'report.json'),'utf8')).ok,!failed);
   }
 });
+test('lifecycle build retries a transient result read without replaying writes',async()=>{
+  const f=await fixture(),options={pin:id,wake:true,sleepAfter:true};
+  f.row.seen=Date.now();let meta=0,sleep=0;
+  const client=createClient({...f.transport,lifecycle:id,request:async(path,b)=>{
+    if(b?.action==='read' && b.idx===undefined && ++meta===1) throw Error('Hub HTTP 503');
+    if(b?.action==='sleep') {sleep++;throw Error('lost response');}
+    return f.transport.request(path,b);
+  }});
+  const {approval}=await client.review(f.dir,options);
+  const report=await client.build(f.dir,{...options,approval,out:f.out});
+  assert.equal(report.ok,true);assert.equal(meta,2);assert.equal(sleep,1);
+  assert.equal(report.lifecycle.state,'unconfirmed');
+  assert.equal(f.actions.filter(a=>a==='submit').length,1);
+  assert.equal(f.actions.filter(a=>a==='collect').length,1);
+  assert.equal(f.actions.filter(a=>a.endsWith('/approve')).length,1);
+});
+
+test('finish resumes an original result and does not repeat an unconfirmed sleep',async()=>{
+  const f=await fixture(),options={pin:id,wake:true,sleepAfter:true};
+  const session=f.row.session;
+  f.row.seen=Date.now();let sleep=0,meta=0,standby=false;
+  const transport={...f.transport,lifecycle:id,request:async(path,b)=>{
+    if(b?.action==='read' && b.idx===undefined) meta++;
+    if(b?.action==='sleep') {sleep++;throw Error('lost response');}
+    if(standby && path==='/v1/builds') return {cloud_nodes:[{node_id:id,joined:false,status:'offline'}]};
+    return f.transport.request(path,b);
+  }};
+  const client=createClient(transport),{approval}=await client.review(f.dir,options);
+  f.readError='Hub HTTP 422';
+  const first=await client.build(f.dir,{...options,approval,out:f.out});
+  assert.equal(first.ok,false);assert.equal(first.lifecycle.state,'skipped');assert.equal(meta,1);assert.equal(sleep,0);
+  const checkpoint=await readFile(join(first.folder,'finish.json'),'utf8');
+  assert.equal(checkpoint.includes(session),false);
+  await assert.rejects(createClient({...transport,workspace:workspace.replace(/^./,c=>c==='0'?'1':'0')}).finish(first.folder),/不属于当前工作区/);
+  assert.equal(meta,1);
+  f.readError=null;
+  f.row.session='e'.repeat(32);
+  const rotated=await client.finish(first.folder,{out:f.out});
+  assert.equal(rotated.ok,true);assert.equal(rotated.lifecycle.state,'unconfirmed');assert.equal(sleep,0);
+  f.row.session=session;
+  const pair=await Promise.all([client.finish(first.folder,{out:f.out}),client.finish(first.folder,{out:f.out})]);
+  assert.ok(pair.every(r=>r.ok && r.lifecycle.state==='unconfirmed'));
+  assert.equal(sleep,1);
+  assert.equal(new Set([first.folder,rotated.folder,...pair.map(r=>r.folder)]).size,4);
+  standby=true;f.host={online:false};
+  Object.assign(f.row,{mode:'standby',session:null,standbySession:session,seen:Date.now()});
+  const observed=await client.finish(first.folder,{out:f.out});
+  assert.equal(observed.ok,true);assert.equal(observed.lifecycle.state,'standby');assert.equal(observed.lifecycle.changed,false);
+  assert.equal(sleep,1);
+  assert.equal(JSON.parse(await readFile(join(first.folder,'report.json'),'utf8')).ok,false);
+  assert.equal(f.actions.filter(a=>a==='submit').length,1);
+  assert.equal(f.actions.filter(a=>a==='collect').length,1);
+  assert.equal(f.actions.filter(a=>a.endsWith('/approve')).length,1);
+});
+
 test('existing workspaces use the same pinning and manual approval for paired, Loom and SSH nodes',async()=>{
   for(const pin of ['desktop','loom-workstation','ssh-linux']) {
     const calls=[];

@@ -1,6 +1,6 @@
 'use strict';
 const {setTimeout:delay}=require('node:timers/promises');
-const {check}=require('./io.cjs');
+const {check,sha}=require('./io.cjs');
 
 const limits={codex_cloud:30,antigravity_remote:60,muse_vm:15};
 function provider(id) {
@@ -42,7 +42,7 @@ function snapshot(inv,id) {
   check(r.sync===2 && n.workspaces?.some(w=>w.project_id==='build') && Array.isArray(n.tags) &&
     !n.tags.some(t=>t.startsWith('loom-eval-v1:')),'只允许托管云编译节点');
   const state=phase(n,unit,r),session=r.mode==='standby'?r.standbySession:r.session;
-  return {state,session,r,n};
+  return {state,session,r,n,unit};
 }
 
 // One intent per transition. A lost response is ambiguous; never replay.
@@ -52,7 +52,8 @@ function powerController({inventory,control,signal,lifecycle}) {
     check(action==='warm' || action==='sleep','只支持 warm / sleep');
     const warm=action==='warm',target=warm?'ready':'standby',from=warm?'standby':'ready';
     const before=snapshot(await inventory(),id),{session}=before;
-    check(typeof session==='string' && /^[a-f0-9]{32}$/.test(session) && (!expected || expected.session===session),
+    check(typeof session==='string' && /^[a-f0-9]{32}$/.test(session) && (!expected || expected.session===session ||
+        (!warm && expected.sessionHash===sha(session))),
       `原启动器不可用或已更换（${before.state}），请核对原会话`);
     if(before.state===target) return {node_id:id,state:target,changed:false};
     check(before.state===from && !before.r.intent,`当前状态不允许 ${action}：${before.state}`);
@@ -61,6 +62,10 @@ function powerController({inventory,control,signal,lifecycle}) {
     if(!warm) check(before.n.metrics?.active_tasks===0 && !before.r.outputs?.some(o=>o.state==='pending'),
       '设备仍有任务或待回传产物，未休眠');
     signal?.throwIfAborted();
+    if(!warm && expected?.beforeSleep) {
+      await expected.beforeSleep();
+      signal?.throwIfAborted();
+    }
     const deadline=Date.now()+45000;
     let receipt;
     try {receipt=await control({action,node_id:id,session});}
