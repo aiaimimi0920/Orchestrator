@@ -35,9 +35,15 @@ async function submit({origin,workspace,request},node_id,dir=join(__dirname,'pro
   const id=result.task?.task_id;
   check(result.key===key && result.created===true && taskId(id) && result.task.state==='awaiting_approval' &&
     equal(result.task.req,{...task,target_kind:'direct_node',resource_leases:[],depends_on:[]}),`请核对原审批 ${key}，未调度`);
+  // The submitter can be ahead of the Hub. Its approved deadline is an
+  // upper bound, not permission to exceed four minutes on the Hub clock.
+  const created=result.task.created_at_ms;
+  check(Number.isSafeInteger(created) && created>0 && created<deadline && deadline>Date.now(),
+    `请核对 ${id}，任务时间无效或计划已过期，未调度`);
+  const until=Math.min(deadline,created+240000);
   try {
-    const row=await request(path,{...binding,action:'schedule',approved:true,task:id,files});
-    check(row.task===id && row.digest===digest && row.node_id===node_id,'调度回执不一致');
+    const row=await request(path,{...binding,deadline:until,action:'schedule',approved:true,task:id,files});
+    check(row.task===id && row.digest===digest && row.node_id===node_id && row.deadline===until,'调度回执不一致');
     return row;
   } catch(e) {throw Error(`请核对 ${id}，勿重新提交：${e.message}`);}
 }
