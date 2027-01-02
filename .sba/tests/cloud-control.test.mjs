@@ -30,6 +30,104 @@ function fixture(t,env={}) {
   return {call,db,hub,storage};
 }
 
+async function demandFixture(t) {
+  const {call,db,hub,storage}=fixture(t),baseline=Date.now()-60000,task='task_s'+'d'.repeat(32);
+  db.exec('ALTER TABLE nodes ADD COLUMN profile_json TEXT');
+  db.prepare('UPDATE nodes SET profile_json=?').run(JSON.stringify({os:'linux',workspaces:[{project_id:'build'}],
+    tags:['cpu','rustc','arch:x86_64'],last_heartbeat_ms:baseline}));
+  const files=[['main.rs',Buffer.from('fn main(){}').toString('base64')]],digest=sha(JSON.stringify(files));
+  const req={project_id:'build',affinity:'pin_local_only',target_kind:'direct_node',pinned_node_id:node_id,
+    requires_approval:true,retry_on_disconnect:false,max_retries:0,resource_leases:[],depends_on:[],timeout_secs:600,
+    required_os:'linux',required_tags:['rustc','arch:x86_64','cpu','orch:capacity:100:0:1:1'],payload:{kind:'build_test',
+      command:'rustc',args:[`orch-src-${digest}/main.rs`,`-Cincremental=orch-inc-${digest}`,'-O','-o','build-'+'3'.repeat(32)],env:{}}};
+  db.prepare("INSERT INTO tasks(task_id,state,record_json,created_at_ms) VALUES(?,'awaiting_approval',?,?)").run(task,JSON.stringify({req}),Date.now());
+  const identity=sha('fixture agent'),agent={token,identity,lease:Date.now()+600000};
+  const job={task,files,digest,approved:true,cents:null,baseline,identity,deadline:Date.now()+230000};
+  const wake=async()=>{
+    await call('resident_poll',agent,false);
+    assert.equal((await call('schedule',job)).state,'waiting');
+    return (await call('resident_poll',agent,false)).frame;
+  };
+  const tick=async demand=>{db.exec('UPDATE orch_demand SET due=0 WHERE finished IS NULL');await demand.tick();};
+  return {call,db,hub,storage,job,agent,wake,tick};
+}
+
+test('resident builds require device proof, explicit approval, exact payload, live lease and pinned offline baseline',async t=>{
+  const {call,db,job,agent}=await demandFixture(t);
+  await call('schedule',job,true,409);
+  await call('resident_poll',{...agent,token:'orch_node_'+'b'.repeat(48)},false,403);
+  await call('resident_poll',{...agent,lease:Date.now()-1},false,400);
+  await call('resident_poll',agent,false);
+  await call('schedule',{...job,approved:false},true,400);
+  await call('schedule',{...job,token},false,403);
+  await call('schedule',{...job,digest:'4'.repeat(64)},true,400);
+  for(const override of [{baseline:job.baseline-1},{identity:sha('other')},{cents:100},{deadline:Date.now()-1}])
+    await call('schedule',{...job,...override},true,409);
+  db.exec(`UPDATE tasks SET record_json=json_set(record_json,'$.req.payload.command','bash')`);
+  await call('schedule',job,true,409);
+  assert.equal(db.prepare('SELECT count(*) n FROM orch_returns').get().n,0);
+});
+
+test('lost or forged ACK, DO recreation and duplicated requests never replay a resume',async t=>{
+  const {call,db,storage,job,agent,wake,tick}=await demandFixture(t);
+  const frame=await wake();
+  assert.equal(frame.heartbeat,job.baseline);
+  assert.equal((await call('schedule',job)).state,'issued');
+  await call('schedule',{...job,deadline:job.deadline-1},true,409);
+  const receipt={...frame,ok:true,launcherHash:sha('launcher')};
+  await call('resident_ack',{...agent,receipt:{...receipt,nonce:crypto.randomUUID()}},false,409);
+  await call('resident_exit',{...agent,nonce:frame.nonce},false,409);
+  const restarted=new CloudControl(storage,{},workspace,async(id,approve)=>{
+    assert.equal(id,job.task);assert.equal(approve,false);
+    db.exec("UPDATE tasks SET state='cancelled'");return new Response();
+  });
+  assert.equal((await restarted.demand.resident({...agent,node_id,action:'resident_poll'},Date.now()).json()).frame,null);
+  db.exec('UPDATE orch_demand SET until_ms=0');
+  await tick(restarted.demand);
+  assert.equal((await call('demand_status',{task:job.task})).reason,'delivery_unconfirmed');
+  assert.equal((await call('resident_poll',agent,false)).frame,null);
+  assert.equal(db.prepare('SELECT count(*) n FROM orch_returns').get().n,0);
+  assert.equal(db.prepare('SELECT files FROM orch_demand').get().files,null);
+});
+
+test('credential change and wrong launcher stop dispatch before staging; earlier alarms are preserved',async t=>{
+  const {call,db,hub,storage,job,agent,wake,tick}=await demandFixture(t);
+  const frame=await wake(),receipt={...frame,ok:true,launcherHash:sha('original')};
+  const earlier=Date.now()+100;
+  await storage.setAlarm(earlier);
+  await call('resident_ack',{...agent,receipt},false);
+  assert.equal(await storage.getAlarm(),earlier);
+  await call('resident_ack',{...agent,receipt},false,409);
+  db.exec('UPDATE nodes SET online=1');
+  await call('poll',{token,mode:'active',sync:2,session:'a'.repeat(32)},false);
+  hub.demand.approve=async(id,approve)=>{assert.equal(approve,false);return new Response();};
+  await tick(hub.demand);
+  assert.equal((await call('demand_status',{task:job.task})).reason,'launcher_changed');
+  assert.equal(db.prepare('SELECT count(*) n FROM orch_projects').get().n,0);
+  db.exec("UPDATE nodes SET token_sha256='rotated'");
+  assert.equal((await call('status'))[0].resident,null);
+  await call('resident_poll',agent,false,403);
+});
+
+test('scheduler verifies stored bytes and exactly one trusted start before releasing the device',async t=>{
+  const {db,hub,job}=await demandFixture(t);
+  db.exec('CREATE TABLE task_events(task_id TEXT,stream TEXT,message TEXT)');
+  const event=db.prepare("INSERT INTO task_events VALUES(?,'system',?)");
+  const data=Buffer.alloc(393217,99),meta={size:data.length,hash:sha(data),parts:2};
+  const verify=()=>hub.demand.verified(job.task,node_id,meta);
+  db.prepare("INSERT INTO orch_returns(task,node,name,expires) VALUES(?,?,'bin',?)").run(job.task,node_id,job.deadline);
+  const part=db.prepare('INSERT OR REPLACE INTO orch_return_parts VALUES(?,?,?)');
+  part.run(job.task,0,data.subarray(0,-1).toString('base64'));
+  event.run(job.task,`Started on node '${node_id}'`);
+  assert.equal(await verify(),false);
+  part.run(job.task,1,'ZA==');
+  assert.equal(await verify(),false);
+  part.run(job.task,1,'Yw==');
+  assert.equal(await verify(),true);
+  event.run(job.task,`Started on node '${node_id}'`);
+  assert.equal(await verify(),false);
+});
+
 test('session bookmarks only preserve known provider conversation routes and matching projects',async t=>{
   const {call}=fixture(t),uuid=crypto.randomUUID(),project=crypto.randomUUID();
   const codex=`https://chatgpt.com/local/${uuid}`,muse=`https://muse.ai/thread/${uuid}`;

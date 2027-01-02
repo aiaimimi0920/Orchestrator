@@ -37,15 +37,19 @@ def fetch(url, limit, body=None, timeout=30):
         data = response.read(limit + 1)
         if response.status != 200 or len(data) > limit:
             raise SystemExit("Orch: invalid Hub response")
+        if response.length:
+            raise http.client.IncompleteRead(data, response.length)
         return data
 
 
-def install(origin, root, pin):
+def install(origin, root, pin, cached_only=False):
     path = root / ("orch-node-" + pin)
     if path.is_symlink():
         raise SystemExit("Orch: invalid executable path")
     if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == pin:
         return path
+    if cached_only:
+        raise SystemExit('Orch: cached executable required')
     data = fetch(origin + "/orch-node-" + pin, 24 * 1024 * 1024, timeout=90)
     if hashlib.sha256(data).hexdigest() != pin:
         raise SystemExit("Orch: executable checksum mismatch")
@@ -332,35 +336,45 @@ def upload(root, job, post):
              data=base64.b64encode(data[off:off+chunk]).decode('ascii'))
 
 
-def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
+def supervise(base, node_id, root, args, payload, env, lock, standby_seconds, started=None):
     def start(argv, config):
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, cwd=root, env=env, pass_fds=(lock,))
         child.stdin.write(config)
         child.stdin.close()
         return child
 
+    class InterruptedTransfer(Exception):
+        pass
+
     def post(action, **fields):
         body = json.dumps(dict(fields, action=action, node_id=node_id, token=token)).encode()
         limit = 400*1024 if action in ('poll', 'project_read') else 4096
-        return json.loads(fetch(base+'/v1/cloud-control', limit, body))
+        try:
+            result = json.loads(fetch(base+'/v1/cloud-control', limit, body))
+        except urllib.error.HTTPError as err:
+            err.close()
+            if err.code in (401, 403):
+                raise SystemExit('Orch: device authorization required') from None
+            raise InterruptedTransfer(err.code) from None
+        except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError):
+            raise InterruptedTransfer(None) from None
+        if action == 'poll' and (not isinstance(result, dict) or 'intent' not in result or
+                                 result['intent'] not in (None, 'sleep', 'wake')):
+            raise InterruptedTransfer(None)
+        return result
 
     def read(digest, hashes):
-        try:
-            return post('project_read', session=session, digest=digest, hashes=hashes)
-        except (OSError, http.client.IncompleteRead) as exc:
-            # Preserve verified blocks and let the outer poll retry transport failures.
-            raise InterruptedTransfer from exc
-
-    class InterruptedTransfer(Exception):
-        pass
+        return post('project_read', session=session, digest=digest, hashes=hashes)
 
     state = root / 'node.json'
     child = start(args, payload)
     idle_until = 0
     token = None
-    session, retry = secrets.token_hex(16), 1
+    session, retry, lost = secrets.token_hex(16), 1, False
     cache = {}
     try:
+        if started:
+            started(hashlib.sha256(session.encode()).hexdigest())
         while child or time.monotonic() < idle_until:
             if child and child.poll() is not None:
                 if not token or child.returncode == 0:
@@ -381,13 +395,21 @@ def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
                     raise SystemExit('Orch: device identity changed')
                 token = saved['node_token']
             try:
+                polling = True
                 reply = post('poll', mode='active' if child else 'standby', session=session, sync=2, extended=True, stream=True)
-                retry = 1
+                polling = False
+                if not child and time.monotonic() >= idle_until:
+                    break
+                if lost:
+                    print('Orch: control connection restored', file=sys.stderr, flush=True)
+                    lost = False
                 if reply.get('intent') == 'sleep' and child:
                     child.send_signal(signal.SIGINT)  # orch-node drains active work before exit
                     if child.wait() != 0:
                         raise SystemExit('Orch: drain failed')
                     child = None
+                    if started and reply.get('release') is True:
+                        return
                     idle_until = time.monotonic()+standby_seconds
                     continue
                 if reply.get('intent') == 'wake' and not child:
@@ -398,8 +420,6 @@ def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
                     project = reply['project']
                     try:
                         result = stage_project(root, project, read, cache)
-                    except InterruptedTransfer as err:
-                        raise err.__cause__
                     except (OSError, ValueError, KeyError, TypeError):
                         result = 'failed'
                     post('project_ack', session=session, digest=project['digest'], result=result)
@@ -407,15 +427,17 @@ def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
                         reset_cache(cache)
                 if reply.get('output'):
                     upload(root, reply['output'], post)
-            except urllib.error.HTTPError as err:
-                if err.code in (401, 403):
-                    raise SystemExit('Orch: device authorization required') from None
-                print('Orch: control HTTP', err.code, file=sys.stderr, flush=True)
-                retry = 30 if err.code == 429 else min(8, retry*2) if err.code >= 500 else 8
-            except (OSError, http.client.IncompleteRead):
-                print('Orch: control connection interrupted', file=sys.stderr, flush=True)
-                retry = min(8, retry*2)
-            time.sleep(8 if retry == 1 else retry)
+                retry = 1
+            except InterruptedTransfer as err:
+                # Poll for the Hub cursor, never blindly resend a write.
+                code = err.args[0]
+                if polling:
+                    lost = True
+                print('Orch:', 'control' if polling else 'transfer',
+                      f'HTTP {code}' if code else 'connection interrupted', file=sys.stderr, flush=True)
+                retry = 30 if code == 429 else 8 if code and code < 500 else min(8, retry*2)
+            pause = 8 if retry == 1 else retry
+            time.sleep(pause if child else min(pause, max(0, idle_until-time.monotonic())))
     except KeyboardInterrupt:
         pass
     finally:
@@ -425,7 +447,9 @@ def supervise(base, node_id, root, args, payload, env, lock, standby_seconds):
             child.wait()
 
 
-def launch(base, node_id, pin, mode=None, attempt=None):
+def launch(base, node_id, pin, mode=None, attempt=None, *, resident=None):
+    if resident and (mode != '--managed' or attempt is not None):
+        raise SystemExit('Orch: resident requires an existing managed node')
     if mode not in (None, '--managed') or (attempt is not None and (mode != '--managed' or not re.fullmatch(
             '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', attempt))):
         raise SystemExit('Orch: invalid launcher mode or recovery request')
@@ -457,7 +481,7 @@ def launch(base, node_id, pin, mode=None, attempt=None):
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     os.set_inheritable(lock, True)
     print('Orch stage: verifying node', flush=True)
-    binary = install(origin, root, pin)
+    binary = install(origin, root, pin, cached_only=bool(resident))
     args = [str(binary), "--hub", base, "--node-id", node_id, "--projects-root", str(root / "projects"),
             "--scratch-dir", str(root / "scratch"), "--state-file", str(state)]
     # Preserve the provider's HTTPS route without exposing proxy credentials to jobs.
@@ -469,7 +493,10 @@ def launch(base, node_id, pin, mode=None, attempt=None):
     if len(payload) > 3072:
         raise SystemExit("Orch: oversized network configuration")
     args[1:1] = ["--cloud-network", "-"]
-    if attempt is not None and not state.exists():
+    if resident:
+        if not state.is_file():
+            raise SystemExit('Orch: enrolled device required')
+    elif attempt is not None and not state.exists():
         print('Orch stage: requesting recovery', flush=True)
         recover(base, node_id, attempt, state)
     elif not state.exists():
@@ -480,7 +507,7 @@ def launch(base, node_id, pin, mode=None, attempt=None):
     print('Orch stage: starting node', flush=True)
     if mode == '--managed':
         standby = {'codex_cloud': 1800, 'antigravity_remote': 3600, 'muse_vm': 900}
-        return supervise(base, node_id, root, args, payload, env_vars, lock, standby[provider])
+        return supervise(base, node_id, root, args, payload, env_vars, lock, standby[provider], resident)
     read, write = os.pipe()
     if os.write(write, payload) != len(payload):
         raise SystemExit("Orch: incomplete configuration pipe")

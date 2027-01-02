@@ -173,6 +173,8 @@ async function computeApi(req,path,search,s,forward,track) {
         s.lifecycle===row.id?{...row,standbySession}:row));
     }
     // This grant can never invoke the provider resume adapter (action: wake).
+    if(['schedule','demand_status'].includes(v.action) && taskPattern.test(v.task) && s.tasks.includes(v.task) &&
+        (!s.lifecycle || s.lifecycle===v.node_id) && (v.action!=='schedule' || (v.approved===true && v.deadline<=s.expires))) return send(path,v);
     if(['warm','sleep'].includes(v.action) && s.lifecycle && s.lifecycle===v.node_id &&
         fields(v,['action','node_id','session']) && typeof v.session==='string' && /^[a-f0-9]{32}$/.test(v.session))
       return send(path,{action:v.action,node_id:v.node_id,session:v.session});

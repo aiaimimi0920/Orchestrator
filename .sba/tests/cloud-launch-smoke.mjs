@@ -18,6 +18,7 @@ import login from '../../apps/orch-cli/compute/login.cjs';
 import {restartFixture} from './cold-lifecycle.mjs';
 
 const cold=process.argv[2]==='--cold-lifecycle';
+const edge=process.argv[2]==='--edge-demand';
 const docker=(...args)=>promisify(execFile)('docker',args,{windowsHide:true,encoding:'buffer',maxBuffer:16*1024*1024});
 const port=4898,fixture=await localFixture(port,{cloudNode:true,rehearsal:true});
 const {origin}=fixture,a=new LocalUser(origin),b=new LocalUser(origin),device=new LocalUser(origin);
@@ -79,7 +80,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=fixture -addext subj
 export HTTPS_PROXY=http://127.0.0.1:4887 https_proxy=http://127.0.0.1:4887 NO_PROXY= no_proxy= SSL_CERT_FILE=/tmp/fixture.crt CURL_CA_BUNDLE=/tmp/fixture.crt`;
 async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
   const {provider}=p,{node_id,assets}=config;
-  const readOnlyHome=provider==='codex_cloud' && !publicOrigin && !cold;
+  const readOnlyHome=edge || (provider==='codex_cloud' && !publicOrigin && !cold);
   const endpoint=publicOrigin || (readOnlyHome?origin.replace('http:', 'https:'):origin);
   ui.location.origin=endpoint;
   const cmd=ui.cloudLaunchCommand(endpoint+base,node_id,assets,false,attempt);
@@ -104,7 +105,10 @@ async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
   }); child.stderr.on('data',b=>{err+=b;});
   const live=()=>{if(child.exitCode!==null) throw Error(`launcher exited ${child.exitCode}: ${err.match(/Orch: [\w :;.-]+/)?.[0]||'startup failed'}`);};
   try {
-    child.stdin.end(cold?'':boot+`${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
+    const scripts=edge?['cloud-launch.py','cloud-resident.py','cloud-relay.py','cloud-edge.py'].map(file=>
+      `echo '${readFileSync(new URL('../../apps/orch-node/'+file,import.meta.url)).toString('base64')}' | base64 -d > /tmp/${file}\n`).join(''):'';
+    child.stdin.end(edge?boot+scripts+cmd.replace('python3 -I', 'echo "$BASHPID" > /tmp/launch.pid; exec python3 -I')+
+      ' || test $? = 143\nwhile true; do sleep 60; done\n':cold?'':boot+`${cmd}\nwhile ! test -f /tmp/resume; do sleep .2; done\n${reconnect}\n`);
     const code=attempt?/Orch recovery code: ([0-9]{8})/:/Orch device code: ([0-9]{8})/;
     // A cold container and a checksum-verified download (90 s in install)
     // have their own deadlines; the claim has not even started at this point.
@@ -166,6 +170,17 @@ async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
     const deviceStatus=groups.find(g=>g.provider===provider).devices.find(d=>d.node_id===node_id);
     assert.equal(deviceStatus?.rustProbeReady,true);
     assert.equal(JSON.stringify(groups).includes(session),false);
+    if(edge) {
+      const {edgeSmoke}=await import('./edge-demand-smoke.mjs');
+      await edgeSmoke({docker,name,provider,endpoint,assets,node_id,workspace:a.account.workspace,until,act,mode,
+        dir:fixture.dir,transport:await sdk.connect(await issueGrant()),other:await sdk.connect(await issueGrant()),
+        async restart(){
+          const dir=await fixture.stop();
+          cpSync(join(dir,'source'),join(dir,'reopen'),{recursive:true,errorOnExist:true,force:false});
+          await fixture.start('reopen');
+        }});
+      return;
+    }
     if(cold || process.argv[2]==='--lifecycle') {
       const plain=await sdk.connect(await issueGrant());
       await assert.rejects(plain.request(control,{action:'sleep',node_id,session}),/403/);
@@ -317,8 +332,9 @@ try {
   const {cloud_imports}=await inventory(); assert.equal(cloud_imports.length,3);
   // Keep these three returns in a fresh workspace, not in the six-return recovery
   // suite. The production queue must still reject a ninth retained artifact.
-  if(cold || process.argv[2]==='--lifecycle') {
+  if(edge || cold || process.argv[2]==='--lifecycle') {
     for(const p of cloud_imports) {
+      if(edge && process.argv[3] && process.argv[3]!==p.provider) continue;
       const environment=p.provider==='antigravity_remote'?'fixture-project':p.environment;
       await exercise(p,base,await owner({action:'start',provider:p.provider,key:p.key,environment}));
     }

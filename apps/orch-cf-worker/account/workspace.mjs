@@ -37,7 +37,9 @@ export class AccountHub {
       this.internal=random(); // never transmitted outside this object
       this.hub=new HubCoordinatorDo(ctx,{ORCH_MASTER_SECRET:base64url(scoped),ORCH_WORKSPACE:ctx.id.toString(),
         ORCH_ADMIN_TOKEN:this.internal,SNAPSHOT_BUCKET:env.SNAPSHOT_BUCKET});
-      if(cloudAssets) this.cloudControl=new CloudControl(ctx.storage,env,this.workspace);
+      if(cloudAssets) this.cloudControl=new CloudControl(ctx.storage,env,this.workspace,(task,approve)=>
+        this.hub.fetch(new Request(`https://hub.internal/v1/tasks/${task}/${approve?'approve':'cancel'}`,{method:'POST',
+          headers:{Authorization:`Bearer ${this.internal}`,'Content-Type':'application/json'},body:approve?'{"approved":true}':'{}'})));
       this.loomOutputs=new LoomOutputs(ctx.storage);
       // Restoring SQLite does not restore live sockets or necessarily the alarm.
       // Reconcile before publishing stale online state to the first reader.
@@ -53,6 +55,7 @@ export class AccountHub {
           OR EXISTS(SELECT 1 FROM mcp_clients)`).toArray().length))
           await this.hub.alarm();
       }
+      await this.cloudControl?.scheduleExpiry();
       await this.loomOutputs.scheduleExpiry();
     });
   }
@@ -183,8 +186,11 @@ export class AccountHub {
     this.cloudControl?.expire();
     this.loomOutputs.expire();
     await this.hub.alarm();
-    await this.cloudControl?.scheduleExpiry();
-    await this.loomOutputs.scheduleExpiry();
+    try {await this.cloudControl?.demand.tick();}
+    finally {
+      await this.cloudControl?.scheduleExpiry();
+      await this.loomOutputs.scheduleExpiry();
+    }
   }
   async webSocketMessage(ws,message){
     if(!this.hub) return ws.close(1011,'workspace unavailable');

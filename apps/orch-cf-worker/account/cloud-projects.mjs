@@ -10,7 +10,7 @@ const blockSize=131072, maxSource=8*1024*1024, ttl=300000;
 const largeLimit=128*1024*1024, largeTtl=1800000;
 
 // Only named source files. No archives, executable bits, hidden config or link metadata.
-function validFiles(files,chunked,large,stream) {
+export function validFiles(files,chunked,large,stream) {
   if(!Array.isArray(files) || !files.length || files.length>(chunked?512:64)) return false;
   let bytes=0,previous='',blocks=0;
   for(const item of files) {
@@ -157,14 +157,14 @@ export class CloudProjects {
       (SELECT 1 FROM orch_launchers WHERE id=? AND session=?)`,Date.now(),id,id,session);
     return json({blocks});
   }
-  async stage({node_id:id,files,digest,session,format=1,large=false}) {
+  async stage({node_id:id,files,digest,session,format=1,large=false},allow=()=>true) {
     const stream=format===3,chunked=format===2 || stream,chunk=stream?262144:blockSize;
     if(!key(session)||(!chunked && format!==1)||typeof large!=='boolean'||(large && !chunked)||(stream && !large)||!validFiles(files,chunked,large,stream)) return invalid();
     const packed=JSON.stringify(chunked?{format,files}:files);
     if(await sha(new TextEncoder().encode(packed))!==digest) return invalid();
     // No await between revalidation and enqueue. A replacement VM must never inherit pending files.
     const now=Date.now();
-    if(!this.active(id,session,now,chunked) || (chunked && !this.supports(id,session,large,format))) return changed();
+    if(!allow() || !this.active(id,session,now,chunked) || (chunked && !this.supports(id,session,large,format))) return changed();
     const expires=now+(large?largeTtl:ttl);
     const pending=this.one("SELECT digest FROM orch_projects WHERE id=? AND state='pending'",id);
     if(pending) return pending.digest===digest?json({digest}):changed();

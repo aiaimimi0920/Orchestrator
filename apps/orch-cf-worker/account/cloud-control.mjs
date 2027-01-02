@@ -3,6 +3,7 @@ import {readBoundedJson} from './bounded-body.mjs';
 import {resumeAdapter} from './cloud-providers.mjs';
 import {CloudRecovery} from './cloud-recovery.mjs';
 import {CloudProjects} from './cloud-projects.mjs';
+import {CloudDemand} from './cloud-demand.mjs';
 
 export const device=/^orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/;
 const leaf=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$/;
@@ -40,7 +41,7 @@ export function outputPath({command,args:a}) {
 // A machine can only report its own state and upload an owner-requested output.
 // The only runnable operation is resuming the local pinned orch-node binary.
 export class CloudControl {
-  constructor(storage,env,workspace) {
+  constructor(storage,env,workspace,approve) {
     this.storage=storage;
     this.adapter=id=>resumeAdapter(env,workspace,id);
     this.sql=storage.sql;
@@ -49,6 +50,7 @@ export class CloudControl {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS orch_standby(
       id TEXT PRIMARY KEY, seen INTEGER NOT NULL, mode TEXT NOT NULL, intent TEXT, deadline INTEGER)`);
     initReturns(this.sql);
+    this.demand=new CloudDemand(this,approve);
     this.expire();
   }
   one(query,...args) {return this.sql.exec(query,...args).toArray()[0];}
@@ -61,7 +63,7 @@ export class CloudControl {
   }
   async scheduleExpiry() {
     const alarm=await this.storage.getAlarm();
-    const due=this.one('SELECT MIN(expires) AS deadline FROM (SELECT expires FROM orch_returns UNION ALL SELECT expires FROM orch_recovery UNION ALL SELECT expires FROM orch_projects UNION ALL SELECT expires FROM orch_blocks)').deadline;
+    const due=this.one('SELECT MIN(expires) AS deadline FROM (SELECT expires FROM orch_returns UNION ALL SELECT expires FROM orch_recovery UNION ALL SELECT expires FROM orch_projects UNION ALL SELECT expires FROM orch_blocks UNION ALL SELECT MIN(due) FROM orch_demand)').deadline;
     if(due!==null && (alarm===null || alarm>due)) await this.storage.setAlarm(due);
   }
   async resume(id,adapter,now) {
@@ -78,13 +80,20 @@ export class CloudControl {
     }
     return json({accepted:true});
   }
+  draining(id,now) {
+    return this.one(`SELECT 1 FROM tasks WHERE state NOT IN ('succeeded','failed','cancelled')
+      AND (assigned_node_id=? OR json_extract(record_json,'$.req.pinned_node_id')=?) LIMIT 1`,id,id) ||
+      this.one(`SELECT 1 FROM orch_projects WHERE id=? AND state='pending' AND expires>?`,id,now) ||
+      this.one(`SELECT 1 FROM orch_returns r JOIN tasks t ON r.task=t.task_id WHERE r.node=? AND r.expires>?
+        AND t.state NOT IN ('failed','cancelled') AND r.failure IS NULL AND (r.size IS NULL OR r.next*? < r.size) LIMIT 1`,id,now,chunk);
+  }
   async handle(req,owner) {
     if(req.method!=='POST' || new URL(req.url).search) return invalid();
     const {value:v,status}=await readBoundedJson(req,AbortSignal.timeout(10000),owner?chunk:chunk*4/3+4096);
     if(status || !v || typeof v!=='object' || Array.isArray(v)) return invalid();
     const {action,node_id:id}=v;
     if(!owner) {
-      if(!['poll','part','failure','restore','project_ack','project_read'].includes(action) || typeof v.token!=='string' || !/^orch_node_[a-f0-9]{48}$/.test(v.token)) return denied();
+      if(!['poll','part','failure','restore','project_ack','project_read','resident_poll','resident_ack','resident_exit'].includes(action) || typeof v.token!=='string' || !/^orch_node_[a-f0-9]{48}$/.test(v.token)) return denied();
       const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v.token));
       const hex=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
       // Re-read after the await so a credential rotation fences the previous launcher.
@@ -112,12 +121,25 @@ export class CloudControl {
           stream:!!this.projects.bucket && !!r.stream && r.stream===r.session && r.extended===r.session,
           outputs:outputs.filter(o=>o.node===r.id).map(o=>({task:o.task,name:o.name.split('/').at(-1),expires:o.expires,size:o.size,
             hash:o.hash,state:o.failure?'failed':o.size && o.next*chunk>=o.size?'ready':'pending'})),
-          intent:current&&r.deadline>now?r.intent:null,seen:r.seen,resumable:!!this.adapter(r.id)};
+          intent:current&&r.deadline>now?r.intent:null,seen:r.seen,resumable:!!this.adapter(r.id),
+          resident:this.demand.live(r.id,now)?.identity??null};
       }));
     }
     if(typeof id!=='string' || !device.test(id)) return invalid();
     const node=this.one('SELECT online FROM nodes WHERE node_id=?',id);
     if(!node) return conflict();
+    if(!owner && ['resident_poll','resident_ack','resident_exit'].includes(action)) {
+      const response=this.demand.resident(v,now);
+      if(action!=='resident_poll' && response.ok) await this.scheduleExpiry();
+      return response;
+    }
+    if(owner && action==='demand_status' && typeof v.task==='string') return this.demand.status(v.task,id);
+    if(owner && action==='schedule') {
+      const response=await this.demand.schedule(v);
+      if(response.ok) await this.scheduleExpiry();
+      return response;
+    }
+    if(owner && ['stage','wake','warm','sleep','recover'].includes(action) && this.demand.locked(id)) return conflict();
     if(owner && action==='price') return this.projects.policy(v);
     if((owner && action==='project_missing') || (!owner && action==='project_read')) return this.projects.blocks(v,owner,now);
     if(owner && ['stage','project_put'].includes(action)) {
@@ -135,11 +157,7 @@ export class CloudControl {
     if(owner && row?.mode==='waking' && row.deadline>now && action!=='read' && action!=='collect') return conflict();
     const busy=()=>this.one(`SELECT 1 FROM tasks WHERE assigned_node_id=? AND state IN ('running','dispatched') LIMIT 1`,id);
     // Recheck on delivery: another submission or return may race the sleep request.
-    const draining=()=>busy() || this.one(`SELECT 1 FROM tasks WHERE state NOT IN ('succeeded','failed','cancelled')
-      AND json_extract(record_json,'$.req.pinned_node_id')=? LIMIT 1`,id) ||
-      this.one(`SELECT 1 FROM orch_projects WHERE id=? AND state='pending' AND expires>?`,id,now) ||
-      this.one(`SELECT 1 FROM orch_returns r JOIN tasks t ON r.task=t.task_id WHERE r.node=? AND r.expires>?
-        AND t.state NOT IN ('failed','cancelled') AND r.failure IS NULL AND (r.size IS NULL OR r.next*? < r.size) LIMIT 1`,id,now,chunk);
+    const draining=()=>this.draining(id,now);
     if(owner && ['reclaimed','reauth','offline'].includes(action)) {
       // Out-of-band confirmations only. Never infer eviction from a missed heartbeat.
       if(node.online || (fresh(row,now) && ['active','standby'].includes(row.mode))) return conflict();
@@ -174,7 +192,8 @@ export class CloudControl {
         WHERE r.node=? AND t.assigned_node_id=r.node AND t.state='succeeded' AND r.expires>?
         AND r.failure IS NULL AND (r.size IS NULL OR r.next*? < r.size) ORDER BY r.expires LIMIT 1`,id,now,chunk);
       const project=this.projects.poll(v,now);
-      return json({intent,output:output||null,...(project?{project}:{})});
+      const release=intent==='sleep' && this.one("SELECT 1 FROM orch_demand WHERE id=? AND state='draining'",id);
+      return json({intent,output:output||null,...(project?{project}:{}),...(release?{release:true}:{})});
     }
     const result=this.artifact(v,owner,now);
     if(owner && action==='collect' && result.ok) await this.scheduleExpiry();
