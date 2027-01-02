@@ -6,6 +6,7 @@ import {connectLoomDirect} from './naccount-bridge.mjs';
 import {readBoundedBytes} from './bounded-body.mjs';
 import {CATALOG_LIMIT,RECEIPT_LIMIT} from './catalog-sync.mjs';
 import {cloudAssets} from './cloud-join.mjs';
+import {probePath,remoteProof} from './remote-probe.mjs';
 import {packageResponse} from './loom-assets.mjs';
 import {computeRoute} from './compute-access.mjs';
 import {applicationRoute} from './application-access.mjs';
@@ -18,6 +19,14 @@ const releaseId=typeof __ORCH_RELEASE_ID__==='string'?__ORCH_RELEASE_ID__:undefi
 async function route(req,env) {
   const url=new URL(req.url), path=url.pathname;
   const cfg=configuration(env);
+  if(req.headers.has('X-Orch-Remote-Proof')) return error('reserved header',403);
+  // An outbound project proxy may decorate all requests to the configured
+  // hostname. Never pass that secret on to assets or other applications.
+  if(req.headers.has('X-Orch-Remote') && !/^\/w\/[a-f0-9]{64}\/v1\/remote-probe$/.test(path)) {
+    const headers=new Headers(req.headers);
+    headers.delete('X-Orch-Remote');
+    req=new Request(req,{headers});
+  }
   if(path==='/v1/health' && req.method==='GET') return json({status:'ok',edition:'cloudflare_edge',
     auth:'naccount',login_configured:!!cfg,releaseId}); // no tenant occupancy or identity
   if(path==='/mcp') return error('请使用工作区的 MCP 地址和受限令牌。',401);
@@ -48,7 +57,8 @@ async function route(req,env) {
   }
   if(path.startsWith('/auth/')) return authRoute(req,env,cfg);
   if(cloudAssets && !url.search && req.method==='GET' &&
-      (path===`/orch-launch-${cloudAssets.bootstrap}` || path===`/orch-node-${cloudAssets.node}`)) {
+      (path===`/orch-launch-${cloudAssets.bootstrap}` || path===`/orch-node-${cloudAssets.node}` ||
+        (typeof __ORCH_REMOTE_PROBE__==='string' && path===`/orch-probe-${__ORCH_REMOTE_PROBE__}`))) {
     const asset=await env.ASSETS.fetch(new Request(url));
     if(asset.status!==200) return error('not found',404);
     return new Response(asset.body,{headers:{'Content-Type':'application/octet-stream',
@@ -97,6 +107,11 @@ async function route(req,env) {
   const machine=/^\/w\/([a-f0-9]{64})(\/.*)$/.exec(path);
   if(machine) {
     const [,id,rest]=machine;
+    if(cloudAssets && rest===probePath && req.method==='POST' && !url.search) {
+      const proof=await remoteProof(req,env,id);
+      if(!proof) return error('probe unavailable',403);
+      return workspaceRequest(req,env,id,rest,false,null,null,proof);
+    }
     const syncMatch=/^\/v1\/looms\/(loom-[a-f0-9]{64})\/(publish|receipt|local-pair|otter-pair)$/.exec(rest);
     const managedPair=bindingStatusEnabled(cfg,env) && req.method==='POST' && ['local-pair','otter-pair'].includes(syncMatch?.[2]);
     const publish=req.method==='PUT' && syncMatch?.[2]==='publish';

@@ -18,5 +18,6 @@ export function stageCloudAssets(config,root,dir,binary) {
   };
   const assets={node:pin('orch-node',node),bootstrap:pin('orch-launch',readFileSync(join(root,'apps/orch-node/cloud-launch.py')))};
   config.assets.directory=directory;
+  config.define={...config.define,__ORCH_REMOTE_PROBE__:JSON.stringify(pin('orch-probe',readFileSync(join(root,'apps/orch-node/remote-probe.py'))))};
   config.define={...config.define,__ORCH_CLOUD_ASSETS__:JSON.stringify(assets)};
 }

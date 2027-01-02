@@ -8,6 +8,7 @@ import {LoomRegistry} from './loom-registry.mjs';
 import {verifyWorkspaceBinding} from './workspace-binding.mjs';
 import {cloudAssets,CloudJoins} from './cloud-join.mjs';
 import {CloudControl} from './cloud-control.mjs';
+import {probeBinding,probePath,RemoteProbe} from './remote-probe.mjs';
 import {LoomOutputs} from './loom-outputs.mjs';
 
 // A distinct SQLite DO class prevents address collisions with old, caller-
@@ -32,6 +33,9 @@ export class AccountHub {
       if(cloudAssets) {
         this.cloudJoins=new CloudJoins(ctx.storage,key,this.workspace);
         this.cloudJoins.expire();
+        if(probeBinding(env,this.workspace) || ctx.storage.sql.exec(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orch_remote_probe'").toArray().length)
+          this.remoteProbe=new RemoteProbe(ctx.storage);
       }
       const scoped=await crypto.subtle.sign('HMAC',key,enc.encode(`orch.account.v1:${ctx.id}`));
       this.internal=random(); // never transmitted outside this object
@@ -57,12 +61,19 @@ export class AccountHub {
       }
       await this.cloudControl?.scheduleExpiry();
       await this.loomOutputs.scheduleExpiry();
+      await this.remoteProbe?.maintain();
     });
   }
   async fetch(req) {
     if(!this.hub) return error('工作区校验未通过，请联系管理员检查恢复点与密钥。',503);
     const parsedUrl=new URL(req.url), path=parsedUrl.pathname;
     const owner=req.headers.get('X-Orch-Owner')==='verified';
+    if(path===probePath) {
+      const binding=probeBinding(this.env,this.workspace);
+      if(!cloudAssets || (!binding && this.env.ORCH_AG_PROBE_BINDING!==undefined)) return error('not found',404);
+      if(owner && !this.remoteProbe) this.remoteProbe=new RemoteProbe(this.storage);
+      return this.remoteProbe?.handle(req,owner,binding)??error('not found',404);
+    }
     if(path==='/v1/loom-outputs') return this.loomOutputs.handle(req,owner);
     if(path==='/v1/cloud-control') return this.cloudControl?.handle(req,owner)??error('not found',404);
     if(path==='/v1/cloud-joins') return this.cloudJoins?.handle(req,owner,this.hub,this.internal)??error('not found',404);
@@ -190,6 +201,7 @@ export class AccountHub {
     finally {
       await this.cloudControl?.scheduleExpiry();
       await this.loomOutputs.scheduleExpiry();
+      await this.remoteProbe?.maintain();
     }
   }
   async webSocketMessage(ws,message){
@@ -203,7 +215,7 @@ export class AccountHub {
   webSocketError(ws,error){ return this.hub?.webSocketError(ws,error); }
 }
 
-export async function workspaceRequest(req,env,id,path,owner,vault=null,verifiedBinding=null) {
+export async function workspaceRequest(req,env,id,path,owner,vault=null,verifiedBinding=null,probeProof=null) {
   // Avoid forwarding an already oversized upload to a DO. An inner 413
   // racing the ingress stream can reset the client connection instead.
   // Keep the storage-side length check and FixedLengthStream authoritative.
@@ -216,6 +228,7 @@ export async function workspaceRequest(req,env,id,path,owner,vault=null,verified
   const url=new URL(req.url);
   url.pathname=path;
   const headers=new Headers();
+  if(!owner && path===probePath && probeProof) headers.set('X-Orch-Remote-Proof',probeProof);
   if(verifiedBinding) headers.set('X-Orch-Live-Binding',verifiedBinding);
   // Do not forward cookies, user-provided internal selectors, or unneeded
   // authorization. Only delegated MCP calls carry a client bearer downstream.
