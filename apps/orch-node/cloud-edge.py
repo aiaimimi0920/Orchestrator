@@ -30,7 +30,7 @@ def bind_supervisor(pid):
     require(prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0) == 0 and os.getppid() == pid)
 
 
-def run(origin, workspace, node, launcher, binary, expires):
+def run(origin, workspace, node, launcher, binary, expires, *, one_poll=False):
     args = [origin, workspace, node, launcher, binary]
     require(re.fullmatch(r'https://[a-z0-9.-]+(?::[0-9]{1,5})?', origin) and
             re.fullmatch(r'orch-cloud-(codex_cloud|antigravity_remote|muse_vm)-[a-f0-9]{32}-[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}', node) and
@@ -51,7 +51,8 @@ def run(origin, workspace, node, launcher, binary, expires):
     identity = hashlib.sha256('\n'.join(args).encode()).hexdigest()
 
     def post(receipt=None, *, exited=None):
-        body = dict(action='resident_poll' if receipt is None else 'resident_ack',
+        poll = 'scheduled_poll' if one_poll else 'resident_poll'
+        body = dict(action=poll if receipt is None else 'resident_ack',
                     node_id=node, token=saved['node_token'], identity=identity, lease=lease)
         if receipt is not None:
             body['receipt'] = receipt
@@ -71,13 +72,21 @@ def run(origin, workspace, node, launcher, binary, expires):
                 require(isinstance(frame, dict) and frame.get('identity') == identity and
                         frame.get('action') == 'resume' and type(frame.get('expires')) is int and
                         now() < frame['expires'] <= min(lease-210000, now()+120000))
-                if relay['execute'](frame, args, post) == 0:
+                result = relay['execute'](frame, args, post)
+                if result == 0:
                     post(exited=frame['nonce'])
+                if one_poll:
+                    require(result == 0)
+                    return
                 delay = 1
                 continue
+            if one_poll:
+                return
             delay = 1
             pause = 15
         except (OSError, http.client.HTTPException) as err:
+            if one_poll:
+                raise
             if isinstance(err, urllib.error.HTTPError):
                 err.close()
                 require(err.code in (408, 409, 429, 500, 502, 503, 504))
@@ -91,13 +100,14 @@ if __name__ == '__main__':
     os.umask(0o077)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     args = sys.argv[1:]
-    guarded = len(args) == 8 and args[6] == '--supervisor-pid'
+    one_poll = len(args) == 9 and args[8] == '--one-poll'
+    guarded = (len(args) == 8 or one_poll) and args[6] == '--supervisor-pid'
     try:
         require(len(args) == 6 or guarded)
         if guarded:
             require(re.fullmatch('[1-9][0-9]{0,9}', args[7]))
             bind_supervisor(int(args[7]))
-        run(*args[:6])
+        run(*args[:6], one_poll=one_poll)
     except KeyboardInterrupt:
         if guarded:
             raise SystemExit('Orch: supervised edge interrupted') from None

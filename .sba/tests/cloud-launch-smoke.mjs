@@ -172,8 +172,24 @@ async function exercise(p,base,config,attempt='',publicOrigin='',whileOnline) {
     assert.equal(JSON.stringify(groups).includes(session),false);
     if(edge) {
       const {edgeSmoke}=await import('./edge-demand-smoke.mjs');
+      const {cloudBusiness}=await import('../../apps/orch-compute/cloud-build.mjs');
+      const grant=await issueGrant();
+      // Map the backend's trusted HTTPS origin to this test's local HTTP Worker only.
+      const business=cloudBusiness({...grant,origin:endpoint},(url,init)=>{
+        assert.ok(url.startsWith(endpoint+'/auth/compute/'));
+        return fetch(origin+url.slice(endpoint.length),init);
+      });
       await edgeSmoke({docker,name,provider,endpoint,assets,node_id,workspace:a.account.workspace,until,act,mode,
-        dir:fixture.dir,transport:await sdk.connect(await issueGrant()),other:await sdk.connect(await issueGrant()),
+        async openTrial(plan){
+          const proof=randomBytes(32).toString('base64url'),until=Date.now()+300000;
+          const code=until+'.'+createHash('sha256').update(`orch-cli:86400:${origin}:${until}:${proof}`).digest('base64url');
+          await api(a,'/auth/compute/authorize',{scope:'compute',code:'renew.86400.'+code,direct:false,remember_secs:86400});
+          const response=await fetch(origin+'/auth/compute/cloud-trials',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({...plan,proof,until})});
+          assert.equal(response.status,200);assert.equal((await response.json()).code,code);
+          return code;
+        },
+        dir:fixture.dir,business,transport:await sdk.connect(grant),other:await sdk.connect(await issueGrant()),
         async restart(){
           const dir=await fixture.stop();
           cpSync(join(dir,'source'),join(dir,'reopen'),{recursive:true,errorOnExist:true,force:false});

@@ -2,6 +2,7 @@ import {cookie,digest,error,json,random,readCookie,redirect,redeem,validHandle} 
 import {encryptSessionToken,NACCOUNT_STORE_TOKENS_URL} from './naccount-bridge.mjs';
 import {cloudAssets} from './cloud-join.mjs';
 import {applicationStore,cleanObjects} from './application-store.mjs';
+import {trialCommand,trialAlarm} from './cloud-trial.mjs';
 
 // One object per random browser credential, not one global auth bottleneck.
 // Transactional TAKE is atomic even for simultaneous callbacks. No upstream tokens
@@ -23,11 +24,12 @@ export class BrowserGrant {
     }
     return json({cursor:this.cursor});
   }
-  constructor(ctx,env) { this.storage=ctx.storage; this.bucket=env?.SNAPSHOT_BUCKET; }
+  constructor(ctx,env) { this.storage=ctx.storage; this.bucket=env?.SNAPSHOT_BUCKET; this.env=env; }
   async fetch(req) {
     const path=new URL(req.url).pathname;
     if(path==='/publish' || path==='/watch') return this.signal(path,await req.json());
     if(path.startsWith('/application/')) return json(await applicationStore(this.storage,path.slice(13),await req.json()));
+    if(path.startsWith('/trial/')) return json(await trialCommand(this.storage,path,await req.json()));
     if(path==='/retain-compute') {
       const {guard,realm,expires}=await req.json();
       return json(await this.storage.transaction(async tx=>{
@@ -48,7 +50,7 @@ export class BrowserGrant {
           await tx.put('grant',{data:input,expires:input.until});
           await tx.setAlarm(input.until);return true;
         }
-        if(!row || row.expires<=now) return null;
+        if(!row || row.trial || row.expires<=now) return null;
         const s=row.data;
         if(path==='/compute/exchange') {
           if(s.used || s.realm!==input.realm || (s.lifecycle??null)!==(input.lifecycle??null) ||
@@ -109,6 +111,7 @@ export class BrowserGrant {
     const blobs=await this.storage.get('blobs');
     if(blobs) return cleanObjects(this.storage,this.bucket,blobs);
     const row=await this.storage.get('grant');
+    if(row?.trial && row.expires>Date.now()) return trialAlarm(this.storage,this.env,row);
     if(row?.computeUntil>Date.now()) {
       if(row.expires>Date.now()) return this.storage.setAlarm(row.expires);
       await this.storage.put('grant',{expires:0,computeUntil:row.computeUntil,data:{workspace:row.data.workspace}});

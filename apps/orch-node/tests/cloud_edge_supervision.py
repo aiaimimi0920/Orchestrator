@@ -26,6 +26,8 @@ def fetch(url, limit, data, timeout):
         return json.dumps({'frame': {'identity': req['identity'], 'action': 'resume',
                                      'expires': int(time.time()*1000)+30000}})
     print(req['action'], flush=True)
+    if os.environ['CASE'] == 'unavailable':
+        raise OSError('fixture')
     if os.environ['CASE'] != 'expiry':
         os.write(int(os.environ['READY']), b'1')
     return json.dumps(dict(frame=None, accepted=True))
@@ -99,6 +101,14 @@ class Supervision(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertEqual(r.stdout, '')
             self.assertIn('invalid relay configuration', r.stderr)
+
+    def test_scheduled_once_requires_supervision_and_never_retries(self):
+        for case, guarded, ok in [('expiry', False, False), ('expiry', True, True), ('unavailable', True, False)]:
+            flags = ['--supervisor-pid', str(os.getpid())] if guarded else []
+            r = subprocess.run([sys.executable, '-I', '-B', *self.args, *flags, '--one-poll'],
+                               env=dict(self.env, CASE=case), timeout=3, capture_output=True, text=True)
+            self.assertEqual(r.returncode == 0, ok, r.stderr)
+            self.assertEqual(r.stdout.splitlines(), ['scheduled_poll'] if guarded else [])
 
     def test_normal_expiry(self):
         for extra in ([], ['--supervisor-pid', str(os.getpid())]):

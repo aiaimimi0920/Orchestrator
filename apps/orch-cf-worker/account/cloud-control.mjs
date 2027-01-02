@@ -93,7 +93,7 @@ export class CloudControl {
     if(status || !v || typeof v!=='object' || Array.isArray(v)) return invalid();
     const {action,node_id:id}=v;
     if(!owner) {
-      if(!['poll','part','failure','restore','project_ack','project_read','resident_poll','resident_ack','resident_exit'].includes(action) || typeof v.token!=='string' || !/^orch_node_[a-f0-9]{48}$/.test(v.token)) return denied();
+      if(!['poll','part','failure','restore','project_ack','project_read','resident_poll','scheduled_poll','resident_ack','resident_exit'].includes(action) || typeof v.token!=='string' || !/^orch_node_[a-f0-9]{48}$/.test(v.token)) return denied();
       const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v.token));
       const hex=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
       // Re-read after the await so a credential rotation fences the previous launcher.
@@ -122,17 +122,18 @@ export class CloudControl {
           outputs:outputs.filter(o=>o.node===r.id).map(o=>({task:o.task,name:o.name.split('/').at(-1),expires:o.expires,size:o.size,
             hash:o.hash,state:o.failure?'failed':o.size && o.next*chunk>=o.size?'ready':'pending'})),
           intent:current&&r.deadline>now?r.intent:null,seen:r.seen,resumable:!!this.adapter(r.id),
-          resident:this.demand.live(r.id,now)?.identity??null};
+          resident:this.demand.live(r.id,now)?.identity??null,scheduled:this.demand.scheduled(r.id,now)?.identity??null};
       }));
     }
     if(typeof id!=='string' || !device.test(id)) return invalid();
     const node=this.one('SELECT online FROM nodes WHERE node_id=?',id);
     if(!node) return conflict();
-    if(!owner && ['resident_poll','resident_ack','resident_exit'].includes(action)) {
+    if(!owner && ['resident_poll','scheduled_poll','resident_ack','resident_exit'].includes(action)) {
       const response=this.demand.resident(v,now);
-      if(action!=='resident_poll' && response.ok) await this.scheduleExpiry();
+      if(response.ok && (!action.endsWith('_poll') || this.demand.locked(id))) await this.scheduleExpiry();
       return response;
     }
+    if(owner && action==='build_preflight') return this.demand.schedule(v,true);
     if(owner && action==='demand_status' && typeof v.task==='string') return this.demand.status(v.task,id);
     if(owner && action==='schedule') {
       const response=await this.demand.schedule(v);

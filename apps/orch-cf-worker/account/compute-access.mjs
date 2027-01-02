@@ -4,6 +4,7 @@ import {readBoundedJson} from './bounded-body.mjs';
 import {device,outputPath} from './cloud-control.mjs';
 import {cloudIdentity} from './cloud-providers.mjs';
 import {evaluationTargets,evaluationApi} from './evaluation-access.mjs';
+import {trialOffer} from './cloud-trial.mjs';
 
 const denied=()=>error('未授权此计算操作。',403);
 const expired=()=>error('计算授权已失效。',401);
@@ -54,6 +55,16 @@ export async function computeRoute(req,env,cfg,forward) {
     return result;
   }
   if(h.has('Cookie') || h.has('X-Orch-Session') || h.has('Origin')) return denied();
+  // Redeem a fresh one-day challenge directly into a non-exportable cloud
+  // grant. There is no CLI exchange, bearer or renewable key for this plan.
+  if(!evaluation && path==='/cloud-trials' && post && !url.search && !auth) {
+    const {value}=await readBoundedJson(req,AbortSignal.timeout(10000),2048);
+    if(!trialOffer(value)) return denied();
+    const {until,proof,...plan}=value;
+    const code=until+'.'+await digest(`orch-cli:86400:${cfg.origin}:${until}:${proof}`);
+    const r=await grant(env,scope,code,'trial/open',{realm:realm(cfg),plan});
+    return r?json({code,...r}):error('独立授权不存在或已使用。',409);
+  }
   const exchange=path==='/exchange' && post && !url.search;
   const refresh=path==='/refresh' && post && !url.search;
   const logout=path==='/logout' && post && !url.search;
@@ -114,6 +125,12 @@ export async function computeRoute(req,env,cfg,forward) {
     scope,direct:s.direct===true,...(evaluation?{targets:s.targets}:s.lifecycle?{lifecycle:s.lifecycle}:{}),...(exchange?{
       token:`orch_${scope}_${code}.${token}`,...(refreshToken?{refresh_token:`orch_refresh_${code}.${refreshToken}`,refresh_expires:s.refreshExpires}:{})}: {})});
   if(evaluation) return evaluationApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),ids=>call('track',{ids,manual:false}));
+  if(path==='/v1/cloud-trials' && post && !url.search && !s.direct && !s.lifecycle) {
+    const {value:v}=await readBoundedJson(req,AbortSignal.timeout(10000),256);
+    if(!fields(v,['code','action']) || typeof v.code!=='string' || !codePattern.test(v.code) || !['status','stop'].includes(v.action)) return denied();
+    const r=await grant(env,scope,v.code,'trial/'+v.action,{workspace:s.workspace,realm:realm(cfg)});
+    return r?json(r):denied();
+  }
   return computeApi(req,path,url.search,s,(request,target)=>forward(request,s.workspace,target),(ids,manual)=>call('track',{ids,manual}));
 }
 
@@ -135,6 +152,32 @@ function buildTask(t,manual=false) {
   if(!root || !/^build-[a-f0-9]{32}$/.test(p.args.at(-1))) return false;
   if(rust && (a.length!==2 || a.pop()!=='-Cincremental=orch-inc-'+root[1])) return false;
   return a.every(v=>v.startsWith(root[0]) && /^(?:[\w-]+\/){0,8}[\w-][\w.-]*\.(?:rs|cpp|c)$/.test(v.slice(root[0].length)));
+}
+
+// Cloud callers supply source and a reviewed device snapshot, never a command,
+// vendor credential or callback. A lost response is reconciled via lookup(key).
+export async function cloudBuild(v,s,send,track) {
+  if(s.direct || s.lifecycle || !fields(v,['key','route','approved','node_id','identity','baseline','cents','deadline','digest','files']) ||
+      typeof v.key!=='string' || !/^[a-f0-9]{32}$/.test(v.key) || !['resident','scheduled'].includes(v.route) ||
+      v.approved!==true || !Number.isSafeInteger(v.deadline) || v.deadline>s.expires) return denied();
+  if(s.tasks.length+(s.manualCount||0)>=64) return error('本次计算授权任务已满。',429);
+  const {key,...binding}=v,control='/v1/cloud-control';
+  const ready=await send(control,{action:'build_preflight',...binding});
+  if(!ready.ok) return ready;
+  const {reservation}=await ready.json();
+  if(typeof reservation!=='string' || !/^[0-9a-f-]{36}$/.test(reservation)) return denied();
+  const task={title:'rustc · build-'+key,project_id:'build',timeout_secs:600,affinity:'pin_local_only',pinned_node_id:v.node_id,
+    requires_approval:true,max_retries:0,retry_on_disconnect:false,required_os:'linux',required_tags:['rustc','arch:x86_64','cpu','orch:capacity:100:0:1:1'],
+    payload:{kind:'build_test',command:'rustc',args:[`orch-src-${v.digest}/main.rs`,`-Cincremental=orch-inc-${v.digest}`,'-O','-o','build-'+key],env:{}}};
+  if(!buildTask(task)) return denied();
+  const submitted=await send('/v1/task-submissions',{action:'submit',key,task});
+  if(!submitted.ok) return submitted;
+  const receipt=await submitted.json(),id=receipt.task?.task_id;
+  if(receipt.key!==key || receipt.created!==true || !taskPattern.test(id) || receipt.task.state!=='awaiting_approval' ||
+      !await track([id],false)) return error('请按原 key 核对任务，未调度。',409);
+  const result=await send(control,{action:'schedule',...binding,reservation,task:id});
+  if(!result.ok) return json({task:id,key,error:'调度未确认，请核对原任务，勿重投。'},409);
+  return result;
 }
 
 async function computeApi(req,path,search,s,forward,track) {
@@ -166,6 +209,7 @@ async function computeApi(req,path,search,s,forward,track) {
       ({node_id,online,os,tags,metrics,last_heartbeat_ms,workspaces:workspaces.map(({project_id})=>({project_id}))})));
   }
   if(!post) return denied();
+  if(path==='/v1/cloud-builds') return cloudBuild(v,s,send,track);
   if(path==='/v1/cloud-control') {
     if(v.action==='status') {
       const r=await status();if(!r.ok) return r;
@@ -174,7 +218,8 @@ async function computeApi(req,path,search,s,forward,track) {
     }
     // This grant can never invoke the provider resume adapter (action: wake).
     if(['schedule','demand_status'].includes(v.action) && taskPattern.test(v.task) && s.tasks.includes(v.task) &&
-        (!s.lifecycle || s.lifecycle===v.node_id) && (v.action!=='schedule' || (v.approved===true && v.deadline<=s.expires))) return send(path,v);
+        (!s.lifecycle || s.lifecycle===v.node_id) && (v.action!=='schedule' || (v.approved===true && v.deadline<=s.expires &&
+        v.route===undefined && v.reservation===undefined))) return send(path,v);
     if(['warm','sleep'].includes(v.action) && s.lifecycle && s.lifecycle===v.node_id &&
         fields(v,['action','node_id','session']) && typeof v.session==='string' && /^[a-f0-9]{32}$/.test(v.session))
       return send(path,{action:v.action,node_id:v.node_id,session:v.session});

@@ -41,8 +41,23 @@ export class CloudDemand {
       first_ms INTEGER,second_ms INTEGER,reason TEXT,finished INTEGER)`);
     this.sql.exec('CREATE UNIQUE INDEX IF NOT EXISTS orch_demand_lock ON orch_demand(id) WHERE finished IS NULL');
     this.sql.exec('CREATE INDEX IF NOT EXISTS orch_demand_due ON orch_demand(due)');
+    // A vendor-scheduled foreground invocation is not a continuous resident.
+    // Keep its explicit, finite opt-in separate from the live poll window.
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS orch_scheduled_agents(
+      id TEXT PRIMARY KEY REFERENCES nodes(node_id) ON DELETE CASCADE,
+      identity TEXT NOT NULL,credential TEXT NOT NULL,expires INTEGER NOT NULL)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS orch_scheduled_jobs(
+      task TEXT PRIMARY KEY REFERENCES orch_demand(task) ON DELETE CASCADE,deadline INTEGER NOT NULL)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS orch_build_slots(
+      id TEXT PRIMARY KEY REFERENCES nodes(node_id) ON DELETE CASCADE,nonce TEXT NOT NULL,expires INTEGER NOT NULL)`);
   }
   one(q,...args) {return this.control.one(q,...args);}
+  scheduled(id,now) {
+    return this.one(`SELECT a.identity,a.expires,r.last_claim FROM orch_scheduled_agents a
+      JOIN nodes n ON n.node_id=a.id AND n.token_sha256=a.credential
+      JOIN orch_residents r ON r.id=a.id AND r.identity=a.identity AND r.credential=a.credential
+      WHERE a.id=? AND a.expires>=? AND r.lease<=?`,id,now+270000,now);
+  }
   live(id,now) {
     return this.one(`SELECT r.identity,r.lease,r.last_claim FROM orch_residents r JOIN nodes n ON n.node_id=r.id
       WHERE r.id=? AND n.token_sha256=r.credential AND r.seen BETWEEN ? AND ? AND r.lease>=?`,id,now-44999,now,now+270000);
@@ -60,34 +75,55 @@ export class CloudDemand {
     return profile.os==='linux' && profile.workspaces.some(w=>w.project_id==='build') &&
       ['rustc','arch:x86_64','cpu'].every(tag=>profile.tags.includes(tag)) && !profile.tags.some(s=>s.startsWith('loom-eval-v1:'));
   }
-  waiting(j,now) {
-    const n=this.node(j.id),r=this.live(j.id,now);
+  waiting(j,now,scheduled=false) {
+    const n=this.node(j.id),r=scheduled?this.scheduled(j.id,now):this.live(j.id,now);
     return r && r.identity===j.identity && r.last_claim!==j.baseline && this.eligible(n,j,now) &&
+      (!scheduled || (r.expires>=j.deadline+30000 && now<j.deadline-240000)) &&
       !n.online && !current(n,now) && n.beat===j.baseline && now<j.deadline &&
+      (!j.task ? !this.control.draining(j.id,now) :
       reviewed(this.one('SELECT state,record_json FROM tasks WHERE task_id=?',j.task),j.id,j.digest) &&
       !this.one(`SELECT 1 FROM tasks WHERE task_id<>? AND state NOT IN ('succeeded','failed','cancelled') AND
-        (assigned_node_id=? OR json_extract(record_json,'$.req.pinned_node_id')=?) LIMIT 1`,j.task,j.id,j.id);
+        (assigned_node_id=? OR json_extract(record_json,'$.req.pinned_node_id')=?) LIMIT 1`,j.task,j.id,j.id));
   }
   status(task,id) {
     const row=this.one(`SELECT task,id AS node_id,state,baseline,digest,deadline,first_ms,second_ms,reason,finished
       FROM orch_demand WHERE task=? AND id=?`,task,id);
     return row?json(row):conflict();
   }
-  async schedule(v) {
+  async schedule(v,preflight=false) {
     const {node_id:id,task,baseline,cents,files,digest,identity,deadline}=v;
-    if(!cloudIdentity(id) || !taskId(task) || !hash(identity) || !hash(digest) || v.approved!==true ||
+    const scheduled=v.route==='scheduled';
+    if(!cloudIdentity(id) || (preflight?task!==undefined:!taskId(task)) || !hash(identity) || !hash(digest) || v.approved!==true ||
+        !(scheduled || v.route===undefined || v.route==='resident') ||
         !Number.isSafeInteger(baseline) || baseline<=0 || !Number.isSafeInteger(deadline) ||
         !(cents===null || (Number.isSafeInteger(cents) && cents>=0)) || !validFiles(files,false) ||
         !files.some(([name])=>name==='main.rs') || await sha(JSON.stringify(files))!==digest) return bad();
     const now=Date.now(),n=this.node(id);
-    const previous=this.one('SELECT * FROM orch_demand WHERE task=?',task);
-    if(previous) return Object.entries({id,digest,baseline,cents,deadline,identity}).every(([k,x])=>previous[k]===x)?this.status(task,id):conflict();
-    if(!n || baseline>now || deadline<=now || deadline>now+240000 || this.locked(id) ||
-        !this.waiting({id,task,baseline,cents,deadline,digest,identity,credential:n.credential},now)) return conflict();
+    const previous=!preflight && this.one(`SELECT d.*,s.deadline AS requested FROM orch_demand d
+      LEFT JOIN orch_scheduled_jobs s USING(task) WHERE d.task=?`,task);
+    if(previous) return scheduled===(previous.requested!=null) && deadline===(previous.requested??previous.deadline) &&
+      Object.entries({id,digest,baseline,cents,identity}).every(([k,x])=>previous[k]===x)?this.status(task,id):conflict();
+    if(!n || baseline>now || deadline<=now || deadline>now+(scheduled?1140000:240000) || this.locked(id) ||
+        !this.waiting({id,task,baseline,cents,deadline,digest,identity,credential:n.credential},now,scheduled)) return conflict();
+    // Serialize competing business requests across task creation and grant
+    // tracking. An interrupted handoff blocks this node for at most 30 s.
+    const slot=this.one('SELECT nonce FROM orch_build_slots WHERE id=? AND expires>?',id,now);
+    // Keep the credential fence internal; a pre-upgrade bare nonce cannot match.
+    const bound=nonce=>`${nonce}:${n.credential}`;
+    if(preflight) {
+      if(slot) return conflict();
+      const reservation=crypto.randomUUID();
+      this.sql.exec('INSERT OR REPLACE INTO orch_build_slots(id,nonce,expires) VALUES(?,?,?)',id,bound(reservation),now+30000);
+      return json({reservation});
+    }
+    if(slot ? typeof v.reservation!=='string' || slot.nonce!==bound(v.reservation) : v.reservation!==undefined) return conflict();
     const receipt=this.control.artifact({action:'collect',node_id:id,task},true,now);
     if(!receipt.ok) return receipt;
     this.sql.exec(`INSERT INTO orch_demand(task,id,identity,credential,baseline,cents,digest,files,deadline,state,due)
-      VALUES(?,?,?,?,?,?,?,?,?,'waiting',?)`,task,id,identity,n.credential,baseline,cents,digest,JSON.stringify(files),deadline,Math.min(deadline,now+45000));
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`,task,id,identity,n.credential,baseline,cents,digest,JSON.stringify(files),deadline,
+      scheduled?'rendezvous':'waiting',scheduled?deadline-240000:Math.min(deadline,now+45000));
+    if(scheduled) this.sql.exec('INSERT INTO orch_scheduled_jobs VALUES(?,?)',task,deadline);
+    if(slot) this.sql.exec('DELETE FROM orch_build_slots WHERE id=?',id);
     return this.status(task,id);
   }
   // Only an authenticated original device can opt in. Issuing the frame
@@ -110,12 +146,19 @@ export class CloudDemand {
       this.sql.exec("UPDATE orch_demand SET state='exited',due=? WHERE task=?",now+1000,j.task);
       return json({accepted:true});
     }
+    const scheduled=v.action==='scheduled_poll';
+    if(scheduled && (this.live(id,now) || lease<now+270000)) return conflict();
+    if(j && (j.identity!==identity || j.credential!==credential ||
+        (scheduled && j.state!=='rendezvous') || (!scheduled && j.state==='rendezvous'))) return json({frame:null});
+    if(scheduled) this.sql.exec('INSERT OR REPLACE INTO orch_scheduled_agents VALUES(?,?,?,?)',id,identity,credential,lease);
+    else this.sql.exec('DELETE FROM orch_scheduled_agents WHERE id=?',id);
     this.sql.exec(`INSERT INTO orch_residents(id,identity,credential,seen,lease) VALUES(?,?,?,?,?) ON CONFLICT(id)
-      DO UPDATE SET identity=excluded.identity,credential=excluded.credential,seen=excluded.seen,lease=excluded.lease`,id,identity,credential,now,lease);
-    if(!j || j.state!=='waiting' || !this.waiting(j,now)) return json({frame:null});
+      DO UPDATE SET identity=excluded.identity,credential=excluded.credential,seen=excluded.seen,lease=excluded.lease`,id,identity,credential,now,scheduled?now:lease);
+    if(!j || j.state!==(scheduled?'rendezvous':'waiting') || !this.waiting(j,now,scheduled)) return json({frame:null});
     const nonce=crypto.randomUUID(),expires=Math.min(j.deadline,now+60000);
     this.sql.exec('UPDATE orch_residents SET last_claim=? WHERE id=?',j.baseline,id);
-    this.sql.exec(`UPDATE orch_demand SET state='issued',nonce=?,until_ms=?,due=? WHERE task=?`,nonce,expires,expires,j.task);
+    this.sql.exec(`UPDATE orch_demand SET state='issued',nonce=?,until_ms=?,due=?,deadline=? WHERE task=?`,
+      nonce,expires,expires,Math.min(j.deadline,now+240000),j.task);
     return json({frame:{action:'resume',identity,nonce,expires,heartbeat:j.baseline}});
   }
   async finish(j,reason=null) {
@@ -161,6 +204,7 @@ export class CloudDemand {
   async advance(j) {
     const {id,task,baseline,digest,state}=j;
     if(Date.now()>=j.deadline) return this.finish(j,'deadline');
+    if(state==='rendezvous') return this.finish(j,'scheduled_poll_timeout');
     if(state==='waiting') {
       if(!this.waiting(j,Date.now())) return this.finish(j,'baseline_changed');
       return;

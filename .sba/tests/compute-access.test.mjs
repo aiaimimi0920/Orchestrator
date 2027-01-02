@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {BrowserGrant,grant,realm,authRoute} from '../../apps/orch-cf-worker/account/session.mjs';
 import {computeRoute} from '../../apps/orch-cf-worker/account/compute-access.mjs';
 import {random,digest} from '../../apps/orch-cf-worker/account/identity.mjs';
+import {cloudBusiness} from '../../apps/orch-compute/cloud-build.mjs';
 
 async function fixture(rememberSecs=0) {
   const cfg={origin:'https://fixture.invalid',client:'orch',issuer:'fixture',redirect:'/auth/callback'};
@@ -12,7 +13,7 @@ async function fixture(rememberSecs=0) {
       let serial=Promise.resolve();
       const storage={transaction:fn=>{const run=serial.then(()=>fn(storage));serial=run.catch(()=>{});return run;},get:k=>k==='grant'?structuredClone(row):undefined,put:(_,v)=>{row=structuredClone(v);},
         setAlarm(){},deleteAll(){row=undefined;}};
-      const obj=new BrowserGrant({storage});store.set(id,{fetch:(url,opts)=>obj.fetch(new Request(url,opts)),alarm:()=>obj.alarm(),record:()=>structuredClone(row)});
+      const obj=new BrowserGrant({storage},env);store.set(id,{fetch:(url,opts)=>obj.fetch(new Request(url,opts)),alarm:()=>obj.alarm(),record:()=>structuredClone(row)});
     }
     return store.get(id);
   }}};
@@ -42,9 +43,104 @@ async function fixture(rememberSecs=0) {
     return {Authorization:'Bearer '+r.token,token:r.token,expires:r.expires,refreshToken:r.refresh_token,refreshExpires:r.refresh_expires};
   };
   const web=path=>authRoute(new Request(cfg.origin+'/auth/'+path,{headers,method:path==='logout'?'POST':'GET'}),env,cfg);
-  return {headers,offer,login,call,id,forwarded,web,parent:store.get('session:'+sid),proof,until,
+  return {headers,offer,login,call,id,forwarded,web,parent:store.get('session:'+sid),proof,until,code,store,env,workspace,
     exchange:()=>call('exchange',{proof,until,remember_secs:rememberSecs}),logout:()=>web('logout')};
 }
+
+test('one-day trial seals the unused grant, binds owner and rejects new charges, replay and CLI exchange',async()=>{
+  const f=await fixture(86400),now=Date.now();
+  const plan={proof:f.proof,until:f.until,workspace:f.workspace,identity:'b'.repeat(64),approved:true,
+    node_id:`orch-cloud-muse_vm-${'c'.repeat(32)}-default`,baseline:now-60000,cents:null,times:[now+50000,now+3600000]};
+  assert.equal((await f.call('authorize',f.offer,f.headers)).status,200);
+  for(const delta of [{cents:1},{command:'sh'},{approved:false},{times:[now-1]},{times:[]},{times:[now+50000,now+50001]},
+    {times:[now+86400000]},{times:Array.from({length:6},(_,i)=>now+60000+i*2000000)}]) {
+    assert.equal((await f.call('cloud-trials',{...plan,...delta})).status,403);
+  }
+  assert.equal((await f.call('cloud-trials',{...plan,workspace:'e'.repeat(64)})).status,409);
+  const race=await Promise.all([f.call('cloud-trials',plan),f.call('cloud-trials',plan)]);
+  assert.deepEqual(race.map(r=>r.status).sort(),[200,409]);
+  const result=await race.find(r=>r.ok).json();
+  assert.equal(result.code,f.code);assert.equal(result.state,'armed');
+  const obj=f.store.get('compute:'+f.code),row=obj.record();
+  assert.equal(row.expires,result.until+7*86400000);assert.equal(JSON.stringify(row).includes(plan.proof),false);
+  assert.equal(row.data.key,undefined);assert.equal(row.data.refreshKey,undefined);
+  assert.notEqual((await f.exchange()).status,200);
+  const request=(action,workspace)=>grant(f.env,'compute',f.code,'trial/'+action,{workspace,realm:row.data.realm});
+  assert.equal(await request('status','f'.repeat(64)),null);
+  assert.equal((await request('stop',f.workspace)).state,'stopped');
+  await obj.alarm();assert.equal(obj.record().trial.state,'stopped');
+  const existing=await fixture(86400);await existing.login(false);
+  assert.equal((await existing.call('cloud-trials',{...plan,proof:existing.proof,until:existing.until})).status,409);
+});
+
+test('trial alarm stops on parent revocation and cannot replay a lost submission',async()=>{
+  const {trialAlarm}=await import('../../apps/orch-cf-worker/account/cloud-trial.mjs');
+  for(const revoked of [true,false]) {
+    const cfg={client:'orch',issuer:'https://auth.aiaimimi.com',redirect:'https://fixture.invalid/auth/callback'};
+    const workspace='a'.repeat(64),now=Date.now(),node_id=`orch-cloud-muse_vm-${'c'.repeat(32)}-default`;
+    let row={data:{parent:'parent',workspace,realm:realm(cfg)},expires:now+8*86400000,trial:{workspace,node_id,
+      identity:'b'.repeat(64),cents:null,until:now+86400000,revision:0,baseline:now-30000,state:'armed',due:now-1,events:[]}};
+    const storage={get:()=>structuredClone(row),put:(_,v)=>{row=structuredClone(v);},setAlarm(){},transaction:fn=>fn(storage)};
+    let writes=0;
+    const env={ORCH_APP_ORIGIN:'https://fixture.invalid',NACCOUNT_CLIENT_ID:'orch',ORCH_MASTER_SECRET:'fixture-secret',
+      BROWSER_GRANT:{idFromString:x=>x,get:()=>({fetch:()=>Response.json(revoked?null:workspace)})},
+      ACCOUNT_HUB:{idFromString:x=>x,get:()=>({fetch:(url,init)=>{
+        if(url.endsWith('/v1/cloud-control')) return Response.json({reservation:crypto.randomUUID()});
+        assert.ok(url.endsWith('/v1/task-submissions'));assert.equal(JSON.parse(init.body).key,row.trial.events[0].key);
+        writes++;throw Error('lost submission');
+      }})}};
+    if(revoked) await trialAlarm(storage,env,storage.get());
+    else {
+      await assert.rejects(trialAlarm(storage,env,storage.get()),/lost submission/);
+      assert.equal(row.trial.state,'issuing');row.trial.due=Date.now()-1;
+      await trialAlarm(storage,env,storage.get());
+    }
+    assert.equal(row.trial.state,'blocked');assert.equal(row.trial.reason,revoked?'parent_revoked':'submission_unconfirmed');
+    assert.equal(writes,revoked?0:1);
+  }
+});
+
+test('a cloud consumer renews with a dedicated grant only, deduplicates rotation and never retries a lost write',async()=>{
+  const {call,login,logout}=await fixture(86400),auth=await login(false);
+  const origin='https://fixture.invalid',workspace='a'.repeat(64),identity='b'.repeat(64);
+  const node_id=`orch-cloud-muse_vm-${'c'.repeat(32)}-default`,paths=[];
+  const config={origin,workspace,refreshToken:auth.refreshToken};
+  assert.throws(()=>cloudBusiness({...config,token:auth.token}),/invalid/);
+  assert.throws(()=>cloudBusiness({...config,origin:'http://fixture.invalid'}),/invalid/);
+  const send=async(url,init)=>{
+    assert.ok(url.startsWith(origin+'/auth/compute/'));
+    const path=url.slice((origin+'/auth/compute/').length);paths.push(path);
+    assert.equal(init.redirect,'error');assert.equal(init.credentials,'omit');
+    assert.equal(init.headers.Authorization.startsWith('Bearer orch_refresh_'),path==='refresh');
+    if(path==='v1/nodes') return Response.json([{node_id,online:false,last_heartbeat_ms:Date.now()-60000}]);
+    if(path==='v1/cloud-control') return Response.json([{id:node_id,mode:'offline',scheduled:identity,cents:null}]);
+    if(path==='v1/cloud-builds') throw Error('lost response');
+    return call(path,init.body?JSON.parse(init.body):null,init.headers);
+  };
+  const business=cloudBusiness(config,send);
+  const [a,b]=await Promise.all([business.inspect(node_id,identity),business.inspect(node_id,identity)]);
+  assert.equal(a.route,'scheduled');assert.equal(b.route,'scheduled');
+  const v={node_id,identity,route:'scheduled',approved:true,cents:null,deadline:Date.now()+360000,key:'a'.repeat(32),files:[]};
+  await assert.rejects(business.submit({...v,cents:0}),/device unavailable/);
+  await assert.rejects(business.submit(v),/lost response/);
+  assert.equal(paths.filter(p=>p==='v1/cloud-builds').length,1);
+  assert.equal(paths.filter(p=>p==='refresh').length,1);
+  await logout();
+  await assert.rejects(business.inspect(node_id,identity),/401/);
+  await assert.rejects(cloudBusiness(config,send).inspect(node_id,identity),/401/);
+});
+
+test('cloud build cannot inject commands, wake vendors, extend the grant or use direct workspace access',async()=>{
+  for(const direct of [false,true]) {
+    const {call,login,forwarded}=await fixture(),auth=await login(direct);
+    const plan={approved:true,key:'a'.repeat(32),route:'scheduled',deadline:Date.now()+360000};
+    for(const override of [{approved:false},{key:'1'},{command:'sh'},{action:'wake'},{route:'wake'},{deadline:auth.expires+1},
+      {callback:'https://fixture.invalid'},...(direct?[{}]:[])])
+      assert.equal((await call('v1/cloud-builds',{...plan,...override},auth)).status,403);
+    assert.equal((await call('v1/cloud-control',{action:'build_preflight'},auth)).status,403);
+    assert.deepEqual(forwarded,[]);
+  }
+});
 
 test('CLI denies mixed credentials, wrong origin, guard, duplicate codes and revoked parent',async()=>{
   const {headers,offer,call,login,logout}=await fixture();

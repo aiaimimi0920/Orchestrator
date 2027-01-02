@@ -25,6 +25,7 @@ function fixture(t,env={}) {
     const req=new Request('https://fixture.invalid/v1/cloud-control',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({action,node_id,...params})});
     const response=await hub.handle(req,owner);
+    if(status==='race') return {status:response.status,body:await response.json()};
     assert.equal(response.status,status,action);return response.json();
   };
   return {call,db,hub,storage};
@@ -66,6 +67,80 @@ test('resident builds require device proof, explicit approval, exact payload, li
   db.exec(`UPDATE tasks SET record_json=json_set(record_json,'$.req.payload.command','bash')`);
   await call('schedule',job,true,409);
   assert.equal(db.prepare('SELECT count(*) n FROM orch_returns').get().n,0);
+});
+
+test('business preflight serializes concurrent producers without creating a task or permanent lock',async t=>{
+  const {call,db,job,agent}=await demandFixture(t);
+  await call('resident_poll',agent,false);
+  const {task,...binding}=job;
+  db.exec("UPDATE tasks SET state='cancelled'");
+  const {reservation}=await call('build_preflight',binding);
+  assert.ok(reservation);
+  await call('build_preflight',binding,true,409);
+  db.exec('UPDATE orch_build_slots SET expires=0');
+  const next=await call('build_preflight',binding);
+  assert.notEqual(next.reservation,reservation);
+  db.exec("UPDATE tasks SET state='awaiting_approval'");
+  const saved=db.prepare('SELECT nonce FROM orch_build_slots').get().nonce;
+  db.prepare('UPDATE orch_build_slots SET nonce=?').run(next.reservation);
+  await call('schedule',{...job,...next},true,409);
+  db.prepare('UPDATE orch_build_slots SET nonce=?').run(saved);
+  await call('schedule',{...job,reservation},true,409);
+  await call('schedule',job,true,409);
+  assert.equal((await call('schedule',{...job,...next})).task,task);
+  assert.equal(db.prepare('SELECT count(*) n FROM orch_build_slots').get().n,0);
+});
+
+test('scheduled invocations opt in separately, survive Hub recreation and claim once before cutoff',async t=>{
+  const {call,db,storage,job,agent}=await demandFixture(t);
+  const scheduled={...job,route:'scheduled',deadline:Date.now()+420000};
+  await call('schedule',scheduled,true,409);
+  await call('scheduled_poll',{...agent,token:'orch_node_'+'b'.repeat(48)},false,403);
+  await call('scheduled_poll',{...agent,lease:Date.now()+200000},false,409);
+  assert.equal((await call('scheduled_poll',agent,false)).frame,null);
+  const [device]=await call('status');
+  assert.equal(device.resident,null);assert.equal(device.scheduled,job.identity);
+  await call('schedule',job,true,409);
+  for(const override of [{identity:sha('other')},{deadline:agent.lease},{deadline:Date.now()+120000},{baseline:job.baseline-1}])
+    await call('schedule',{...scheduled,...override},true,409);
+  assert.equal((await call('schedule',scheduled)).state,'rendezvous');
+  assert.equal((await call('resident_poll',agent,false)).frame,null);
+  assert.equal((await call('scheduled_poll',{...agent,identity:sha('other')},false)).frame,null);
+  const restarted=new CloudControl(storage,{},workspace);
+  await storage.setAlarm(scheduled.deadline-240000);
+  const response=await restarted.handle(new Request('https://fixture.invalid/v1/cloud-control',{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({action:'scheduled_poll',node_id,...agent})}),false);
+  assert.equal(response.status,200);
+  const {frame}=await response.json();
+  assert.equal(frame.heartbeat,job.baseline);assert.equal(await storage.getAlarm(),frame.expires);
+  assert.equal((await call('scheduled_poll',agent,false)).frame,null);
+  const issued=await call('schedule',scheduled);
+  assert.equal(issued.state,'issued');assert.ok(issued.deadline<=Date.now()+240000);
+  await call('schedule',{...scheduled,route:'resident',deadline:issued.deadline},true,409);
+  db.prepare('UPDATE nodes SET token_sha256=?').run(sha('other'));
+  assert.equal((await call('status'))[0].scheduled,null);
+  await call('scheduled_poll',agent,false,403);
+});
+
+test('no invocation or changed price never starts a scheduled build; timeout cancels and clears source',async t=>{
+  const {call,db,storage,job,agent,tick}=await demandFixture(t);
+  await call('scheduled_poll',agent,false);
+  await call('schedule',{...job,route:'scheduled',deadline:Date.now()+420000});
+  await call('price',{cents:100,minutes:20});
+  assert.equal((await call('scheduled_poll',agent,false)).frame,null);
+  db.exec('DELETE FROM orch_prices');
+  db.prepare('UPDATE orch_demand SET deadline=?').run(Date.now()+239000);
+  assert.equal((await call('scheduled_poll',agent,false)).frame,null);
+  const restarted=new CloudControl(storage,{},workspace,async(id,approve)=>{
+    assert.equal(id,job.task);assert.equal(approve,false);
+    db.exec("UPDATE tasks SET state='cancelled'");return new Response();
+  });
+  await tick(restarted.demand);
+  assert.equal((await call('demand_status',{task:job.task})).reason,'scheduled_poll_timeout');
+  assert.equal(db.prepare('SELECT files FROM orch_demand').get().files,null);
+  assert.equal(db.prepare('SELECT state FROM tasks').get().state,'cancelled');
+  assert.equal((await call('scheduled_poll',agent,false)).frame,null);
 });
 
 test('lost or forged ACK, DO recreation and duplicated requests never replay a resume',async t=>{
@@ -158,8 +233,10 @@ test('cold recovery rotates only after explicit approval and a matching second c
   await call('confirm_recovery',{attempt,pin});
   assert.deepEqual(await call('continue_recovery'),{attempt,expires_at_ms,approved:true,claimed:true});
   assert.ok(db.prepare('SELECT token_sha256 FROM nodes').get().token_sha256===sha(token));
-  const results=await Promise.all([call('restore',candidate,false),call('restore',candidate,false,410)]);
-  assert.ok(results[0].restored);
+  // Either async device digest can finish first. Exactly one claim must win.
+  const results=await Promise.all([1,2].map(()=>call('restore',candidate,false,'race')));
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,410]);
+  assert.equal(results.find(r=>r.status===200).body.restored,true);
   await call('continue_recovery',{},true,410);
   assert.equal(db.prepare('SELECT online FROM nodes').get().online,0);
   await call('poll',{token,mode:'active'},false,403);
