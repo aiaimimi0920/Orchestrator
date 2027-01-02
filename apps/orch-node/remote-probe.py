@@ -30,7 +30,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def post(workspace, data):
     # The vendor project proxy adds X-Orch-Remote. Never ask the VM for it.
-    headers = {'Content-Type': 'application/json'}
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'Orchestrator-Remote-Probe/1.0'}
     # Optional vendor-generated placeholder, not a credential. Never inherit it in rustc.
     placeholder = os.environ.get('ORCH_REMOTE_PLACEHOLDER')
     if placeholder is not None:

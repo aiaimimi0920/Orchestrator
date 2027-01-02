@@ -13,6 +13,21 @@ import {localFixture,LocalUser,root} from './account-fixture.mjs';
 const python=`import sys, runpy, os, json, hashlib, subprocess, pathlib
 os.umask(0o077)
 probe=runpy.run_path('/src/remote-probe.py')
+from unittest.mock import patch
+import io, email.message
+with patch('urllib.request.build_opener') as opener:
+    os.environ['ORCH_REMOTE_PLACEHOLDER']='fixture-placeholder'
+    response=io.BytesIO(b'{}')
+    response.status=200
+    response.geturl=lambda:'https://orch.yamiyu.com/w/'+('a'*64)+'/v1/remote-probe'
+    response.headers=email.message.Message()
+    response.headers['Content-Type']='application/json'
+    opener.return_value.open.return_value=response
+    assert probe['post']('a'*64,{'action':'claim'})=={}
+    request=opener.return_value.open.call_args.args[0]
+    assert request.get_header('User-agent')=='Orchestrator-Remote-Probe/1.0'
+    assert request.get_header('X-orch-remote')=='fixture-placeholder'
+    assert isinstance(opener.call_args.args[0],probe['NoRedirect'])
 compiler=subprocess.check_output(['rustup','which','rustc'],text=True).strip()
 pin=hashlib.sha256(pathlib.Path(compiler).read_bytes()).hexdigest()
 probe['run'](['--check',compiler])
