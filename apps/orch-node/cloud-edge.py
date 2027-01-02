@@ -18,6 +18,18 @@ relay = runpy.run_path(str(here/'cloud-relay.py'))
 require, private, now = (relay[k] for k in ('require', 'private', 'now'))
 
 
+def bind_supervisor(pid):
+    # Only the actual foreground parent can be bound. Never adopt a new
+    # parent if the original supervisor exited while Python was starting.
+    require(sys.platform == 'linux' and pid > 1 and os.getppid() == pid)
+    import ctypes
+    prctl = ctypes.CDLL(None).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    pr_set_pdeathsig = 1
+    require(signal.SIGTERM not in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+    require(prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0) == 0 and os.getppid() == pid)
+
+
 def run(origin, workspace, node, launcher, binary, expires):
     args = [origin, workspace, node, launcher, binary]
     require(re.fullmatch(r'https://[a-z0-9.-]+(?::[0-9]{1,5})?', origin) and
@@ -78,9 +90,16 @@ def run(origin, workspace, node, launcher, binary, expires):
 if __name__ == '__main__':
     os.umask(0o077)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    args = sys.argv[1:]
+    guarded = len(args) == 8 and args[6] == '--supervisor-pid'
     try:
-        run(*sys.argv[1:])
+        require(len(args) == 6 or guarded)
+        if guarded:
+            require(re.fullmatch('[1-9][0-9]{0,9}', args[7]))
+            bind_supervisor(int(args[7]))
+        run(*args[:6])
     except KeyboardInterrupt:
-        pass
-    except (OSError, ValueError, TypeError, KeyError) as error:
+        if guarded:
+            raise SystemExit('Orch: supervised edge interrupted') from None
+    except (OSError, ValueError, TypeError, KeyError, ImportError, AttributeError) as error:
         raise SystemExit('Orch: edge unavailable ('+type(error).__name__+')') from None
